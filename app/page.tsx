@@ -1,48 +1,8 @@
-"use client";
+import { redirect } from "next/navigation";
+import { isAuthenticated } from "@/lib/auth";
+import DashboardClient from "./dashboard-client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-
-type Channel = { spend:number; verifiedRevenue:number; verifiedOrders:number; roas:number; cac:number; clicks:number; impressions:number };
-type Day = { date:string; revenue:number; orders:number; sessions:number; cvr:number; aov:number; spend:number; blendedRoas:number; blendedCac:number; google:Channel; meta:Channel };
-type Period = "yesterday" | "7d" | "30d" | "month";
-const API_URL = import.meta.env.VITE_AIRTH_API_URL as string | undefined;
-const API_TOKEN = import.meta.env.VITE_AIRTH_API_TOKEN as string | undefined;
-const REFRESH_MS = 5 * 60 * 1000;
-
-const DEMO: Day[] = Array.from({ length: 35 }, (_, i) => {
-  const d = new Date(); d.setDate(d.getDate() - (34 - i));
-  const revenue = Math.round((31500 + i * 370) * (1 + Math.sin(i / 3) * .16));
-  const sessions = Math.round((770 + i * 5) * (1 + Math.cos(i / 4) * .1));
-  const orders = Math.max(4, Math.round(revenue / 3400));
-  const gs = Math.round(2700 * (1 + Math.sin(i / 5) * .12));
-  const ms = Math.round(2100 * (1 + Math.cos(i / 6) * .15));
-  return { date:d.toISOString().slice(0,10), revenue, sessions, orders, cvr:orders/sessions, aov:revenue/orders, spend:gs+ms, blendedRoas:revenue/(gs+ms), blendedCac:(gs+ms)/orders,
-    google:{spend:gs,verifiedRevenue:revenue*.55,verifiedOrders:Math.round(orders*.55),roas:revenue*.55/gs,cac:gs/Math.max(1,Math.round(orders*.55)),clicks:170,impressions:5600},
-    meta:{spend:ms,verifiedRevenue:revenue*.32,verifiedOrders:Math.round(orders*.32),roas:revenue*.32/ms,cac:ms/Math.max(1,Math.round(orders*.32)),clicks:120,impressions:8900} };
-});
-const sum = (r:Day[], k:"revenue"|"orders"|"sessions"|"spend") => r.reduce((a,x)=>a+(Number(x[k])||0),0);
-const money = (v:number) => v>=100000?`₹${(v/100000).toFixed(2)}L`:v>=1000?`₹${(v/1000).toFixed(1)}K`:`₹${Math.round(v)}`;
-const pct = (v:number) => `${(v*100).toFixed(2)}%`;
-const delta = (a:number,b:number) => b?(a-b)/b:0;
-const dateLabel = (s:string) => new Intl.DateTimeFormat("en-IN",{day:"numeric",month:"short",year:"numeric"}).format(new Date(`${s}T00:00:00`));
-function agg(r:Day[]){const revenue=sum(r,"revenue"),orders=sum(r,"orders"),sessions=sum(r,"sessions"),spend=sum(r,"spend");return{revenue,orders,sessions,spend,cvr:sessions?orders/sessions:0,roas:spend?revenue/spend:0,aov:orders?revenue/orders:0,cac:orders?spend/orders:0}}
-function select(all:Day[],p:Period){if(!all.length)return{current:[],previous:[]};if(p==="yesterday")return{current:all.slice(-1),previous:all.slice(-2,-1)};if(p==="7d")return{current:all.slice(-7),previous:all.slice(-14,-7)};if(p==="30d")return{current:all.slice(-30),previous:all.slice(-60,-30)};const last=new Date(`${all.at(-1)!.date}T00:00:00`);const current=all.filter(r=>{const d=new Date(`${r.date}T00:00:00`);return d.getMonth()===last.getMonth()&&d.getFullYear()===last.getFullYear()});return{current,previous:all.slice(Math.max(0,all.length-current.length*2),Math.max(0,all.length-current.length))}}
-function Kpi({label,value,d,note,dark=false,invert=false}:{label:string;value:string;d:number;note:string;dark?:boolean;invert?:boolean}){const good=invert?d<=0:d>=0;return <article className={`kpi ${dark?"dark":""}`}><div className="kpi-label">{label}<span/></div><strong>{value}</strong><footer><b className={good?"up":"down"}>{d>=0?"↗":"↘"} {Math.abs(d*100).toFixed(1)}%</b><small>vs prior</small><em>{note}</em></footer></article>}
-function Spark({rows}:{rows:Day[]}){const v=rows.map(r=>r.revenue),max=Math.max(...v,1),min=Math.min(...v,0),points=v.map((n,i)=>`${i/Math.max(1,v.length-1)*100},${48-(n-min)/Math.max(1,max-min)*42}`).join(" ");return <svg className="spark" viewBox="0 0 100 52" preserveAspectRatio="none"><polyline fill="none" stroke="#008184" strokeWidth="2.4" points={points}/></svg>}
-
-export default function Home(){
-  const [rows,setRows]=useState<Day[]>(DEMO),[period,setPeriod]=useState<Period>("7d"),[status,setStatus]=useState<"loading"|"live"|"demo"|"error">("loading"),[error,setError]=useState(""),[updated,setUpdated]=useState<Date|null>(null);
-  const refresh=useCallback(async()=>{if(!API_URL||!API_TOKEN){setStatus("demo");setError("Add the API URL and token to .env.local, then restart the app.");return}setStatus("loading");try{const u=new URL(API_URL);u.searchParams.set("action","data");u.searchParams.set("days","180");u.searchParams.set("token",API_TOKEN);const res=await fetch(u.toString(),{cache:"no-store"});const json=await res.json();const incoming:Day[]=json.daily??json.data??[];if(!json.ok||!incoming.length)throw new Error(json.error||"The connector returned no daily rows.");setRows(incoming.sort((a,b)=>a.date.localeCompare(b.date)));setStatus("live");setError("");setUpdated(new Date())}catch(e){setStatus("error");setError(e instanceof Error?e.message:"Could not refresh data.")}},[]);
-  useEffect(()=>{refresh();const t=window.setInterval(refresh,REFRESH_MS);return()=>window.clearInterval(t)},[refresh]);
-  const s=useMemo(()=>select(rows,period),[rows,period]),cur=agg(s.current),prior=agg(s.previous),ch={revenue:delta(cur.revenue,prior.revenue),orders:delta(cur.orders,prior.orders),sessions:delta(cur.sessions,prior.sessions),cvr:delta(cur.cvr,prior.cvr),spend:delta(cur.spend,prior.spend),roas:delta(cur.roas,prior.roas)},latest=rows.at(-1)!;
-  const channels=[{name:"Google Ads",...s.current.reduce((a,d)=>({spend:a.spend+d.google.spend,revenue:a.revenue+d.google.verifiedRevenue,orders:a.orders+d.google.verifiedOrders}),{spend:0,revenue:0,orders:0})},{name:"Meta Ads",...s.current.reduce((a,d)=>({spend:a.spend+d.meta.spend,revenue:a.revenue+d.meta.verifiedRevenue,orders:a.orders+d.meta.verifiedOrders}),{spend:0,revenue:0,orders:0})}];
-  return <main><header className="topbar"><div className="brand"><div className="mark">a</div><div><b>airth</b><span>MARKETING INTELLIGENCE</span></div></div><div className="status-wrap"><button className={`status ${status}`} onClick={refresh}>{status==="loading"?"Refreshing…":status==="live"?"● Live data":status==="error"?"● Connection issue":"● Demo data"}</button><span>{updated?`Updated ${updated.toLocaleTimeString("en-IN",{hour:"2-digit",minute:"2-digit"})}`:"Auto-refreshes every 5 min"}</span></div></header>
-    <section className="hero"><div><p>WEBSITE PERFORMANCE</p><h1>Marketing Command<br/>Center</h1><span>What changed, why it changed, and what to do next.</span></div><nav>{([['yesterday','Yesterday'],['7d','Last 7 days'],['30d','Last 30 days'],['month','This month']] as [Period,string][]).map(([id,label])=><button key={id} className={period===id?"active":""} onClick={()=>setPeriod(id)}>{label}</button>)}</nav></section>
-    {error&&<aside className={`notice ${status}`}>{error}<button onClick={refresh}>Try again</button></aside>}
-    <div className="range"><b>{s.current.length?`${dateLabel(s.current[0].date)}${s.current.length>1?` – ${dateLabel(s.current.at(-1)!.date)}`:""}`:"No data"}</b><span>Compared with the previous matching period</span></div>
-    <section className="kpis"><Kpi dark label="WEBSITE REVENUE" value={money(cur.revenue)} d={ch.revenue} note={`${Math.round(cur.orders)} orders`}/><Kpi label="ORDERS" value={Math.round(cur.orders).toLocaleString("en-IN")} d={ch.orders} note={`AOV ${money(cur.aov)}`}/><Kpi label="SESSIONS" value={Math.round(cur.sessions).toLocaleString("en-IN")} d={ch.sessions} note="GA4 sessions"/><Kpi label="CONVERSION RATE" value={pct(cur.cvr)} d={ch.cvr} note={`${pct(prior.cvr)} prior`}/><Kpi label="PAID MEDIA SPEND" value={money(cur.spend)} d={ch.spend} note={`CAC ${money(cur.cac)}`} invert/><Kpi label="BLENDED ROAS" value={`${cur.roas.toFixed(1)}×`} d={ch.roas} note={`Prior ${prior.roas.toFixed(1)}×`}/></section>
-    <section className="section"><div className="section-title"><i>01</i><div><h2>What you should know</h2><p>The signals worth your attention right now.</p></div></div><div className="insights"><article><small>PERFORMANCE</small><h3>Revenue {ch.revenue>=0?"grew":"fell"} {Math.abs(ch.revenue*100).toFixed(0)}%</h3><p>{Math.abs(ch.sessions)>=Math.abs(ch.cvr)?"Traffic":"Conversion"} was the strongest driver. Sessions moved {ch.sessions>=0?"up":"down"} {Math.abs(ch.sessions*100).toFixed(0)}%, while CVR moved {ch.cvr>=0?"up":"down"} {Math.abs(ch.cvr*100).toFixed(0)}%.</p></article><article><small>EFFICIENCY</small><h3>{ch.roas>=0?"Efficiency improved":"Efficiency needs attention"}</h3><p>Blended ROAS is {cur.roas.toFixed(1)}× and CAC is {money(cur.cac)}. Paid spend moved {ch.spend>=0?"up":"down"} {Math.abs(ch.spend*100).toFixed(0)}% versus the prior period.</p></article></div></section>
-    <section className="split"><div className="panel"><div className="panel-head"><div><small>30-DAY VIEW</small><h2>Revenue momentum</h2></div><b>{money(latest.revenue)}</b></div><Spark rows={rows.slice(-30)}/><div className="legend"><span>Latest: {dateLabel(latest.date)}</span><span>Auto-refresh: 5 minutes</span></div></div><div className="panel"><div className="panel-head"><div><small>VERIFIED SALES</small><h2>Google vs Meta</h2></div></div><div className="channels">{channels.map(c=>{const roas=c.spend?c.revenue/c.spend:0,cac=c.orders?c.spend/c.orders:0;return <article key={c.name}><b>{c.name}</b><div><span>Spend<strong>{money(c.spend)}</strong></span><span>ROAS<strong>{roas.toFixed(1)}×</strong></span><span>CAC<strong>{money(cac)}</strong></span></div></article>})}</div></div></section>
-    <section className="actions section"><div className="section-title"><i>02</i><div><h2>Recommended actions</h2><p>Three decisions for today.</p></div></div><ol><li><b>{ch.cvr<0?"Check website conversion":"Protect conversion gains"}</b><span>CVR is {ch.cvr>=0?"up":"down"} {Math.abs(ch.cvr*100).toFixed(0)}% versus the prior period.</span></li><li><b>{ch.roas>=0?"Scale carefully":"Review paid efficiency"}</b><span>ROAS is {cur.roas.toFixed(1)}× with {money(cur.spend)} in total spend.</span></li><li><b>Review platform allocation</b><span>{channels[0].spend?`Google verified ROAS ${(channels[0].revenue/channels[0].spend).toFixed(1)}×`:"Google has no verified spend"}; {channels[1].spend?`Meta ${(channels[1].revenue/channels[1].spend).toFixed(1)}×`:"Meta has no verified spend"}.</span></li></ol></section>
-  </main>
+export default async function HomePage() {
+  if (!(await isAuthenticated())) redirect("/login");
+  return <DashboardClient />;
 }

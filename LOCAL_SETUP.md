@@ -1,38 +1,23 @@
-# AIRTH Marketing Command Center — Local Setup
+# Local setup
 
-## First-time setup
-
-1. Install Node.js 22 or newer.
-2. Open this folder in VS Code.
-3. Create `.env.local` in the main folder, beside `package.json`.
-4. Add exactly these two lines using your real values:
-
-```env
-VITE_AIRTH_API_URL=https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec
-VITE_AIRTH_API_TOKEN=YOUR_PRIVATE_TOKEN
-```
-
-5. Open **Terminal → New Terminal** in VS Code and run:
+1. Duplicate `.env.example` and rename the copy `.env.local`.
+2. Replace its four placeholders with your private values.
+3. In VS Code, open **Terminal → New Terminal**.
+4. Run:
 
 ```bash
 npm install
 npm run dev
 ```
 
-6. Open the local URL shown in Terminal, normally `http://localhost:5173`.
+5. Open `http://localhost:3000`.
 
-## Automatic refresh
+Use the deployed Google Apps Script URL ending in `/exec`. Do not use `/dev`.
 
-- The app fetches fresh Google Sheet data immediately when opened.
-- It refreshes automatically every 5 minutes while open.
-- Click the status badge at the top to refresh immediately.
-- The source Google Sheet continues using its existing scheduled daily refresh.
+Generate a session secret on Mac with:
 
-## Connection status
+```bash
+openssl rand -base64 32
+```
 
-- **Live data**: the connector is working.
-- **Refreshing**: the app is currently requesting fresh data.
-- **Demo data**: `.env.local` is missing or incomplete.
-- **Connection issue**: click the badge to retry and read the message shown.
-
-Keep `.env.local` private. Never upload it to GitHub or share its token.
+Keep `.env.local` private. It is ignored by Git and must never be uploaded to GitHub.
