@@ -81,6 +81,31 @@ function collectKeys(value: unknown, depth = 0, out: string[] = []): string[] {
 }
 
 /**
+ * Reads Fastrr's own stage field, when present.
+ *
+ * Real payloads carry `latest_stage` with values like "PHONE_RECEIVED" — the
+ * platform stating the stage outright, which beats inferring it from field
+ * names. Inference stays as the fallback for payloads that omit it.
+ *
+ * This reads a value rather than a key name, which is safe: a stage label is
+ * not customer data. No other value in the payload is ever read.
+ */
+function declaredStage(value: unknown, depth = 0): string | null {
+  if (depth > 3 || value === null || typeof value !== "object") return null;
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (/^(latest_)?stage$|^stage_name$|^current_stage$/i.test(key) && typeof child === "string") {
+      const stage = child.trim().toUpperCase().replace(/[\s-]+/g, "_");
+      if (stage) return stage;
+    }
+    if (child && typeof child === "object") {
+      const nested = declaredStage(child, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+/**
  * Whether the payload carries a populated order identifier.
  *
  * Only emptiness is tested, never the value itself — an order id is a customer
@@ -136,7 +161,14 @@ export async function POST(request: NextRequest) {
       (typeof body.type === "string" && body.type) ||
       (typeof body.status === "string" && body.status) ||
       "";
-    stage = stageFrom(String(eventName), collectKeys(body), hasPopulatedOrderId(body));
+    // Fastrr's own stage field is authoritative when present — it must not be
+    // merged with field-name inference. A CART_INITIATED payload still carries
+    // a phone_number field, and inference would read that as a later stage,
+    // pushing every new cart one step down the funnel.
+    const declared = declaredStage(body);
+    stage = declared
+      ? stageFrom(declared, [], /ORDER/.test(declared) && hasPopulatedOrderId(body))
+      : stageFrom(String(eventName), collectKeys(body), hasPopulatedOrderId(body));
   } catch {
     // Malformed JSON is not retryable — acknowledge so Fastrr stops resending.
     return NextResponse.json({ ok: true, ignored: "unparseable payload" });
