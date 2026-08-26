@@ -15,6 +15,7 @@ import type {
   CredentialStatusView,
   GeoSummary,
   NewsItem,
+  SearchTermSummaryView,
   Section,
   TrafficSummary,
 } from "./types";
@@ -29,6 +30,9 @@ export type SectionData = {
   trafficAvailable: boolean;
   news: NewsItem[];
   credentials: CredentialStatusView[];
+  searchTerms: SearchTermSummaryView[];
+  wastedTerms: SearchTermSummaryView[];
+  wastedTermSpend: number;
 };
 
 const EMPTY: SectionData = {
@@ -41,13 +45,16 @@ const EMPTY: SectionData = {
   trafficAvailable: false,
   news: [],
   credentials: [],
+  searchTerms: [],
+  wastedTerms: [],
+  wastedTermSpend: 0,
 };
 
 /** Which endpoints each screen actually needs. */
 const NEEDS: Record<Section, Array<keyof typeof LOADERS>> = {
   dashboard: [],
   meta: ["campaigns"],
-  google: ["campaigns"],
+  google: ["campaigns", "searchTerms"],
   traffic: ["traffic"],
   cvr: ["geo"],
   shiprocket: [],
@@ -62,6 +69,7 @@ const LOADERS = {
   traffic: (range: string) => `/api/metrics/traffic?${range}`,
   news: () => `/api/news?limit=20`,
   credentials: () => `/api/health`,
+  searchTerms: (range: string) => `/api/metrics/search-terms?${range}`,
 };
 
 export function useSectionData(section: Section, start: string, end: string): SectionData {
@@ -108,6 +116,13 @@ export function useSectionData(section: Section, start: string, end: string): Se
                 return { ...previous, news: body.items || [] };
               case "credentials":
                 return { ...previous, credentials: body.credentials || [] };
+              case "searchTerms":
+                return {
+                  ...previous,
+                  searchTerms: body.terms || [],
+                  wastedTerms: body.wasted || [],
+                  wastedTermSpend: Number(body.wastedTotal) || 0,
+                };
               default:
                 return previous;
             }

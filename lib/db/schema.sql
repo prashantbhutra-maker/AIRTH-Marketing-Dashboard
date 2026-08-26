@@ -184,3 +184,48 @@ LEFT JOIN (
          SUM(verified_orders) verified_orders, SUM(clicks) clicks, SUM(impressions) impressions
   FROM platform_daily WHERE platform = 'google' GROUP BY date
 ) google ON google.date = d.date;
+
+-- Regional ad delivery, by location of presence — where people actually were
+-- when they saw the ad, not where the campaign was configured to target.
+-- Kept separate from geo_daily: that table joins GA4 sessions to commerce
+-- orders, whereas this is ad spend. Merging them would imply a session/order
+-- relationship to spend that does not exist at this grain.
+CREATE TABLE IF NOT EXISTS platform_geo_daily (
+  date          date        NOT NULL,
+  platform      text        NOT NULL,   -- 'meta' | 'google'
+  region        text        NOT NULL DEFAULT '',
+  country_code  text        NOT NULL DEFAULT '',
+  spend         numeric(14,2) NOT NULL DEFAULT 0,
+  impressions   bigint      NOT NULL DEFAULT 0,
+  clicks        bigint      NOT NULL DEFAULT 0,
+  synced_at     timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (date, platform, region)
+);
+
+CREATE INDEX IF NOT EXISTS platform_geo_daily_date_idx ON platform_geo_daily (date DESC, platform);
+
+-- Search terms and keywords. Answers "which queries are we paying for that
+-- never convert" — the cheapest waste to find in a search account.
+--
+-- `kind` separates the two: 'keyword' is what you chose to bid on, 'search_term'
+-- is what a person actually typed. They are different questions and must not be
+-- summed together.
+CREATE TABLE IF NOT EXISTS search_terms_daily (
+  date          date        NOT NULL,
+  platform      text        NOT NULL DEFAULT 'google',
+  kind          text        NOT NULL,   -- 'keyword' | 'search_term'
+  campaign_id   text        NOT NULL DEFAULT '',
+  campaign_name text        NOT NULL DEFAULT '',
+  term          text        NOT NULL DEFAULT '',
+  match_type    text        NOT NULL DEFAULT '',
+  spend         numeric(14,2) NOT NULL DEFAULT 0,
+  impressions   bigint      NOT NULL DEFAULT 0,
+  clicks        bigint      NOT NULL DEFAULT 0,
+  -- Google's own conversion count, kept for reference. NOT verified revenue:
+  -- it uses Google's attribution model, not commerce reconciliation.
+  google_conversions numeric(12,2) NOT NULL DEFAULT 0,
+  synced_at     timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (date, platform, kind, campaign_id, term, match_type)
+);
+
+CREATE INDEX IF NOT EXISTS search_terms_daily_date_idx ON search_terms_daily (date DESC, kind);

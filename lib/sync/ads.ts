@@ -17,7 +17,15 @@ import { fetchAttribution, type VerifiedAttribution } from "./commerce";
 
 export type AdsSyncResult = {
   rowsWritten: number;
-  platforms: Array<{ platform: string; days: number; campaigns: number; error?: string }>;
+  platforms: Array<{
+    platform: string;
+    days: number;
+    campaigns: number;
+    terms?: number;
+    regions?: number;
+    error?: string;
+  }>;
+  warnings: string[];
 };
 
 /**
@@ -59,6 +67,7 @@ function apportion<T extends { date: string; spend: number }>(
 export async function syncAds(startDate: string, endDate: string): Promise<AdsSyncResult> {
   const sql = requireSql();
   const platforms: AdsSyncResult["platforms"] = [];
+  const warnings: string[] = [];
   let rowsWritten = 0;
 
   // Fetched once and shared: both platforms attribute against the same orders,
@@ -126,10 +135,13 @@ export async function syncAds(startDate: string, endDate: string): Promise<AdsSy
   // ---------------------------------------------------------- google ads
   if (googleAds.configured()) {
     try {
-      const [daily, campaigns] = await Promise.all([
-        googleAds.fetchAccountDaily(startDate, endDate),
-        googleAds.fetchCampaignDaily(startDate, endDate),
-      ]);
+      // One call fetches all six reports. Daily and campaign are required; ad
+      // groups, keywords, search terms and regions degrade to empty with a
+      // warning, because Performance Max has no keywords and Google withholds
+      // search terms below its privacy thresholds.
+      const bundle = await googleAds.fetchAll(startDate, endDate);
+      const { daily, campaigns } = bundle;
+      warnings.push(...bundle.warnings.map((warning) => `Google Ads ${warning}`));
 
       const dailyVerified = apportion(daily, attribution, "google");
       await clearRange(sql, "platform_daily", startDate, endDate, { column: "platform", value: "google" });
@@ -163,7 +175,61 @@ export async function syncAds(startDate: string, endDate: string): Promise<AdsSy
         ]),
       });
 
-      platforms.push({ platform: "google", days: daily.length, campaigns: campaigns.length });
+      // ---- regional delivery -------------------------------------------
+      if (bundle.regions.length > 0) {
+        const byRegion = new Map<string, { date: string; region: string; country: string; spend: number; impressions: number; clicks: number }>();
+        for (const row of bundle.regions) {
+          const regionKey = `${row.date}|${row.region}`;
+          const entry = byRegion.get(regionKey) ?? {
+            date: row.date, region: row.region, country: row.countryCode,
+            spend: 0, impressions: 0, clicks: 0,
+          };
+          entry.spend += row.spend;
+          entry.impressions += row.impressions;
+          entry.clicks += row.clicks;
+          byRegion.set(regionKey, entry);
+        }
+        await clearRange(sql, "platform_geo_daily", startDate, endDate, { column: "platform", value: "google" });
+        rowsWritten += await upsert(sql, {
+          table: "platform_geo_daily",
+          columns: ["date", "platform", "region", "country_code", "spend", "impressions", "clicks"],
+          conflict: ["date", "platform", "region"],
+          rows: [...byRegion.values()].map((entry) => [
+            entry.date, "google", entry.region, entry.country,
+            entry.spend, entry.impressions, entry.clicks,
+          ]),
+        });
+      }
+
+      // ---- keywords and search terms -----------------------------------
+      const terms = [
+        ...bundle.keywords.map((row) => ({ ...row, kind: "keyword" as const })),
+        ...bundle.searchTerms.map((row) => ({ ...row, kind: "search_term" as const })),
+      ].filter((row) => row.term);
+
+      if (terms.length > 0) {
+        await clearRange(sql, "search_terms_daily", startDate, endDate, { column: "platform", value: "google" });
+        rowsWritten += await upsert(sql, {
+          table: "search_terms_daily",
+          columns: [
+            "date", "platform", "kind", "campaign_id", "campaign_name",
+            "term", "match_type", "spend", "impressions", "clicks", "google_conversions",
+          ],
+          conflict: ["date", "platform", "kind", "campaign_id", "term", "match_type"],
+          rows: terms.map((row) => [
+            row.date, "google", row.kind, row.campaignId, row.campaignName,
+            row.term, row.matchType, row.spend, row.impressions, row.clicks, row.googleConversions,
+          ]),
+        });
+      }
+
+      platforms.push({
+        platform: "google",
+        days: daily.length,
+        campaigns: campaigns.length,
+        terms: terms.length,
+        regions: bundle.regions.length,
+      });
     } catch (error) {
       platforms.push({
         platform: "google",
@@ -174,5 +240,5 @@ export async function syncAds(startDate: string, endDate: string): Promise<AdsSy
     }
   }
 
-  return { rowsWritten, platforms };
+  return { rowsWritten, platforms, warnings };
 }

@@ -10,6 +10,7 @@ import { requireSql } from "@/lib/db/client";
 import { upsert, clearRange } from "@/lib/db/upsert";
 import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
+import { isPaidFrom } from "@/lib/metrics/attribution";
 
 export type CommerceSyncResult = {
   rowsWritten: number;
@@ -36,7 +37,9 @@ export function attributionFromOrders(orders: shopify.NormalisedOrder[]): Verifi
     if (order.cancelled) continue;
     const net = order.revenue - order.refunded;
     for (const platform of ["meta", "google"] as const) {
-      if (!shopify.isPaidFrom(platform, order.source, order.medium)) continue;
+      // Campaign is passed for Meta's fallback: incomplete Meta UTMs still
+      // count when a real campaign name is present.
+      if (!isPaidFrom(platform, order.source, order.medium, order.campaign)) continue;
       const entry = attribution.get(key(order.date, platform)) ?? { orders: 0, revenue: 0 };
       entry.orders += 1;
       entry.revenue += net;

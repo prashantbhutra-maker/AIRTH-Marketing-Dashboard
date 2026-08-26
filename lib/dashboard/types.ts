@@ -188,3 +188,17 @@ export type CredentialStatusView = {
   rotateAfterDays: number | null;
   source: string;
 };
+
+/** A search term or keyword rolled up across a range. Google Ads only. */
+export type SearchTermSummaryView = {
+  term: string;
+  kind: "keyword" | "search_term";
+  campaignName: string;
+  matchType: string;
+  spend: number;
+  impressions: number;
+  clicks: number;
+  googleConversions: number;
+  ctr: number;
+  cpc: number;
+};

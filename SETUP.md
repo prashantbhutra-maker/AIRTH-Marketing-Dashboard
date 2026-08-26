@@ -128,8 +128,24 @@ GOOGLE_ADS_DEVELOPER_TOKEN     ads.google.com -> Tools -> API Center
 GOOGLE_ADS_CLIENT_ID           Cloud Console -> Credentials -> OAuth client
 GOOGLE_ADS_CLIENT_SECRET
 GOOGLE_ADS_REFRESH_TOKEN       one-time consent flow
-GOOGLE_ADS_CUSTOMER_ID         10 digits, no dashes
+GOOGLE_ADS_CUSTOMER_ID         9896512193   (your AIRTH account, dashes stripped)
 ```
+
+The connector reproduces everything the old Google Ads Script collected:
+
+| Report | Feeds |
+|---|---|
+| Daily account spend | Overview, blended ROAS |
+| Campaign | Google Ads Center campaign table |
+| Ad group | Campaign detail |
+| Keywords | What you bid on |
+| Search terms | **Queries spending without converting** |
+| Regional delivery | Regional spend, by location of presence |
+
+Ad groups, keywords, search terms and regions are optional: Performance Max has
+no keywords, and Google withholds search terms below its privacy thresholds.
+If any are unavailable the sync records a warning and continues — daily spend
+and campaigns are never lost to them.
 
 The developer token needs approval from Google for production access — basic
 access is usually granted quickly, but apply early.

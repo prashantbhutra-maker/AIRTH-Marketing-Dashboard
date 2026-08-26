@@ -224,14 +224,3 @@ export function configured(): boolean {
     readCredential("SHOPIFY_CLIENT_ID") !== null && readCredential("SHOPIFY_CLIENT_SECRET") !== null;
   return hasDirect || hasClient;
 }
-
-/** Recognises paid traffic from a platform's UTM tags. Mirrors the Apps Script rules. */
-export function isPaidFrom(platform: "meta" | "google", source: string, medium: string): boolean {
-  const s = source.toLowerCase();
-  const m = medium.toLowerCase();
-  const paidMedium = /^(cpc|ppc|paid|paidsocial|paid_social|paid-social|cpm|display)$/.test(m);
-  if (!paidMedium) return false;
-  return platform === "meta"
-    ? /(facebook|meta|instagram|ig|fb)/.test(s)
-    : /(google|youtube|gdn|adwords)/.test(s);
-}

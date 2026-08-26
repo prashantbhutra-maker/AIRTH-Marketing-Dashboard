@@ -11,10 +11,11 @@
  */
 
 import { channelAggregate, delta, money, compact } from "@/lib/dashboard/analytics";
-import type { CampaignSummary, Day } from "@/lib/dashboard/types";
+import type { CampaignSummary, Day, SearchTermSummaryView } from "@/lib/dashboard/types";
 import { Bars, LineChart } from "../charts";
 import { Decision, Metric, Panel, Unavailable } from "../ui";
 import { CampaignTable } from "./campaign-table";
+import { SearchTermPanels } from "./search-terms-panel";
 
 export function AdsCenter({
   type,
@@ -22,12 +23,19 @@ export function AdsCenter({
   previousRows,
   campaigns,
   campaignsAvailable,
+  searchTerms = [],
+  wastedTerms = [],
+  wastedTermSpend = 0,
 }: {
   type: "meta" | "google";
   rows: Day[];
   previousRows: Day[];
   campaigns: CampaignSummary[];
   campaignsAvailable: boolean;
+  /** Google Ads only — Meta has no query-level equivalent. */
+  searchTerms?: SearchTermSummaryView[];
+  wastedTerms?: SearchTermSummaryView[];
+  wastedTermSpend?: number;
 }) {
   const now = channelAggregate(rows, type);
   const before = channelAggregate(previousRows, type);
@@ -40,5 +48,6 @@ export function AdsCenter({
     {campaignsAvailable
       ? <CampaignTable campaigns={campaigns} label={label} />
       : <Unavailable title="Campaign, ad set, creative and geography breakdowns" text="The daily API contract currently exposes channel totals. Detailed campaign and regional sheets must be added to the API contract before this screen can rank or recommend individual ads safely." />}
+    {type === "google" && <SearchTermPanels terms={searchTerms} wasted={wastedTerms} wastedTotal={wastedTermSpend} />}
   </div>;
 }
