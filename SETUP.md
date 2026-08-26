@@ -161,12 +161,42 @@ Override with `NEWS_FEEDS` (comma-separated RSS URLs).
 
 ## Step 4 — Turn on the schedule
 
-`vercel.json` already declares the cron jobs. Vercel sets `CRON_SECRET`
-automatically for scheduled invocations.
+You are on the **Hobby** plan, which allows **2 cron jobs, daily only**, and caps
+functions at **60 seconds**. `vercel.json` therefore ships with no crons — a
+config exceeding those limits makes the whole deployment fail.
 
-**Plan limit:** Hobby allows 2 cron jobs, daily only. The five declared jobs need
-Pro. On Hobby, trim `vercel.json` to the two that matter most (commerce and ads)
-and rely on the inline realtime refresh.
+Nothing needs a cron until you have a database. Until then the dashboard reads
+the Apps Script endpoint, and the live counter refreshes itself on demand.
+
+**On Hobby**, add at most two, once a day, to `vercel.json`:
+
+```json
+{
+  "crons": [
+    { "path": "/api/cron/commerce",  "schedule": "0 1 * * *" },
+    { "path": "/api/cron/analytics", "schedule": "0 2 * * *" }
+  ]
+}
+```
+
+Run the others by hand when you need them (see the curl command above).
+
+**On Pro**, you get 40 crons on any schedule and 300-second functions, which is
+what the full pipeline is designed for:
+
+```json
+{
+  "crons": [
+    { "path": "/api/cron/commerce",  "schedule": "15 */2 * * *" },
+    { "path": "/api/cron/analytics", "schedule": "30 */2 * * *" },
+    { "path": "/api/cron/ads",       "schedule": "45 */2 * * *" },
+    { "path": "/api/cron/realtime",  "schedule": "*/5 * * * *" },
+    { "path": "/api/cron/news",      "schedule": "0 6,14 * * *" }
+  ]
+}
+```
+
+Vercel sets `CRON_SECRET` automatically for scheduled invocations.
 
 Check Data health in the dashboard after the first scheduled run — it shows when
 each connector last succeeded and what the error was if it did not.
