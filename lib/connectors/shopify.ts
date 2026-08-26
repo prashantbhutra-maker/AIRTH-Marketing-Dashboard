@@ -30,6 +30,7 @@ type ShopifyOrder = {
   currentTotalPriceSet?: Money;
   totalRefundedSet?: Money;
   shippingAddress?: { country?: string; province?: string; city?: string } | null;
+  customAttributes?: Array<{ key?: string; value?: string }> | null;
   customerJourneySummary?: {
     ready?: boolean;
     lastVisit?: {
@@ -62,9 +63,10 @@ query AIRTHOrders($cursor: String, $search: String!) {
       currentTotalPriceSet { shopMoney { amount currencyCode } }
       totalRefundedSet { shopMoney { amount currencyCode } }
       shippingAddress { country province city }
+      customAttributes { key value }
       customerJourneySummary {
         ready
-        lastVisit { utmParameters { source medium campaign content term } }
+        lastVisit { utmParameters { source medium campaign } }
       }
     }
   }
@@ -161,6 +163,43 @@ function reportingDate(isoTimestamp: string): string {
 
 const amount = (money: Money | undefined) => Number(money?.shopMoney?.amount) || 0;
 
+/**
+ * Pulls UTM values out of an order's custom attributes.
+ *
+ * This is the path that actually works here. AIRTH's checkout runs through
+ * Fastrr / Shiprocket smart cart rather than Shopify's native checkout, so
+ * Shopify never observes the browsing session and `customerJourneySummary.
+ * lastVisit` is null on every order. The checkout forwards the UTMs as order
+ * attributes instead, which is where the Apps Script connector read them.
+ *
+ * Keys are matched loosely (`utm_source`, `utmSource`, `UTM Source` all work)
+ * because what arrives depends on how the storefront was tagged.
+ */
+function utmFromAttributes(
+  attributes: Array<{ key?: string; value?: string }> | null | undefined,
+): { source: string; medium: string; campaign: string } {
+  const wanted: Record<string, "source" | "medium" | "campaign"> = {
+    utmsource: "source",
+    utmmedium: "medium",
+    utmcampaign: "campaign",
+  };
+  const found: { source: string; medium: string; campaign: string } = {
+    source: "",
+    medium: "",
+    campaign: "",
+  };
+
+  for (const attribute of attributes ?? []) {
+    const key = String(attribute?.key ?? "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+    const target = wanted[key];
+    const value = String(attribute?.value ?? "").trim();
+    // First non-empty value wins; duplicates appear when a cart is rebuilt.
+    if (target && value && !found[target]) found[target] = value;
+  }
+
+  return found;
+}
+
 export type NormalisedOrder = {
   date: string;
   orderId: string;
@@ -199,7 +238,16 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
   return orders
     .filter((order) => !order.test)
     .map((order) => {
-      const utm = order.customerJourneySummary?.lastVisit?.utmParameters ?? null;
+      // Order attributes first: with a headless checkout they are the only
+      // populated source. The journey path stays as a fallback for any order
+      // that does come through Shopify's own checkout.
+      const fromAttributes = utmFromAttributes(order.customAttributes);
+      const fromJourney = order.customerJourneySummary?.lastVisit?.utmParameters ?? null;
+      const utm = {
+        source: fromAttributes.source || fromJourney?.source || "",
+        medium: fromAttributes.medium || fromJourney?.medium || "",
+        campaign: fromAttributes.campaign || fromJourney?.campaign || "",
+      };
       return {
         date: reportingDate(order.createdAt),
         orderId: order.id,
@@ -209,9 +257,9 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
         country: order.shippingAddress?.country ?? "",
         state: order.shippingAddress?.province ?? "",
         city: order.shippingAddress?.city ?? "",
-        source: (utm?.source ?? "").trim().toLowerCase(),
-        medium: (utm?.medium ?? "").trim().toLowerCase(),
-        campaign: (utm?.campaign ?? "").trim(),
+        source: utm.source.trim().toLowerCase(),
+        medium: utm.medium.trim().toLowerCase(),
+        campaign: utm.campaign.trim(),
       };
     })
     .filter((order) => order.date >= startDate && order.date <= endDate);
