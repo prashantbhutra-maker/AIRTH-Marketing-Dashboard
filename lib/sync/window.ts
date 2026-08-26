@@ -10,8 +10,14 @@
 
 import { shiftDays, today } from "@/lib/metrics/range";
 
-/** Default trailing window. Wide enough for late attribution, cheap enough to run hourly. */
-export const DEFAULT_LOOKBACK_DAYS = 14;
+/**
+ * Default trailing window.
+ *
+ * Seven days covers the bulk of late attribution and restatement while leaving a
+ * sync comfortably inside the 60-second function limit on Vercel's Hobby plan.
+ * Pass ?days= for a wider backfill when running one by hand.
+ */
+export const DEFAULT_LOOKBACK_DAYS = 7;
 
 /** A backfill is capped so one request cannot exceed the function time limit. */
 export const MAX_LOOKBACK_DAYS = 365;

@@ -7,7 +7,7 @@ import { syncAnalytics } from "@/lib/sync/analytics";
 import { syncWindow } from "@/lib/sync/window";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 300;
+export const maxDuration = 60;
 
 export async function GET(request: NextRequest) {
   const denied = requireCron(request);

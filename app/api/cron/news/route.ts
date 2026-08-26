@@ -7,7 +7,7 @@ import { upsert } from "@/lib/db/upsert";
 import { fetchNews } from "@/lib/connectors/news";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 120;
+export const maxDuration = 60;
 
 export async function GET(request: NextRequest) {
   const denied = requireCron(request);
