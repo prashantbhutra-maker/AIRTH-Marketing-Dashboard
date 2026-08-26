@@ -1,0 +1,41 @@
+/** Executive dashboard — the four headline numbers and what moved them. */
+
+import { aggregate, compact, delta, money } from "@/lib/dashboard/analytics";
+import type { Day, Realtime } from "@/lib/dashboard/types";
+import { LineChart } from "../charts";
+import { ChannelPanel, DriverList, Metric, Panel } from "../ui";
+
+type Aggregate = ReturnType<typeof aggregate>;
+
+export function Overview({
+  rows,
+  current,
+  previous,
+  realtime,
+}: {
+  rows: Day[];
+  current: Aggregate;
+  previous: Aggregate;
+  realtime?: Realtime;
+}) {
+  const metrics = [
+    { label: "Official revenue", value: money(current.revenue), change: delta(current.revenue, previous.revenue), note: "Shiprocket / commerce ledger" },
+    { label: "Official orders", value: compact(current.orders), change: delta(current.orders, previous.orders), note: `AOV ${money(current.aov)}` },
+    { label: "GA4 sessions", value: compact(current.sessions), change: delta(current.sessions, previous.sessions), note: `${current.cvr.toFixed(2)}% CVR` },
+    // Spend rising is not automatically good news, so this card inverts the tone.
+    { label: "Total ad spend", value: money(current.spend), change: delta(current.spend, previous.spend), note: `${current.roas.toFixed(2)}× blended ROAS`, invert: true },
+  ];
+
+  return <div className="page-stack">
+    <div className="metric-grid">{metrics.map((metric) => <Metric key={metric.label} {...metric} />)}</div>
+    <div className="two-col wide-left">
+      <Panel title="Revenue and spend" subtitle="Daily official revenue against paid-media investment"><LineChart rows={rows} series={[{ key: "revenue", label: "Revenue", color: "#ededed" }, { key: "spend", label: "Spend", color: "#818cf8" }]} /></Panel>
+      <Panel title="Live now" subtitle="Last 30 minutes / checkout webhook">
+        <div className="live-kpis"><b>{realtime?.ga4?.summary?.activeUsers ?? 0}<span>active users</span></b><b>{realtime?.fastrr?.funnel?.cartInitiated ?? 0}<span>carts</span></b><b>{realtime?.fastrr?.funnel?.orderPlaced ?? 0}<span>orders</span></b></div>
+        <p className="muted">Auto-refreshes every 10 seconds. Historical source refreshes remain scheduled separately.</p>
+      </Panel>
+    </div>
+    <div className="two-col"><ChannelPanel name="Meta" rows={rows} type="meta" /><ChannelPanel name="Google" rows={rows} type="google" /></div>
+    <Panel title="What changed" subtitle="Deterministic signals from the selected and comparison periods"><DriverList current={current} previous={previous} /></Panel>
+  </div>;
+}

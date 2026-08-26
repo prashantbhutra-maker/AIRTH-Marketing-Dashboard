@@ -1,0 +1,231 @@
+-- AIRTH Marketing Dashboard — canonical store
+--
+-- Written by the cron sync jobs, read by the dashboard. The dashboard never
+-- calls a platform API on the request path; every screen reads from here, which
+-- is what makes page loads instant and immune to upstream timeouts.
+--
+-- Every table is keyed so that re-running a sync overwrites rather than
+-- duplicates. Syncs are therefore safe to retry and safe to overlap.
+--
+-- All dates are calendar dates in Asia/Kolkata, matching the Apps Script
+-- pipeline this replaces. Never store a timestamp in a `date` column without
+-- converting it to that zone first.
+
+CREATE TABLE IF NOT EXISTS platform_daily (
+  date              date        NOT NULL,
+  platform          text        NOT NULL,   -- 'meta' | 'google'
+  account_id        text        NOT NULL DEFAULT '',
+  spend             numeric(14,2) NOT NULL DEFAULT 0,
+  impressions       bigint      NOT NULL DEFAULT 0,
+  clicks            bigint      NOT NULL DEFAULT 0,
+  -- "verified" means reconciled against commerce UTM data, not platform-reported.
+  verified_orders   integer     NOT NULL DEFAULT 0,
+  verified_revenue  numeric(14,2) NOT NULL DEFAULT 0,
+  synced_at         timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (date, platform, account_id)
+);
+
+CREATE TABLE IF NOT EXISTS commerce_daily (
+  date        date        NOT NULL,
+  source      text        NOT NULL,        -- 'shiprocket' (official) | 'shopify' (validation)
+  orders      integer     NOT NULL DEFAULT 0,
+  revenue     numeric(14,2) NOT NULL DEFAULT 0,
+  cancelled   integer     NOT NULL DEFAULT 0,
+  returned    integer     NOT NULL DEFAULT 0,
+  synced_at   timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (date, source)
+);
+
+CREATE TABLE IF NOT EXISTS sessions_daily (
+  date        date        NOT NULL PRIMARY KEY,
+  sessions    bigint      NOT NULL DEFAULT 0,
+  users       bigint      NOT NULL DEFAULT 0,
+  new_users   bigint      NOT NULL DEFAULT 0,
+  views       bigint      NOT NULL DEFAULT 0,
+  engaged     bigint      NOT NULL DEFAULT 0,
+  add_to_cart bigint      NOT NULL DEFAULT 0,
+  checkouts   bigint      NOT NULL DEFAULT 0,
+  synced_at   timestamptz NOT NULL DEFAULT now()
+);
+
+-- Answers "which cities convert". Sessions come from GA4, orders and revenue
+-- from official commerce data; they are joined on (date, state, city).
+CREATE TABLE IF NOT EXISTS geo_daily (
+  date      date        NOT NULL,
+  state     text        NOT NULL DEFAULT '',
+  city      text        NOT NULL DEFAULT '',
+  sessions  bigint      NOT NULL DEFAULT 0,
+  orders    integer     NOT NULL DEFAULT 0,
+  revenue   numeric(14,2) NOT NULL DEFAULT 0,
+  synced_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (date, state, city)
+);
+
+CREATE INDEX IF NOT EXISTS geo_daily_date_idx ON geo_daily (date DESC);
+
+-- Answers "which ads are working" and "where are we losing money".
+CREATE TABLE IF NOT EXISTS campaign_daily (
+  date              date        NOT NULL,
+  platform          text        NOT NULL,   -- 'meta' | 'google'
+  account_id        text        NOT NULL DEFAULT '',
+  campaign_id       text        NOT NULL DEFAULT '',
+  campaign_name     text        NOT NULL DEFAULT '',
+  adset_id          text        NOT NULL DEFAULT '',
+  adset_name        text        NOT NULL DEFAULT '',
+  ad_id             text        NOT NULL DEFAULT '',
+  ad_name           text        NOT NULL DEFAULT '',
+  spend             numeric(14,2) NOT NULL DEFAULT 0,
+  impressions       bigint      NOT NULL DEFAULT 0,
+  clicks            bigint      NOT NULL DEFAULT 0,
+  verified_orders   integer     NOT NULL DEFAULT 0,
+  verified_revenue  numeric(14,2) NOT NULL DEFAULT 0,
+  synced_at         timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (date, platform, account_id, campaign_id, adset_id, ad_id)
+);
+
+CREATE INDEX IF NOT EXISTS campaign_daily_date_idx ON campaign_daily (date DESC, platform);
+
+CREATE TABLE IF NOT EXISTS traffic_daily (
+  date          date        NOT NULL,
+  source        text        NOT NULL DEFAULT '',
+  medium        text        NOT NULL DEFAULT '',
+  campaign      text        NOT NULL DEFAULT '',
+  landing_page  text        NOT NULL DEFAULT '',
+  sessions      bigint      NOT NULL DEFAULT 0,
+  orders        integer     NOT NULL DEFAULT 0,
+  revenue       numeric(14,2) NOT NULL DEFAULT 0,
+  synced_at     timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (date, source, medium, campaign, landing_page)
+);
+
+CREATE INDEX IF NOT EXISTS traffic_daily_date_idx ON traffic_daily (date DESC);
+
+-- One row, continuously overwritten. Realtime data has no history worth keeping
+-- and storing every 30-second poll would bloat the table for no analytical gain.
+CREATE TABLE IF NOT EXISTS realtime_snapshot (
+  id            integer     PRIMARY KEY DEFAULT 1,
+  payload       jsonb       NOT NULL,
+  captured_at   timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT realtime_snapshot_singleton CHECK (id = 1)
+);
+
+-- Aggregate checkout funnel counts, bucketed by minute. Deliberately holds no
+-- customer identifiers: no name, phone, email, address, cart ID, or order ID.
+CREATE TABLE IF NOT EXISTS checkout_events (
+  bucket      timestamptz NOT NULL,
+  stage       text        NOT NULL,
+  count       integer     NOT NULL DEFAULT 0,
+  PRIMARY KEY (bucket, stage)
+);
+
+CREATE INDEX IF NOT EXISTS checkout_events_bucket_idx ON checkout_events (bucket DESC);
+
+CREATE TABLE IF NOT EXISTS news_items (
+  url           text        PRIMARY KEY,
+  title         text        NOT NULL,
+  source        text        NOT NULL DEFAULT '',
+  summary       text        NOT NULL DEFAULT '',
+  topic         text        NOT NULL DEFAULT '',
+  published_at  timestamptz,
+  fetched_at    timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS news_items_published_idx ON news_items (published_at DESC NULLS LAST);
+
+-- Powers the Data health screen: what ran, when, and what broke.
+CREATE TABLE IF NOT EXISTS sync_runs (
+  id            bigserial   PRIMARY KEY,
+  connector     text        NOT NULL,
+  started_at    timestamptz NOT NULL DEFAULT now(),
+  finished_at   timestamptz,
+  status        text        NOT NULL DEFAULT 'running',  -- running | ok | partial | failed
+  rows_written  integer     NOT NULL DEFAULT 0,
+  duration_ms   integer,
+  error         text
+);
+
+CREATE INDEX IF NOT EXISTS sync_runs_connector_idx ON sync_runs (connector, started_at DESC);
+
+-- The dashboard's primary read. One row per day with every source joined,
+-- so the overview screen is a single indexed scan rather than six queries.
+CREATE OR REPLACE VIEW daily_rollup AS
+SELECT
+  d.date,
+  COALESCE(c.orders, 0)                                        AS orders,
+  COALESCE(c.revenue, 0)                                       AS revenue,
+  COALESCE(s.sessions, 0)                                      AS sessions,
+  COALESCE(meta.spend, 0) + COALESCE(google.spend, 0)          AS spend,
+  COALESCE(meta.spend, 0)                                      AS meta_spend,
+  COALESCE(meta.verified_revenue, 0)                           AS meta_verified_revenue,
+  COALESCE(meta.verified_orders, 0)                            AS meta_verified_orders,
+  COALESCE(meta.clicks, 0)                                     AS meta_clicks,
+  COALESCE(meta.impressions, 0)                                AS meta_impressions,
+  COALESCE(google.spend, 0)                                    AS google_spend,
+  COALESCE(google.verified_revenue, 0)                         AS google_verified_revenue,
+  COALESCE(google.verified_orders, 0)                          AS google_verified_orders,
+  COALESCE(google.clicks, 0)                                   AS google_clicks,
+  COALESCE(google.impressions, 0)                              AS google_impressions
+FROM (
+  SELECT date FROM commerce_daily
+  UNION SELECT date FROM sessions_daily
+  UNION SELECT date FROM platform_daily
+) d
+LEFT JOIN commerce_daily c
+  ON c.date = d.date AND c.source = 'shiprocket'
+LEFT JOIN sessions_daily s
+  ON s.date = d.date
+LEFT JOIN (
+  SELECT date, SUM(spend) spend, SUM(verified_revenue) verified_revenue,
+         SUM(verified_orders) verified_orders, SUM(clicks) clicks, SUM(impressions) impressions
+  FROM platform_daily WHERE platform = 'meta' GROUP BY date
+) meta ON meta.date = d.date
+LEFT JOIN (
+  SELECT date, SUM(spend) spend, SUM(verified_revenue) verified_revenue,
+         SUM(verified_orders) verified_orders, SUM(clicks) clicks, SUM(impressions) impressions
+  FROM platform_daily WHERE platform = 'google' GROUP BY date
+) google ON google.date = d.date;
+
+-- Regional ad delivery, by location of presence — where people actually were
+-- when they saw the ad, not where the campaign was configured to target.
+-- Kept separate from geo_daily: that table joins GA4 sessions to commerce
+-- orders, whereas this is ad spend. Merging them would imply a session/order
+-- relationship to spend that does not exist at this grain.
+CREATE TABLE IF NOT EXISTS platform_geo_daily (
+  date          date        NOT NULL,
+  platform      text        NOT NULL,   -- 'meta' | 'google'
+  region        text        NOT NULL DEFAULT '',
+  country_code  text        NOT NULL DEFAULT '',
+  spend         numeric(14,2) NOT NULL DEFAULT 0,
+  impressions   bigint      NOT NULL DEFAULT 0,
+  clicks        bigint      NOT NULL DEFAULT 0,
+  synced_at     timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (date, platform, region)
+);
+
+CREATE INDEX IF NOT EXISTS platform_geo_daily_date_idx ON platform_geo_daily (date DESC, platform);
+
+-- Search terms and keywords. Answers "which queries are we paying for that
+-- never convert" — the cheapest waste to find in a search account.
+--
+-- `kind` separates the two: 'keyword' is what you chose to bid on, 'search_term'
+-- is what a person actually typed. They are different questions and must not be
+-- summed together.
+CREATE TABLE IF NOT EXISTS search_terms_daily (
+  date          date        NOT NULL,
+  platform      text        NOT NULL DEFAULT 'google',
+  kind          text        NOT NULL,   -- 'keyword' | 'search_term'
+  campaign_id   text        NOT NULL DEFAULT '',
+  campaign_name text        NOT NULL DEFAULT '',
+  term          text        NOT NULL DEFAULT '',
+  match_type    text        NOT NULL DEFAULT '',
+  spend         numeric(14,2) NOT NULL DEFAULT 0,
+  impressions   bigint      NOT NULL DEFAULT 0,
+  clicks        bigint      NOT NULL DEFAULT 0,
+  -- Google's own conversion count, kept for reference. NOT verified revenue:
+  -- it uses Google's attribution model, not commerce reconciliation.
+  google_conversions numeric(12,2) NOT NULL DEFAULT 0,
+  synced_at     timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (date, platform, kind, campaign_id, term, match_type)
+);
+
+CREATE INDEX IF NOT EXISTS search_terms_daily_date_idx ON search_terms_daily (date DESC, kind);

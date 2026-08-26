@@ -1,0 +1,154 @@
+"use client";
+
+/**
+ * Dashboard data loading.
+ *
+ * The history and the live counters have completely different refresh needs, so
+ * they are fetched separately:
+ *
+ *   - history  : hundreds of KB, changes once per sync  -> fetched on mount
+ *   - realtime : a couple of KB, changes constantly     -> polled every 10s
+ *
+ * The previous version polled both together every 10 seconds at 730 days, so
+ * each tab pulled roughly 84MB an hour to keep one active-user counter current,
+ * and exhausted the upstream quota doing it.
+ *
+ * History is extended on demand: picking a custom range that predates what is
+ * loaded triggers one wider refetch rather than over-fetching up front.
+ */
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { Day, Payload, Realtime, SourceStatus } from "./types";
+
+// Kept at 10s to match the interval the Live panel states on screen.
+// At ~2KB a poll this is cheap; the old cost was the 234KB payload, not the cadence.
+const REALTIME_POLL_MS = 10_000;
+const INITIAL_DAYS = 400;
+const MAX_DAYS = 1095;
+
+export type ConnectionStatus = "loading" | "live" | "error";
+
+export type DashboardData = {
+  payload: Payload;
+  status: ConnectionStatus;
+  updated: Date | undefined;
+  /** Re-fetches both history and live counters. */
+  refresh: () => void;
+  /** Widens the loaded history if `date` predates it. Safe to call repeatedly. */
+  ensureHistoryFrom: (date: string) => void;
+};
+
+const EMPTY: Payload = { ok: false, daily: [], sourceStatus: [] };
+
+type HistoryResponse = {
+  ok: boolean;
+  daily?: Day[];
+  sourceStatus?: SourceStatus[];
+  generatedAt?: string;
+  availableRange?: { from?: string; to?: string };
+  error?: string;
+};
+
+type RealtimeResponse = { ok: boolean; realtime?: Realtime; error?: string };
+
+/** Sends the browser to the login screen when the session has expired. */
+function redirectIfSignedOut(response: Response): boolean {
+  if (response.status === 401) {
+    location.href = "/login";
+    return true;
+  }
+  return false;
+}
+
+export function useDashboardData(): DashboardData {
+  const [payload, setPayload] = useState<Payload>(EMPTY);
+  const [status, setStatus] = useState<ConnectionStatus>("loading");
+  const [updated, setUpdated] = useState<Date>();
+  const [days, setDays] = useState(INITIAL_DAYS);
+
+  // Tracked in a ref so the polling effect never re-subscribes when history
+  // arrives; re-creating the interval on every data change is how a 10s poll
+  // quietly becomes a much faster one.
+  const daysRef = useRef(days);
+  daysRef.current = days;
+
+  const loadHistory = useCallback(async (requestedDays: number) => {
+    try {
+      const response = await fetch(`/api/metrics/daily?days=${requestedDays}`, { cache: "no-store" });
+      if (redirectIfSignedOut(response)) return;
+      const body = (await response.json()) as HistoryResponse;
+      if (!response.ok || !body.ok) throw new Error(body.error || "History request failed");
+
+      setPayload((previous) => ({
+        ...previous,
+        ok: true,
+        daily: body.daily || [],
+        sourceStatus: body.sourceStatus || [],
+        generatedAt: body.generatedAt,
+        availableRange: body.availableRange,
+        error: undefined,
+      }));
+      setStatus("live");
+      setUpdated(new Date());
+    } catch (error) {
+      setStatus("error");
+      setPayload((previous) => ({
+        ...previous,
+        error: error instanceof Error ? error.message : "Unable to load history",
+      }));
+    }
+  }, []);
+
+  const loadRealtime = useCallback(async () => {
+    try {
+      const response = await fetch("/api/metrics/realtime", { cache: "no-store" });
+      if (redirectIfSignedOut(response)) return;
+      const body = (await response.json()) as RealtimeResponse;
+      if (!response.ok || !body.ok) throw new Error(body.error || "Realtime request failed");
+
+      setPayload((previous) => ({ ...previous, realtime: body.realtime }));
+      setStatus("live");
+      setUpdated(new Date());
+    } catch {
+      // A realtime blip must not blank the historical view that is already on
+      // screen, so this records the state without discarding loaded data.
+      setStatus("error");
+    }
+  }, []);
+
+  const refresh = useCallback(() => {
+    void loadHistory(daysRef.current);
+    void loadRealtime();
+  }, [loadHistory, loadRealtime]);
+
+  useEffect(() => {
+    void loadHistory(days);
+  }, [loadHistory, days]);
+
+  useEffect(() => {
+    void loadRealtime();
+    // Polling a hidden tab wastes battery and API budget for numbers nobody is
+    // reading, so the tick is skipped while backgrounded and fires once on return.
+    const tick = () => {
+      if (document.visibilityState === "visible") void loadRealtime();
+    };
+    const timer = window.setInterval(tick, REALTIME_POLL_MS);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void loadRealtime();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [loadRealtime]);
+
+  const ensureHistoryFrom = useCallback((date: string) => {
+    if (!date) return;
+    const wanted = Math.ceil((Date.now() - Date.parse(`${date}T00:00:00Z`)) / 86_400_000) + 7;
+    if (!Number.isFinite(wanted)) return;
+    setDays((current) => (wanted > current ? Math.min(MAX_DAYS, wanted) : current));
+  }, []);
+
+  return { payload, status, updated, refresh, ensureHistoryFrom };
+}

@@ -1,0 +1,126 @@
+/* Responsive rules for the first-generation shell */
+
+@media(max-width:1100px) {
+  .date-panel {
+    align-items:stretch;
+    flex-direction:column;
+  }
+
+  .date-grid {
+    justify-content:space-between;
+  }
+
+  .metric-grid {
+    grid-template-columns:repeat(2,1fr);
+  }
+
+  .two-column {
+    grid-template-columns:1fr;
+  }
+
+  .connector-grid {
+    grid-template-columns:repeat(3,1fr);
+  }
+}
+
+@media(max-width:760px) {
+  .dashboard-shell {
+    padding:0 16px 45px;
+  }
+
+  .topbar {
+    height:68px;
+  }
+
+  .airth-logo span, .command, .updated {
+    display:none;
+  }
+
+  .page-heading {
+    padding:44px 0 28px;
+  }
+
+  .page-heading h1 {
+    font-size:48px;
+    letter-spacing:-2.5px;
+  }
+
+  .freshness {
+    display:none;
+  }
+
+  .preset-tabs {
+    overflow-x:auto;
+  }
+
+  .preset-tabs button {
+    white-space:nowrap;
+  }
+
+  .date-grid {
+    flex-direction:column;
+  }
+
+  .date-grid label {
+    display:grid;
+    grid-template-columns:1fr 1fr 22px 1fr;
+  }
+
+  .date-grid label>input:first-of-type {
+    grid-column:1/3;
+  }
+
+  .metric-grid, .insight-grid {
+    grid-template-columns:1fr;
+  }
+
+  .connector-grid {
+    grid-template-columns:1fr 1fr;
+  }
+
+  .range-line span:last-child, .section-head>small {
+    display:none;
+  }
+
+  .login-page {
+    grid-template-columns:1fr;
+  }
+
+  .login-visual {
+    min-height:38vh;
+    padding:30px;
+    border:0;
+    border-bottom:1px solid var(--line);
+  }
+
+  .login-statement h1 {
+    font-size:52px;
+    letter-spacing:-3px;
+  }
+
+  .login-statement p, .login-meta {
+    display:none;
+  }
+
+  .login-panel {
+    padding:44px 24px;
+  }
+}
+
+@media(max-width:470px) {
+  .connector-grid {
+    grid-template-columns:1fr;
+  }
+
+  .funnel {
+    grid-template-columns:1fr 1fr;
+  }
+
+  .site-footer {
+    flex-wrap:wrap;
+  }
+
+  .site-footer span:last-child {
+    margin-left:0;
+  }
+}

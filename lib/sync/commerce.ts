@@ -1,0 +1,216 @@
+/**
+ * Commerce sync — orders, revenue, geography, and UTM attribution.
+ *
+ * Shiprocket is official for orders and revenue. Shopify supplies the two things
+ * Shiprocket cannot: which UTM brought the order, and a reliable shipping city.
+ * They are written to different tables and never summed together.
+ */
+
+import { requireSql } from "@/lib/db/client";
+import { upsert, clearRange } from "@/lib/db/upsert";
+import * as shiprocket from "@/lib/connectors/shiprocket";
+import * as shopify from "@/lib/connectors/shopify";
+import { isPaidFrom } from "@/lib/metrics/attribution";
+
+export type CommerceSyncResult = {
+  rowsWritten: number;
+  shiprocketOrders: number;
+  shopifyOrders: number;
+  warnings: string[];
+};
+
+/**
+ * Attribution by date and platform, derived from Shopify's last-visit UTM.
+ *
+ * This is the "verified" figure the ads screens show. It is intentionally
+ * stricter than what Meta or Google report: an order counts for a platform only
+ * if the customer's own last recorded visit carried that platform's paid UTM.
+ */
+export type VerifiedAttribution = Map<string, { orders: number; revenue: number }>;
+
+const key = (date: string, platform: string) => `${date}|${platform}`;
+
+export function attributionFromOrders(orders: shopify.NormalisedOrder[]): VerifiedAttribution {
+  const attribution: VerifiedAttribution = new Map();
+
+  for (const order of orders) {
+    if (order.cancelled) continue;
+    const net = order.revenue - order.refunded;
+    for (const platform of ["meta", "google"] as const) {
+      // Campaign is passed for Meta's fallback: incomplete Meta UTMs still
+      // count when a real campaign name is present.
+      if (!isPaidFrom(platform, order.source, order.medium, order.campaign)) continue;
+      const entry = attribution.get(key(order.date, platform)) ?? { orders: 0, revenue: 0 };
+      entry.orders += 1;
+      entry.revenue += net;
+      attribution.set(key(order.date, platform), entry);
+    }
+  }
+
+  return attribution;
+}
+
+export async function syncCommerce(startDate: string, endDate: string): Promise<CommerceSyncResult> {
+  const sql = requireSql();
+  const warnings: string[] = [];
+  let rowsWritten = 0;
+
+  // Fetched in parallel: neither depends on the other, and each is the slow part
+  // of its own request chain.
+  const [shiprocketResult, shopifyResult] = await Promise.allSettled([
+    shiprocket.configured() ? shiprocket.fetchOrders(startDate, endDate) : Promise.resolve([]),
+    shopify.configured() ? shopify.fetchOrders(startDate, endDate) : Promise.resolve([]),
+  ]);
+
+  const shiprocketOrders =
+    shiprocketResult.status === "fulfilled" ? shiprocketResult.value : [];
+  if (shiprocketResult.status === "rejected") {
+    warnings.push(`Shiprocket: ${shiprocketResult.reason}`);
+  }
+
+  const shopifyOrders = shopifyResult.status === "fulfilled" ? shopifyResult.value : [];
+  if (shopifyResult.status === "rejected") {
+    warnings.push(`Shopify: ${shopifyResult.reason}`);
+  }
+
+  // ---------------------------------------------------- official commerce
+  if (shiprocketOrders.length > 0) {
+    const byDate = new Map<string, { orders: number; revenue: number; cancelled: number; returned: number }>();
+    for (const order of shiprocketOrders) {
+      const entry = byDate.get(order.date) ?? { orders: 0, revenue: 0, cancelled: 0, returned: 0 };
+      if (order.cancelled) {
+        entry.cancelled += 1;
+      } else {
+        entry.orders += 1;
+        entry.revenue += order.revenue;
+      }
+      if (order.returned) entry.returned += 1;
+      byDate.set(order.date, entry);
+    }
+
+    rowsWritten += await upsert(sql, {
+      table: "commerce_daily",
+      columns: ["date", "source", "orders", "revenue", "cancelled", "returned"],
+      conflict: ["date", "source"],
+      rows: [...byDate.entries()].map(([date, entry]) => [
+        date,
+        "shiprocket",
+        entry.orders,
+        entry.revenue,
+        entry.cancelled,
+        entry.returned,
+      ]),
+    });
+  }
+
+  // ------------------------------------------------- shopify validation
+  if (shopifyOrders.length > 0) {
+    const byDate = new Map<string, { orders: number; revenue: number; cancelled: number }>();
+    for (const order of shopifyOrders) {
+      const entry = byDate.get(order.date) ?? { orders: 0, revenue: 0, cancelled: 0 };
+      if (order.cancelled) {
+        entry.cancelled += 1;
+      } else {
+        entry.orders += 1;
+        entry.revenue += order.revenue - order.refunded;
+      }
+      byDate.set(order.date, entry);
+    }
+
+    rowsWritten += await upsert(sql, {
+      table: "commerce_daily",
+      columns: ["date", "source", "orders", "revenue", "cancelled", "returned"],
+      conflict: ["date", "source"],
+      rows: [...byDate.entries()].map(([date, entry]) => [
+        date,
+        "shopify",
+        entry.orders,
+        entry.revenue,
+        entry.cancelled,
+        0,
+      ]),
+    });
+  }
+
+  // -------------------------------------------------------- geography
+  // Orders and revenue by city. Sessions are filled in separately by the GA4
+  // sync, which is why this updates only the order columns and leaves sessions
+  // untouched on rows that already exist.
+  const geoSource = shiprocketOrders.length > 0 ? shiprocketOrders : shopifyOrders;
+  if (geoSource.length > 0) {
+    const byPlace = new Map<string, { date: string; state: string; city: string; orders: number; revenue: number }>();
+    for (const order of geoSource) {
+      if (order.cancelled) continue;
+      const state = order.state || "";
+      const city = order.city || "";
+      const placeKey = `${order.date}|${state}|${city}`;
+      const entry = byPlace.get(placeKey) ?? { date: order.date, state, city, orders: 0, revenue: 0 };
+      entry.orders += 1;
+      entry.revenue += "refunded" in order ? order.revenue - order.refunded : order.revenue;
+      byPlace.set(placeKey, entry);
+    }
+
+    for (const entry of byPlace.values()) {
+      await sql.query(
+        `INSERT INTO geo_daily (date, state, city, sessions, orders, revenue)
+         VALUES ($1::date, $2, $3, 0, $4, $5)
+         ON CONFLICT (date, state, city)
+         DO UPDATE SET orders = EXCLUDED.orders, revenue = EXCLUDED.revenue, synced_at = now()`,
+        [entry.date, entry.state, entry.city, entry.orders, entry.revenue],
+      );
+      rowsWritten += 1;
+    }
+  }
+
+  // ------------------------------------------------------- traffic orders
+  // Same pattern: orders and revenue by source/medium here, sessions from GA4.
+  if (shopifyOrders.length > 0) {
+    const byChannel = new Map<
+      string,
+      { date: string; source: string; medium: string; campaign: string; orders: number; revenue: number }
+    >();
+    for (const order of shopifyOrders) {
+      if (order.cancelled) continue;
+      const channelKey = `${order.date}|${order.source}|${order.medium}|${order.campaign}`;
+      const entry =
+        byChannel.get(channelKey) ??
+        {
+          date: order.date,
+          source: order.source,
+          medium: order.medium,
+          campaign: order.campaign,
+          orders: 0,
+          revenue: 0,
+        };
+      entry.orders += 1;
+      entry.revenue += order.revenue - order.refunded;
+      byChannel.set(channelKey, entry);
+    }
+
+    for (const entry of byChannel.values()) {
+      await sql.query(
+        `INSERT INTO traffic_daily (date, source, medium, campaign, landing_page, sessions, orders, revenue)
+         VALUES ($1::date, $2, $3, $4, '', 0, $5, $6)
+         ON CONFLICT (date, source, medium, campaign, landing_page)
+         DO UPDATE SET orders = EXCLUDED.orders, revenue = EXCLUDED.revenue, synced_at = now()`,
+        [entry.date, entry.source, entry.medium, entry.campaign, entry.orders, entry.revenue],
+      );
+      rowsWritten += 1;
+    }
+  }
+
+  return {
+    rowsWritten,
+    shiprocketOrders: shiprocketOrders.length,
+    shopifyOrders: shopifyOrders.length,
+    warnings,
+  };
+}
+
+/** Re-exported so the ads sync can attribute spend without re-fetching Shopify. */
+export async function fetchAttribution(startDate: string, endDate: string): Promise<VerifiedAttribution> {
+  if (!shopify.configured()) return new Map();
+  return attributionFromOrders(await shopify.fetchOrders(startDate, endDate));
+}
+
+export { clearRange };

@@ -1,0 +1,145 @@
+/* Password screen */
+
+.login-page {
+  min-height:100vh;
+  display:grid;
+  grid-template-columns:1.1fr .9fr;
+  background:#080808;
+}
+
+.login-visual {
+  position:relative;
+  padding:54px;
+  display:flex;
+  flex-direction:column;
+  justify-content:space-between;
+  overflow:hidden;
+  border-right:1px solid var(--line);
+}
+
+.login-visual:before {
+  content:"";
+  position:absolute;
+  inset:0;
+  background:radial-gradient(circle at 25% 30%,#252525 0,transparent 35%),linear-gradient(135deg,transparent 40%,#111 40.2%,transparent 40.6%),linear-gradient(45deg,transparent 63%,#191919 63.2%,transparent 63.5%);
+  opacity:.9;
+}
+
+.login-visual>* {
+  position:relative;
+}
+
+.login-statement {
+  max-width:700px;
+}
+
+.login-statement span {
+  color:#777;
+  font-size:11px;
+  letter-spacing:1.5px;
+}
+
+.login-statement h1 {
+  font-size:clamp(50px,6vw,90px);
+  line-height:.95;
+  letter-spacing:-5px;
+  margin:18px 0;
+}
+
+.login-statement p {
+  color:#888;
+  max-width:490px;
+  line-height:1.6;
+}
+
+.login-meta {
+  display:flex;
+  gap:28px;
+  color:#616161;
+  font-size:11px;
+}
+
+.login-panel {
+  display:grid;
+  place-items:center;
+  padding:30px;
+}
+
+.login-card {
+  width:min(100%,410px);
+}
+
+.login-card .eyebrow {
+  margin-bottom:13px;
+  display:block;
+}
+
+.login-card h2 {
+  font-size:30px;
+  letter-spacing:-1.2px;
+  margin:0 0 9px;
+}
+
+.login-card>p {
+  color:#777;
+  font-size:13px;
+  line-height:1.5;
+  margin:0 0 31px;
+}
+
+.login-card form {
+  display:grid;
+  gap:10px;
+}
+
+.login-card label {
+  font-size:11px;
+  color:#999;
+}
+
+.login-card input {
+  width:100%;
+  height:48px;
+  padding:0 13px;
+  border:1px solid #363636;
+  background:#0d0d0d;
+  color:#fff;
+  border-radius:8px;
+  outline:0;
+}
+
+.login-card input:focus {
+  border-color:#777;
+  box-shadow:0 0 0 3px #ffffff0b;
+}
+
+.login-card form>button {
+  height:48px;
+  border:0;
+  border-radius:8px;
+  background:#ededed;
+  color:#080808;
+  font-weight:700;
+  cursor:pointer;
+}
+
+.login-card form>button:hover {
+  background:#fff;
+}
+
+.login-error {
+  border:1px solid #5d2929;
+  background:#180d0d;
+  color:#ff8a8a;
+  padding:10px;
+  border-radius:8px;
+  font-size:11px;
+}
+
+.login-card>small {
+  display:block;
+  margin-top:22px;
+  color:#555;
+  font-size:10px;
+  line-height:1.5;
+}

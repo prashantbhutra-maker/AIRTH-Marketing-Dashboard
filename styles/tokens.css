@@ -1,0 +1,40 @@
+/* Design tokens, resets, and base element styles */
+
+:root {
+  --bg:#090909;
+  --panel:#111;
+  --panel-2:#151515;
+  --line:#292929;
+  --line-soft:#202020;
+  --text:#ededed;
+  --muted:#8c8c8c;
+  --faint:#5f5f5f;
+  --green:#45d483;
+  --red:#ff6464;
+  --amber:#f3b950;
+  --blue:#52a8ff;
+}
+
+* {
+  box-sizing:border-box;
+}
+
+html {
+  scroll-behavior:smooth;
+}
+
+body {
+  margin:0;
+  background:var(--bg);
+  color:var(--text);
+  font-family:Arial,Helvetica,sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+
+button, input {
+  font:inherit;
+}
+
+button {
+  color:inherit;
+}
