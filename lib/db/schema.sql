@@ -148,11 +148,24 @@ CREATE INDEX IF NOT EXISTS sync_runs_connector_idx ON sync_runs (connector, star
 
 -- The dashboard's primary read. One row per day with every source joined,
 -- so the overview screen is a single indexed scan rather than six queries.
-CREATE OR REPLACE VIEW daily_rollup AS
+-- Dropped first: CREATE OR REPLACE cannot reorder or rename a view's columns,
+-- and this definition adds revenue_source. A view holds no data, so this is safe.
+DROP VIEW IF EXISTS daily_rollup;
+
+CREATE VIEW daily_rollup AS
 SELECT
   d.date,
-  COALESCE(c.orders, 0)                                        AS orders,
-  COALESCE(c.revenue, 0)                                       AS revenue,
+  -- Shiprocket is the official source, but it is preferred rather than
+  -- required. When it has no row for a date, Shopify stands in: a Shiprocket
+  -- outage should degrade the number's provenance, not report zero revenue on
+  -- a day that plainly had sales. revenue_source says which was used.
+  COALESCE(sr.orders,  sh.orders,  0)   AS orders,
+  COALESCE(sr.revenue, sh.revenue, 0)   AS revenue,
+  CASE
+    WHEN sr.date IS NOT NULL THEN 'shiprocket'
+    WHEN sh.date IS NOT NULL THEN 'shopify'
+    ELSE 'none'
+  END                                   AS revenue_source,
   COALESCE(s.sessions, 0)                                      AS sessions,
   COALESCE(meta.spend, 0) + COALESCE(google.spend, 0)          AS spend,
   COALESCE(meta.spend, 0)                                      AS meta_spend,
@@ -170,8 +183,10 @@ FROM (
   UNION SELECT date FROM sessions_daily
   UNION SELECT date FROM platform_daily
 ) d
-LEFT JOIN commerce_daily c
-  ON c.date = d.date AND c.source = 'shiprocket'
+LEFT JOIN commerce_daily sr
+  ON sr.date = d.date AND sr.source = 'shiprocket'
+LEFT JOIN commerce_daily sh
+  ON sh.date = d.date AND sh.source = 'shopify'
 LEFT JOIN sessions_daily s
   ON s.date = d.date
 LEFT JOIN (
