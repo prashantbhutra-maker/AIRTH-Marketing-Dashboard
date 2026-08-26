@@ -12,7 +12,9 @@
     "lint": "eslint . --ignore-pattern .next",
     "hash-password": "node scripts/hash-password.mjs",
     "db:migrate": "node scripts/migrate.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "google-ads-auth": "node scripts/google-ads-auth.mjs",
+    "test-connections": "node scripts/test-connections.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.1.0",
