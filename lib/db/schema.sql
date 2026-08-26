@@ -229,3 +229,20 @@ CREATE TABLE IF NOT EXISTS search_terms_daily (
 );
 
 CREATE INDEX IF NOT EXISTS search_terms_daily_date_idx ON search_terms_daily (date DESC, kind);
+
+-- Shared credential tokens.
+--
+-- Some platforms issue short-lived tokens in exchange for a login, and rate-limit
+-- the login endpoint hard. Shiprocket blocks the account outright after a few
+-- attempts ("User blocked due to too many failed login attempts").
+--
+-- An in-process cache is not enough: every serverless cold start begins with an
+-- empty one, so a busy period means many simultaneous logins and a blocked
+-- account. Storing the token here means all instances share one, and a login
+-- happens only when it has genuinely expired.
+CREATE TABLE IF NOT EXISTS connector_tokens (
+  platform    text        PRIMARY KEY,
+  token       text        NOT NULL,
+  expires_at  timestamptz NOT NULL,
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
