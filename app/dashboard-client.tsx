@@ -10,13 +10,14 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
-import { aggregate, iso, shift } from "@/lib/dashboard/analytics";
+import { aggregate } from "@/lib/dashboard/analytics";
+import { availableFrom, resolveRange, rowsInRange } from "@/lib/dashboard/range";
 import type { Day, Preset, Section } from "@/lib/dashboard/types";
 import { useDashboardData } from "@/lib/dashboard/use-dashboard-data";
 import { useSectionData } from "@/lib/dashboard/use-section-data";
 import { buildRecommendations } from "@/lib/insights/engine";
 import { Sidebar } from "./components/sidebar";
-import { PRESETS, RangeBar } from "./components/range-bar";
+import { RangeBar } from "./components/range-bar";
 import { Empty } from "./components/ui";
 import { Overview } from "./components/sections/overview";
 import { AdsCenter } from "./components/sections/ads-center";
@@ -54,20 +55,35 @@ export default function DashboardClient() {
     [payload.daily],
   );
 
-  const range = useMemo(() => {
-    if (!rows.length) return { rows: [] as Day[], priorRows: [] as Day[], start: "", end: "" };
-    const latest = rows.at(-1)!.date;
-    const days = preset === "custom" ? 1 : PRESETS.find((item) => item.id === preset)?.days || 7;
-    const rangeEnd = preset === "custom" && end ? end : latest;
-    const rangeStart =
-      preset === "custom" && start ? start : iso(shift(new Date(`${rangeEnd}T00:00:00`), -(days - 1)));
-    const inRange = rows.filter((row) => row.date >= rangeStart && row.date <= rangeEnd);
-    const actualDays = Math.max(inRange.length, days);
-    const priorEnd = compareEnd || iso(shift(new Date(`${rangeStart}T00:00:00`), -1));
-    const priorStart = compareStart || iso(shift(new Date(`${priorEnd}T00:00:00`), -(actualDays - 1)));
-    const prior = rows.filter((row) => row.date >= priorStart && row.date <= priorEnd);
-    return { rows: inRange, priorRows: prior, start: rangeStart, end: rangeEnd, priorStart, priorEnd };
-  }, [rows, preset, start, end, compareStart, compareEnd]);
+  // Every date decision goes through lib/dashboard/range, which is unit-tested.
+  // Deriving ranges inline is how the comparison window ended up a different
+  // length from the selection whenever the data had gaps.
+  const available = useMemo(() => availableFrom(rows), [rows]);
+
+  const resolved = useMemo(
+    () =>
+      resolveRange({
+        preset,
+        customStart: start,
+        customEnd: end,
+        compareStart,
+        compareEnd,
+        available,
+      }),
+    [preset, start, end, compareStart, compareEnd, available],
+  );
+
+  const range = useMemo(
+    () => ({
+      rows: rowsInRange(rows, resolved.start, resolved.end),
+      priorRows: rowsInRange(rows, resolved.priorStart, resolved.priorEnd),
+      start: resolved.start,
+      end: resolved.end,
+      priorStart: resolved.priorStart,
+      priorEnd: resolved.priorEnd,
+    }),
+    [rows, resolved],
+  );
 
   // A custom range reaching further back than the loaded history widens it once,
   // rather than every screen paying for two years of rows it will never show.
@@ -83,7 +99,8 @@ export default function DashboardClient() {
   // these on every render would defeat its memo entirely.
   const current = useMemo(() => aggregate(range.rows), [range.rows]);
   const previous = useMemo(() => aggregate(range.priorRows), [range.priorRows]);
-  const rangeDays = Math.max(1, range.rows.length);
+  // Calendar span, not row count — the two differ whenever a day is missing.
+  const rangeDays = Math.max(1, resolved.days);
 
   // Only the Insights screen shows these, and the engine walks every campaign
   // and city, so it is not worth running for the other eight.
@@ -116,7 +133,8 @@ export default function DashboardClient() {
         </div>
       </header>
 
-      <RangeBar preset={preset} setPreset={setPreset} start={start} end={end} setStart={setStart} setEnd={setEnd} compareStart={compareStart} compareEnd={compareEnd} setCompareStart={setCompareStart} setCompareEnd={setCompareEnd} range={range} />
+      <RangeBar preset={preset} setPreset={setPreset} start={start} end={end} setStart={setStart} setEnd={setEnd} compareStart={compareStart} compareEnd={compareEnd} setCompareStart={setCompareStart} setCompareEnd={setCompareEnd} range={range} bounds={available} />
+      {resolved.notice && <div className="notice"><strong>Date range adjusted.</strong> {resolved.notice}</div>}
       {status === "error" && <div className="notice error"><strong>Last refresh failed.</strong> {payload.error}</div>}
       {!range.rows.length && status !== "loading"
         ? <Empty />

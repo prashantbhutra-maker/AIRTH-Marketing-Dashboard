@@ -246,3 +246,12 @@ CREATE TABLE IF NOT EXISTS connector_tokens (
   expires_at  timestamptz NOT NULL,
   updated_at  timestamptz NOT NULL DEFAULT now()
 );
+
+-- News gains a topic, a state, and a relevance score.
+-- Added separately so an existing news_items table is upgraded rather than
+-- dropped; the migration is idempotent either way.
+ALTER TABLE news_items ADD COLUMN IF NOT EXISTS state text;
+ALTER TABLE news_items ADD COLUMN IF NOT EXISTS relevance integer NOT NULL DEFAULT 0;
+
+CREATE INDEX IF NOT EXISTS news_items_state_idx ON news_items (state, published_at DESC);
+CREATE INDEX IF NOT EXISTS news_items_relevance_idx ON news_items (relevance DESC, published_at DESC);

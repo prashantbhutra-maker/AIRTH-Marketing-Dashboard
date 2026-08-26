@@ -21,6 +21,12 @@ export type UpsertOptions = {
   /** Columns forming the conflict target — the table's primary key. */
   conflict: string[];
   rows: Array<Array<string | number | boolean | null>>;
+  /**
+   * Timestamp column bumped on every write, so a stale table can be told apart
+   * from one being written but unchanged. Most tables use `synced_at`;
+   * news_items uses `fetched_at`. Pass null for a table with neither.
+   */
+  touchColumn?: string | null;
 };
 
 /**
@@ -28,18 +34,18 @@ export type UpsertOptions = {
  * Returns the number of rows sent.
  */
 export async function upsert(sql: SqlClient, options: UpsertOptions): Promise<number> {
-  const { table, columns, conflict, rows } = options;
+  const { table, columns, conflict, rows, touchColumn = "synced_at" } = options;
   if (rows.length === 0) return 0;
 
   const perRow = columns.length;
   const rowsPerChunk = Math.max(1, Math.floor(MAX_PARAMS / perRow));
 
-  // Every non-key column is refreshed, and synced_at is bumped so the health
-  // screen can tell a stale table from one that is being written but unchanged.
-  const updatable = columns.filter((column) => !conflict.includes(column) && column !== "synced_at");
+  // Every non-key column is refreshed, and the touch column is bumped so the
+  // health screen can tell a stale table from one written but unchanged.
+  const updatable = columns.filter((column) => !conflict.includes(column) && column !== touchColumn);
   const setClause = [
     ...updatable.map((column) => `${column} = EXCLUDED.${column}`),
-    ...(columns.includes("synced_at") ? [] : ["synced_at = now()"]),
+    ...(touchColumn && !columns.includes(touchColumn) ? [`${touchColumn} = now()`] : []),
   ].join(", ");
 
   let written = 0;

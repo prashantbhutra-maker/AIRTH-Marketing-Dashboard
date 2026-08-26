@@ -20,17 +20,26 @@ export async function GET(request: NextRequest) {
 
       const rowsWritten = await upsert(sql, {
         table: "news_items",
-        columns: ["url", "title", "source", "summary", "topic", "published_at"],
+        columns: ["url", "title", "source", "summary", "topic", "state", "relevance", "published_at"],
         conflict: ["url"],
+        touchColumn: "fetched_at",
         rows: records.map((record) => [
-          record.url, record.title, record.source, record.summary, record.topic, record.publishedAt,
+          record.url, record.title, record.source, record.summary,
+          record.topic, record.state, record.relevance, record.publishedAt,
         ]),
       });
 
       // Context older than a quarter is no longer useful for reading a movement.
       await sql`DELETE FROM news_items WHERE published_at < now() - interval '90 days'`;
 
-      return { result: { items: records.length, failures }, rowsWritten };
+      const byTopic: Record<string, number> = {};
+      for (const record of records) byTopic[record.topic] = (byTopic[record.topic] ?? 0) + 1;
+      const placed = records.filter((record) => record.state).length;
+
+      return {
+        result: { items: records.length, placed, byTopic, failures },
+        rowsWritten,
+      };
     });
 
     return NextResponse.json({ ok: true, ...result });

@@ -1,33 +1,58 @@
 /**
- * News crawler — market context for the Insights screen.
+ * News crawler — demand signals, not just background reading.
  *
- * Reads public RSS/Atom feeds and stores headline, source, and link only. It
- * does not fetch or reproduce article bodies: the dashboard needs enough to
- * recognise "there was a festival announcement that week", not a copy of
- * someone else's writing.
+ * AIRTH sells air purification, so air quality is not ambient context here: it
+ * is the demand driver. A severe-AQI week in Delhi and a spike in Delhi orders
+ * are the same story, and the point of this crawler is to put the two beside
+ * each other.
  *
- * News is never presented as the cause of a revenue movement. The Insights
- * screen labels it context, and no recommendation is derived from it.
+ * Each item is classified two ways:
+ *
+ *   topic  — what kind of story it is (air quality, health, policy, retail)
+ *   state  — where in India it applies, or national when it applies everywhere
+ *
+ * Only headline, source, link and a one-line excerpt are stored. Article bodies
+ * are never fetched or reproduced.
+ *
+ * Nothing here is presented as causing a sales movement. It explains what was
+ * happening in a market that week; the correlation is for a person to judge.
  */
 
 import { request, settleWithConcurrency } from "@/lib/http/client";
 import { readCredential } from "@/lib/config/credentials";
+import { statesInText, type IndianState } from "@/lib/metrics/geography";
 
-/** Indian retail, D2C, and consumer-demand coverage. Override with NEWS_FEEDS. */
+/**
+ * Feeds chosen for AIRTH's actual business: air quality and respiratory health
+ * first, general retail second. Override entirely with NEWS_FEEDS.
+ */
 const DEFAULT_FEEDS = [
-  "https://economictimes.indiatimes.com/industry/services/retail/rssfeeds/13357556.cms",
+  // Air quality and environment
+  "https://news.google.com/rss/search?q=air+quality+india+AQI&hl=en-IN&gl=IN&ceid=IN:en",
+  "https://news.google.com/rss/search?q=air+pollution+india+PM2.5&hl=en-IN&gl=IN&ceid=IN:en",
+  "https://news.google.com/rss/search?q=%22air+purifier%22+OR+%22indoor+air+quality%22+india&hl=en-IN&gl=IN&ceid=IN:en",
+  // Respiratory health and seasonal illness
+  "https://news.google.com/rss/search?q=respiratory+illness+OR+asthma+OR+%22viral+infection%22+india&hl=en-IN&gl=IN&ceid=IN:en",
+  // Policy that moves demand — GRAP stages, stubble burning, construction bans
+  "https://news.google.com/rss/search?q=GRAP+OR+%22stubble+burning%22+OR+%22pollution+curbs%22+delhi&hl=en-IN&gl=IN&ceid=IN:en",
+  // Category and retail context
   "https://retail.economictimes.indiatimes.com/rss/topstories",
-  "https://www.business-standard.com/rss/companies-101.rss",
 ];
 
-const MAX_ITEMS_PER_FEED = 15;
+const MAX_ITEMS_PER_FEED = 25;
+
+export type NewsTopic = "air-quality" | "health" | "policy" | "competitor" | "retail" | "other";
 
 export type NewsRecord = {
   url: string;
   title: string;
   source: string;
   summary: string;
-  topic: string;
+  topic: NewsTopic;
+  /** Null means national or unplaceable. */
+  state: IndianState | null;
+  /** 0–100. How much this should matter to an air purification brand. */
+  relevance: number;
   publishedAt: string | null;
 };
 
@@ -40,7 +65,6 @@ function feeds(): string[] {
     .filter((value) => /^https?:\/\//.test(value));
 }
 
-/** Decodes the five XML entities plus numeric references found in feed titles. */
 function decodeEntities(value: string): string {
   return value
     .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
@@ -52,11 +76,9 @@ function decodeEntities(value: string): string {
     .replace(/&amp;/g, "&");
 }
 
-function stripTags(value: string): string {
-  return decodeEntities(value.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
-}
+const stripTags = (value: string) =>
+  decodeEntities(value.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
 
-/** Extracts a tag's contents, unwrapping CDATA. */
 function tag(block: string, name: string): string | null {
   const match = new RegExp(`<${name}[^>]*>([\\s\\S]*?)</${name}>`, "i").exec(block);
   if (!match) return null;
@@ -66,16 +88,76 @@ function tag(block: string, name: string): string | null {
 }
 
 /**
+ * Topic and relevance, from keyword weight.
+ *
+ * Deliberately a lookup table rather than anything cleverer: it is auditable,
+ * it cannot hallucinate a category, and when it gets something wrong the fix is
+ * to edit one line here.
+ */
+const SIGNALS: Array<{ topic: NewsTopic; weight: number; terms: RegExp }> = [
+  // Direct demand drivers — the strongest signal for this business.
+  // Plurals are matched explicitly: `\bair purifier\b` does not match
+  // "air purifiers", which silently dropped competitor launch coverage.
+  { topic: "air-quality", weight: 40, terms: /\b(aqi|air quality index|pm\s?2\.?5|pm\s?10|smogs?|severe air|hazardous air|air pollution)\b/i },
+  { topic: "air-quality", weight: 35, terms: /\b(air[- ]purifiers?|air[- ]cleaners?|indoor air|hepa|air filtration|air filters?|clean air)\b/i },
+
+  // Competitor and category moves. A rival launching or discounting in India
+  // changes the market this week, not eventually.
+  { topic: "competitor", weight: 45, terms: /\b(dyson|xiaomi|mi\b|mijia|philips|havells|blueair|coway|honeywell|sharp|daikin|eureka forbes|atomberg|qubo)\b/i },
+  { topic: "competitor", weight: 20, terms: /\b(launch(es|ed)?|unveil(s|ed)?|debuts?|price cut|discount|new range)\b/i },
+
+  // Policy that changes behaviour and therefore demand.
+  { topic: "policy", weight: 30, terms: /\b(grap|graded response|stubble burning|parali|construction ban|odd[- ]even|pollution curbs?|emergency measures)\b/i },
+
+  // Health pressure that drives protective purchases.
+  { topic: "health", weight: 25, terms: /\b(respiratory|asthma|bronchitis|copd|lungs?|breathing difficult(y|ies)|viral infections?|influenza|h3n2|outbreaks?)\b/i },
+  { topic: "health", weight: 15, terms: /\b(hospital admissions?|opd|health advisor(y|ies)|doctors? (warn|report))\b/i },
+
+  // Weather that precedes air quality events.
+  { topic: "air-quality", weight: 12, terms: /\b(winter smog|temperature inversion|wind speed|dust storms?|haze)\b/i },
+
+  // General category context.
+  { topic: "retail", weight: 8, terms: /\b(d2c|e-?commerce|consumer durables?|appliance sales|festive sales|quick commerce)\b/i },
+];
+
+function classify(text: string): { topic: NewsTopic; relevance: number } {
+  let relevance = 0;
+  const hits = new Map<NewsTopic, number>();
+
+  for (const signal of SIGNALS) {
+    if (!signal.terms.test(text)) continue;
+    relevance += signal.weight;
+    hits.set(signal.topic, (hits.get(signal.topic) ?? 0) + signal.weight);
+  }
+
+  if (hits.size === 0) return { topic: "other", relevance: 0 };
+
+  // A brand name alone is not category news — "Xiaomi launches a phone" should
+  // not rank as competitor intelligence. Require an air-category term too.
+  const categoryTerms = /\b(air[- ]purifiers?|air[- ]cleaners?|air filters?|indoor air|hepa|air quality|air filtration)\b/i;
+  if (hits.has("competitor") && !categoryTerms.test(text)) {
+    const weight = hits.get("competitor") ?? 0;
+    hits.delete("competitor");
+    relevance -= weight;
+    if (hits.size === 0) return { topic: "other", relevance: 0 };
+  }
+
+  // The topic contributing the most weight wins.
+  const topic = [...hits.entries()].sort((a, b) => b[1] - a[1])[0][0];
+  return { topic, relevance: Math.min(100, relevance) };
+}
+
+/**
  * Parses RSS and Atom with regex rather than an XML library.
  *
- * Deliberate: the shapes needed are shallow and fixed, feeds are frequently
- * malformed in ways a strict parser rejects outright, and this avoids a
- * dependency for one scheduled job. It extracts what it recognises and skips
- * anything it does not.
+ * Deliberate: the shapes needed are shallow, feeds are frequently malformed in
+ * ways a strict parser rejects outright, and this avoids a dependency for one
+ * scheduled job. It takes what it recognises and skips the rest.
  */
 function parseFeed(xml: string, feedUrl: string): NewsRecord[] {
-  const sourceName =
-    tag(xml, "title") ?? (() => {
+  const feedTitle =
+    tag(xml, "title") ??
+    (() => {
       try {
         return new URL(feedUrl).hostname.replace(/^www\./, "");
       } catch {
@@ -87,25 +169,36 @@ function parseFeed(xml: string, feedUrl: string): NewsRecord[] {
   const records: NewsRecord[] = [];
 
   for (const block of blocks.slice(0, MAX_ITEMS_PER_FEED)) {
-    const title = tag(block, "title");
-    // Atom puts the link in an href attribute; RSS uses element text.
+    const rawTitle = tag(block, "title");
     const link =
       tag(block, "link") ||
       /<link[^>]*href=["']([^"']+)["']/i.exec(block)?.[1] ||
       tag(block, "guid");
 
-    if (!title || !link || !/^https?:\/\//.test(link)) continue;
+    if (!rawTitle || !link || !/^https?:\/\//.test(link)) continue;
 
+    const title = stripTags(rawTitle).slice(0, 300);
+    const summary = stripTags(tag(block, "description") ?? tag(block, "summary") ?? "").slice(0, 280);
     const published = tag(block, "pubDate") ?? tag(block, "published") ?? tag(block, "updated");
     const parsed = published ? new Date(published) : null;
 
+    // Google News appends " - Publisher" to titles; use it as the real source.
+    const publisherMatch = / - ([^-]{2,60})$/.exec(title);
+    const source = publisherMatch ? publisherMatch[1].trim() : stripTags(feedTitle).slice(0, 120);
+
+    const haystack = `${title} ${summary}`;
+    const { topic, relevance } = classify(haystack);
+    const states = statesInText(haystack);
+
     records.push({
       url: link.trim(),
-      title: stripTags(title).slice(0, 300),
-      source: stripTags(sourceName).slice(0, 120),
-      // A one-line excerpt only — enough to disambiguate a headline, not a copy.
-      summary: stripTags(tag(block, "description") ?? tag(block, "summary") ?? "").slice(0, 280),
-      topic: "retail",
+      title,
+      source,
+      summary,
+      topic,
+      // One state only. A story naming several is national in effect.
+      state: states.length === 1 ? states[0] : null,
+      relevance,
       publishedAt: parsed && !Number.isNaN(parsed.getTime()) ? parsed.toISOString() : null,
     });
   }
@@ -113,12 +206,6 @@ function parseFeed(xml: string, feedUrl: string): NewsRecord[] {
   return records;
 }
 
-/**
- * Fetches every configured feed.
- *
- * Feeds fail independently and often — a dead feed should cost its own items,
- * not the whole crawl, so failures are settled rather than thrown.
- */
 export async function fetchNews(): Promise<{ records: NewsRecord[]; failures: string[] }> {
   const urls = feeds();
 
@@ -143,14 +230,19 @@ export async function fetchNews(): Promise<{ records: NewsRecord[]; failures: st
       return;
     }
     for (const record of result.value) {
-      // The same story often appears across several feeds; URL is the natural key.
+      // The same story appears across feeds; the URL is the natural key.
       if (seen.has(record.url)) continue;
       seen.add(record.url);
       records.push(record);
     }
   });
 
-  records.sort((a, b) => (b.publishedAt ?? "").localeCompare(a.publishedAt ?? ""));
+  // Most relevant first, then most recent. A high-AQI story from yesterday
+  // matters more than a generic retail piece from an hour ago.
+  records.sort(
+    (a, b) => b.relevance - a.relevance || (b.publishedAt ?? "").localeCompare(a.publishedAt ?? ""),
+  );
+
   return { records, failures };
 }
 
