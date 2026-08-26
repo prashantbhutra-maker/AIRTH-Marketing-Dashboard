@@ -1,0 +1,190 @@
+/**
+ * Analytics sync — GA4 sessions, plus the session half of geography and traffic.
+ *
+ * The commerce sync writes orders and revenue into geo_daily and traffic_daily;
+ * this writes sessions into the same rows. Neither overwrites the other's
+ * columns, so the two jobs can run in either order and at different cadences.
+ */
+
+import { requireSql } from "@/lib/db/client";
+import { upsert } from "@/lib/db/upsert";
+import * as ga4 from "@/lib/connectors/ga4";
+
+export type AnalyticsSyncResult = {
+  rowsWritten: number;
+  days: number;
+  geoRows: number;
+  trafficRows: number;
+  warnings: string[];
+};
+
+/**
+ * GA4 reports region as a full name ("Maharashtra"); Shiprocket and Shopify
+ * often use the same, but casing and spacing vary. Normalising both sides on the
+ * way in is what lets sessions and orders land on the same geo_daily row.
+ */
+const normalisePlace = (value: string) => value.trim();
+
+export async function syncAnalytics(startDate: string, endDate: string): Promise<AnalyticsSyncResult> {
+  const sql = requireSql();
+  const warnings: string[] = [];
+  let rowsWritten = 0;
+
+  if (!ga4.configured()) {
+    return { rowsWritten: 0, days: 0, geoRows: 0, trafficRows: 0, warnings: ["GA4 is not configured."] };
+  }
+
+  // Settled independently: the geo report is by far the largest and most likely
+  // to fail, and losing it should not cost the daily session totals.
+  const [dailyResult, geoResult, trafficResult] = await Promise.allSettled([
+    ga4.fetchSessionsDaily(startDate, endDate),
+    ga4.fetchGeoSessions(startDate, endDate),
+    ga4.fetchTrafficSessions(startDate, endDate),
+  ]);
+
+  // ------------------------------------------------------ daily sessions
+  if (dailyResult.status === "fulfilled") {
+    rowsWritten += await upsert(sql, {
+      table: "sessions_daily",
+      columns: ["date", "sessions", "users", "new_users", "views", "engaged"],
+      conflict: ["date"],
+      rows: dailyResult.value.map((row) => [
+        row.date, row.sessions, row.users, row.newUsers, row.views, row.engaged,
+      ]),
+    });
+  } else {
+    warnings.push(`GA4 daily sessions: ${dailyResult.reason}`);
+  }
+
+  // ----------------------------------------------------------- geography
+  let geoRows = 0;
+  if (geoResult.status === "fulfilled") {
+    // Collapse to one row per date/state/city; GA4 splits by country as well.
+    const byPlace = new Map<string, { date: string; state: string; city: string; sessions: number }>();
+    for (const row of geoResult.value) {
+      const state = normalisePlace(row.state);
+      const city = normalisePlace(row.city);
+      const key = `${row.date}|${state}|${city}`;
+      const entry = byPlace.get(key) ?? { date: row.date, state, city, sessions: 0 };
+      entry.sessions += row.sessions;
+      byPlace.set(key, entry);
+    }
+
+    for (const entry of byPlace.values()) {
+      await sql.query(
+        `INSERT INTO geo_daily (date, state, city, sessions, orders, revenue)
+         VALUES ($1::date, $2, $3, $4, 0, 0)
+         ON CONFLICT (date, state, city)
+         DO UPDATE SET sessions = EXCLUDED.sessions, synced_at = now()`,
+        [entry.date, entry.state, entry.city, entry.sessions],
+      );
+      geoRows += 1;
+    }
+    rowsWritten += geoRows;
+  } else {
+    warnings.push(`GA4 geography: ${geoResult.reason}`);
+  }
+
+  // -------------------------------------------------------------- traffic
+  let trafficRows = 0;
+  if (trafficResult.status === "fulfilled") {
+    const byChannel = new Map<
+      string,
+      { date: string; source: string; medium: string; campaign: string; landingPage: string; sessions: number }
+    >();
+    for (const row of trafficResult.value) {
+      const key = `${row.date}|${row.source}|${row.medium}|${row.campaign}|${row.landingPage}`;
+      const entry =
+        byChannel.get(key) ??
+        {
+          date: row.date,
+          source: row.source,
+          medium: row.medium,
+          campaign: row.campaign,
+          landingPage: row.landingPage,
+          sessions: 0,
+        };
+      entry.sessions += row.sessions;
+      byChannel.set(key, entry);
+    }
+
+    for (const entry of byChannel.values()) {
+      await sql.query(
+        `INSERT INTO traffic_daily (date, source, medium, campaign, landing_page, sessions, orders, revenue)
+         VALUES ($1::date, $2, $3, $4, $5, $6, 0, 0)
+         ON CONFLICT (date, source, medium, campaign, landing_page)
+         DO UPDATE SET sessions = EXCLUDED.sessions, synced_at = now()`,
+        [entry.date, entry.source, entry.medium, entry.campaign, entry.landingPage, entry.sessions],
+      );
+      trafficRows += 1;
+    }
+    rowsWritten += trafficRows;
+  } else {
+    warnings.push(`GA4 traffic: ${trafficResult.reason}`);
+  }
+
+  return {
+    rowsWritten,
+    days: dailyResult.status === "fulfilled" ? dailyResult.value.length : 0,
+    geoRows,
+    trafficRows,
+    warnings,
+  };
+}
+
+/**
+ * Live snapshot — GA4 realtime plus the checkout funnel.
+ *
+ * Writes a single row that the dashboard's 10-second poll reads. The poll never
+ * touches GA4 directly, which is what keeps it cheap enough to run continuously.
+ */
+export async function syncRealtime(): Promise<{ rowsWritten: number; warnings: string[] }> {
+  const sql = requireSql();
+  const warnings: string[] = [];
+
+  let realtimeGa4 = null;
+  if (ga4.configured()) {
+    try {
+      realtimeGa4 = await ga4.fetchRealtime();
+    } catch (error) {
+      warnings.push(`GA4 realtime: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+
+  // Checkout funnel over the last 30 minutes, to match GA4's realtime window.
+  const funnelRows = await sql`
+    SELECT stage, SUM(count)::int AS total
+    FROM checkout_events
+    WHERE bucket >= now() - interval '30 minutes'
+    GROUP BY stage
+  `;
+
+  const stages = new Map(funnelRows.map((row) => [String(row.stage), Number(row.total) || 0]));
+  const cartInitiated = stages.get("cart_initiated") ?? 0;
+  const orderPlaced = stages.get("order_placed") ?? 0;
+  const paymentInitiated = stages.get("payment_initiated") ?? 0;
+
+  const payload = {
+    ga4: realtimeGa4 ?? { available: false },
+    fastrr: {
+      available: stages.size > 0,
+      funnel: {
+        cartInitiated,
+        phoneReceived: stages.get("phone_received") ?? 0,
+        paymentInitiated,
+        orderPlaced,
+      },
+      checkoutConversionRate: cartInitiated ? (orderPlaced / cartInitiated) * 100 : 0,
+      paymentConversionRate: paymentInitiated ? (orderPlaced / paymentInitiated) * 100 : 0,
+      recentStages: [...stages.entries()].map(([stage, count]) => ({ stage, count })),
+    },
+  };
+
+  await sql`
+    INSERT INTO realtime_snapshot (id, payload, captured_at)
+    VALUES (1, ${JSON.stringify(payload)}::jsonb, now())
+    ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, captured_at = EXCLUDED.captured_at
+  `;
+
+  return { rowsWritten: 1, warnings };
+}

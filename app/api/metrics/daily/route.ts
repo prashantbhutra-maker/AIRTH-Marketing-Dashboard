@@ -1,0 +1,50 @@
+/**
+ * Historical daily series.
+ *
+ * This is the large payload. It changes at most once per sync, so it is cached
+ * hard and revalidated in the background — a page load reads it in milliseconds
+ * and only the first request after a sync pays for the read.
+ */
+
+import { NextRequest, NextResponse } from "next/server";
+import { requireSession, failure } from "@/lib/api/guard";
+import { getDaily, getSourceStatus } from "@/lib/sources";
+
+export const dynamic = "force-dynamic";
+
+const DEFAULT_DAYS = 400;
+const MAX_DAYS = 1095;
+const MIN_DAYS = 7;
+
+export async function GET(request: NextRequest) {
+  const denied = await requireSession();
+  if (denied) return denied;
+
+  try {
+    const requested = Number(request.nextUrl.searchParams.get("days") || DEFAULT_DAYS);
+    const days = Math.min(MAX_DAYS, Math.max(MIN_DAYS, Number.isFinite(requested) ? requested : DEFAULT_DAYS));
+
+    const [daily, status] = await Promise.all([getDaily(days), getSourceStatus()]);
+
+    return NextResponse.json(
+      {
+        ok: true,
+        generatedAt: new Date().toISOString(),
+        daily: daily.value,
+        sourceStatus: status.value,
+        servedFrom: daily.from,
+        availableRange: daily.value.length
+          ? { from: daily.value[0].date, to: daily.value.at(-1)!.date }
+          : undefined,
+      },
+      {
+        headers: {
+          // Private: this is per-user authorised data and must never land in a shared CDN cache.
+          "Cache-Control": "private, max-age=60, stale-while-revalidate=300",
+        },
+      },
+    );
+  } catch (error) {
+    return failure(error);
+  }
+}

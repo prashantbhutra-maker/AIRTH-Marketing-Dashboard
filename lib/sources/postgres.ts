@@ -1,0 +1,180 @@
+/**
+ * Reads the canonical Postgres store.
+ *
+ * Every query here is a single indexed scan over a bounded date range. None of
+ * them touch a platform API, so a dashboard page load costs a few milliseconds
+ * regardless of how slow Meta or Shiprocket happen to be that minute.
+ */
+
+import { getSql } from "@/lib/db/client";
+import { latestSyncRuns } from "@/lib/db/client";
+import type {
+  CampaignRow,
+  Day,
+  GeoRow,
+  NewsItem,
+  Realtime,
+  SourceStatus,
+  TrafficRow,
+} from "@/lib/dashboard/types";
+
+const num = (value: unknown) => Number(value) || 0;
+
+/** Postgres `date` comes back as a Date or an ISO string depending on driver settings. */
+const dateKey = (value: unknown): string =>
+  value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
+
+export async function daily(days: number): Promise<Day[]> {
+  const sql = getSql();
+  if (!sql) return [];
+
+  const rows = await sql`
+    SELECT * FROM daily_rollup
+    WHERE date >= CURRENT_DATE - ${days}::integer
+    ORDER BY date ASC
+  `;
+
+  return rows.map((row) => {
+    const revenue = num(row.revenue);
+    const orders = num(row.orders);
+    const sessions = num(row.sessions);
+    return {
+      date: dateKey(row.date),
+      revenue,
+      orders,
+      sessions,
+      spend: num(row.spend),
+      cvr: sessions ? (orders / sessions) * 100 : 0,
+      aov: orders ? revenue / orders : 0,
+      meta: {
+        spend: num(row.meta_spend),
+        verifiedRevenue: num(row.meta_verified_revenue),
+        verifiedOrders: num(row.meta_verified_orders),
+        clicks: num(row.meta_clicks),
+        impressions: num(row.meta_impressions),
+      },
+      google: {
+        spend: num(row.google_spend),
+        verifiedRevenue: num(row.google_verified_revenue),
+        verifiedOrders: num(row.google_verified_orders),
+        clicks: num(row.google_clicks),
+        impressions: num(row.google_impressions),
+      },
+    };
+  });
+}
+
+export async function realtime(): Promise<Realtime | undefined> {
+  const sql = getSql();
+  if (!sql) return undefined;
+
+  const rows = await sql`SELECT payload, captured_at FROM realtime_snapshot WHERE id = 1`;
+  if (rows.length === 0) return undefined;
+
+  const row = rows[0];
+  const payload = (row.payload ?? {}) as Realtime;
+  return { ...payload, generatedAt: new Date(row.captured_at as string).toISOString() };
+}
+
+/**
+ * Turns sync history into the connector list the Data health screen renders.
+ * "Available" means the last run succeeded — not merely that the table exists.
+ */
+export async function sourceStatus(): Promise<SourceStatus[]> {
+  const runs = await latestSyncRuns();
+  return runs.map((run) => ({
+    source: run.connector,
+    available: run.status === "ok",
+    rowCount: run.rowsWritten,
+    lastRefreshed: run.finishedAt ?? run.startedAt,
+    sheet: run.error ? `Last error: ${run.error.slice(0, 120)}` : undefined,
+  }));
+}
+
+export async function geo(start: string, end: string): Promise<GeoRow[]> {
+  const sql = getSql();
+  if (!sql) return [];
+  const rows = await sql`
+    SELECT date, state, city, sessions, orders, revenue
+    FROM geo_daily
+    WHERE date BETWEEN ${start}::date AND ${end}::date
+    ORDER BY date ASC
+  `;
+  return rows.map((row) => ({
+    date: dateKey(row.date),
+    state: String(row.state ?? ""),
+    city: String(row.city ?? ""),
+    sessions: num(row.sessions),
+    orders: num(row.orders),
+    revenue: num(row.revenue),
+  }));
+}
+
+export async function campaigns(start: string, end: string): Promise<CampaignRow[]> {
+  const sql = getSql();
+  if (!sql) return [];
+  const rows = await sql`
+    SELECT date, platform, account_id, campaign_id, campaign_name,
+           adset_id, adset_name, ad_id, ad_name,
+           spend, impressions, clicks, verified_orders, verified_revenue
+    FROM campaign_daily
+    WHERE date BETWEEN ${start}::date AND ${end}::date
+    ORDER BY date ASC
+  `;
+  return rows.map((row) => ({
+    date: dateKey(row.date),
+    platform: row.platform === "google" ? "google" : "meta",
+    accountId: String(row.account_id ?? ""),
+    campaignId: String(row.campaign_id ?? ""),
+    campaignName: String(row.campaign_name ?? ""),
+    adsetId: String(row.adset_id ?? ""),
+    adsetName: String(row.adset_name ?? ""),
+    adId: String(row.ad_id ?? ""),
+    adName: String(row.ad_name ?? ""),
+    spend: num(row.spend),
+    impressions: num(row.impressions),
+    clicks: num(row.clicks),
+    verifiedOrders: num(row.verified_orders),
+    verifiedRevenue: num(row.verified_revenue),
+  }));
+}
+
+export async function traffic(start: string, end: string): Promise<TrafficRow[]> {
+  const sql = getSql();
+  if (!sql) return [];
+  const rows = await sql`
+    SELECT date, source, medium, campaign, landing_page, sessions, orders, revenue
+    FROM traffic_daily
+    WHERE date BETWEEN ${start}::date AND ${end}::date
+    ORDER BY date ASC
+  `;
+  return rows.map((row) => ({
+    date: dateKey(row.date),
+    source: String(row.source ?? ""),
+    medium: String(row.medium ?? ""),
+    campaign: String(row.campaign ?? ""),
+    landingPage: String(row.landing_page ?? ""),
+    sessions: num(row.sessions),
+    orders: num(row.orders),
+    revenue: num(row.revenue),
+  }));
+}
+
+export async function news(limit: number): Promise<NewsItem[]> {
+  const sql = getSql();
+  if (!sql) return [];
+  const rows = await sql`
+    SELECT url, title, source, summary, topic, published_at
+    FROM news_items
+    ORDER BY published_at DESC NULLS LAST
+    LIMIT ${limit}
+  `;
+  return rows.map((row) => ({
+    url: String(row.url),
+    title: String(row.title),
+    source: String(row.source ?? ""),
+    summary: String(row.summary ?? ""),
+    topic: String(row.topic ?? ""),
+    publishedAt: row.published_at ? new Date(row.published_at as string).toISOString() : null,
+  }));
+}

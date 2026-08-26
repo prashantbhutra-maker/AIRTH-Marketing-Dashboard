@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "crons": [
+    { "path": "/api/cron/commerce", "schedule": "15 */2 * * *" },
+    { "path": "/api/cron/analytics", "schedule": "30 */2 * * *" },
+    { "path": "/api/cron/ads", "schedule": "45 */2 * * *" },
+    { "path": "/api/cron/realtime", "schedule": "*/5 * * * *" },
+    { "path": "/api/cron/news", "schedule": "0 6,14 * * *" }
+  ]
+}

@@ -1,0 +1,190 @@
+export type Channel = {
+  spend: number;
+  verifiedRevenue: number;
+  verifiedOrders: number;
+  roas?: number;
+  cac?: number;
+  clicks?: number;
+  impressions?: number;
+};
+
+export type Day = {
+  date: string;
+  revenue: number;
+  orders: number;
+  sessions: number;
+  spend: number;
+  cvr?: number;
+  aov?: number;
+  google: Channel;
+  meta: Channel;
+};
+
+export type Realtime = {
+  generatedAt?: string;
+  ga4?: {
+    available?: boolean;
+    windowMinutes?: number;
+    summary?: { activeUsers?: number; views?: number; events?: number; keyEvents?: number };
+    cities?: Array<{ country: string; city: string; activeUsers: number; views: number; events: number; keyEvents: number }>;
+    devices?: Array<{ device: string; activeUsers: number; views: number; events: number; keyEvents: number }>;
+    events?: Array<{ eventName: string; eventCount: number }>;
+    pages?: Array<{ page: string; activeUsers: number; views: number; events: number; keyEvents: number }>;
+    limitations?: { states?: string; channels?: string };
+  };
+  fastrr?: {
+    available?: boolean;
+    funnel?: { cartInitiated?: number; phoneReceived?: number; paymentInitiated?: number; orderPlaced?: number };
+    checkoutConversionRate?: number;
+    paymentConversionRate?: number;
+    recentStages?: Array<{ stage: string; count: number }>;
+  };
+  sourceStatus?: Array<{ source: string; available: boolean; sheets?: string[]; lastUpdated?: string }>;
+};
+
+export type SourceStatus = {
+  source: string;
+  sheet?: string;
+  available: boolean;
+  rowCount?: number;
+  missingFields?: string[];
+  filter?: string | null;
+  lastRefreshed?: string;
+  sheets?: string[];
+};
+
+export type Payload = {
+  ok: boolean;
+  daily?: Day[];
+  data?: Day[];
+  realtime?: Realtime;
+  sourceStatus?: SourceStatus[];
+  generatedAt?: string;
+  availableRange?: { from?: string; to?: string };
+  error?: string;
+};
+
+export type Section = "dashboard" | "meta" | "google" | "traffic" | "cvr" | "shiprocket" | "ga4" | "insights" | "health";
+export type Preset = "today" | "7d" | "14d" | "30d" | "custom";
+
+// ---------------------------------------------------------------------------
+// Datasets the Apps Script connectors already produce but never exposed.
+// These back the screens that currently render a "data contract" placeholder.
+// ---------------------------------------------------------------------------
+
+/** One city or state's demand and conversion for a single day. */
+export type GeoRow = {
+  date: string;
+  state: string;
+  city: string;
+  sessions: number;
+  orders: number;
+  revenue: number;
+};
+
+/** Geography aggregated across a range, with the derived rates the UI ranks on. */
+export type GeoSummary = {
+  state: string;
+  city: string;
+  sessions: number;
+  orders: number;
+  revenue: number;
+  cvr: number;
+  aov: number;
+};
+
+export type CampaignRow = {
+  date: string;
+  platform: "meta" | "google";
+  accountId: string;
+  campaignId: string;
+  campaignName: string;
+  adsetId: string;
+  adsetName: string;
+  adId: string;
+  adName: string;
+  spend: number;
+  impressions: number;
+  clicks: number;
+  verifiedOrders: number;
+  verifiedRevenue: number;
+};
+
+/** A campaign rolled up across a range, with efficiency derived once. */
+export type CampaignSummary = {
+  platform: "meta" | "google";
+  campaignId: string;
+  campaignName: string;
+  spend: number;
+  impressions: number;
+  clicks: number;
+  orders: number;
+  revenue: number;
+  roas: number;
+  cac: number;
+  ctr: number;
+};
+
+export type TrafficRow = {
+  date: string;
+  source: string;
+  medium: string;
+  campaign: string;
+  landingPage: string;
+  sessions: number;
+  orders: number;
+  revenue: number;
+};
+
+export type TrafficSummary = {
+  source: string;
+  medium: string;
+  sessions: number;
+  orders: number;
+  revenue: number;
+  cvr: number;
+  revenuePerSession: number;
+};
+
+export type NewsItem = {
+  url: string;
+  title: string;
+  source: string;
+  summary: string;
+  topic: string;
+  publishedAt: string | null;
+};
+
+/** An actionable finding produced by the insight engine, not a raw metric. */
+export type Recommendation = {
+  id: string;
+  kind: "scale" | "cut" | "investigate" | "watch";
+  severity: "high" | "medium" | "low";
+  title: string;
+  body: string;
+  /** Rupees at stake — gained if acted on, or bled if ignored. Null when not quantifiable. */
+  impact: number | null;
+  evidence: string[];
+};
+
+export type DateRange = { start: string; end: string };
+
+/**
+ * Browser-safe view of a credential's state.
+ *
+ * Mirrors CredentialStatus from lib/config/credentials, redeclared here so
+ * client components never import the server module — that file reads process.env
+ * and must not be pulled into a browser bundle.
+ */
+export type CredentialStatusView = {
+  key: string;
+  platform: string;
+  label: string;
+  required: boolean;
+  present: boolean;
+  valid: boolean;
+  problem: string | null;
+  preview: string | null;
+  rotateAfterDays: number | null;
+  source: string;
+};
