@@ -17,6 +17,7 @@ import type {
   NewsItem,
   SearchTermSummaryView,
   Section,
+  SpikeExplanationView,
   TrafficSummary,
 } from "./types";
 
@@ -33,6 +34,8 @@ export type SectionData = {
   searchTerms: SearchTermSummaryView[];
   wastedTerms: SearchTermSummaryView[];
   wastedTermSpend: number;
+  spikes: SpikeExplanationView[];
+  spikesChecked: boolean;
 };
 
 const EMPTY: SectionData = {
@@ -48,6 +51,8 @@ const EMPTY: SectionData = {
   searchTerms: [],
   wastedTerms: [],
   wastedTermSpend: 0,
+  spikes: [],
+  spikesChecked: false,
 };
 
 /** Which endpoints each screen actually needs. */
@@ -59,7 +64,7 @@ const NEEDS: Record<Section, Array<keyof typeof LOADERS>> = {
   cvr: ["geo"],
   shiprocket: [],
   ga4: [],
-  insights: ["campaigns", "geo", "traffic", "news"],
+  insights: ["campaigns", "geo", "traffic", "news", "spikes"],
   health: ["credentials"],
 };
 
@@ -70,6 +75,8 @@ const LOADERS = {
   news: () => `/api/news?limit=20`,
   credentials: () => `/api/health`,
   searchTerms: (range: string) => `/api/metrics/search-terms?${range}`,
+  // Spikes look across all history, not the selected range.
+  spikes: () => `/api/insights/spikes?limit=3`,
 };
 
 export function useSectionData(section: Section, start: string, end: string): SectionData {
@@ -88,13 +95,14 @@ export function useSectionData(section: Section, start: string, end: string): Se
   useEffect(() => {
     if (needed.length === 0) return;
     // Range-dependent datasets cannot be fetched before a range exists.
-    if (!rangeQuery && needed.some((name) => name !== "news" && name !== "credentials")) return;
+    if (!rangeQuery && needed.some((name) => name !== "news" && name !== "credentials" && name !== "spikes")) return;
 
     let cancelled = false;
 
     void (async () => {
       for (const name of needed) {
-        const key = `${name}:${name === "news" || name === "credentials" ? "static" : rangeQuery}`;
+        const rangeless = name === "news" || name === "credentials" || name === "spikes";
+        const key = `${name}:${rangeless ? "static" : rangeQuery}`;
         if (loaded.current.has(key)) continue;
         loaded.current.add(key);
 
@@ -116,6 +124,8 @@ export function useSectionData(section: Section, start: string, end: string): Se
                 return { ...previous, news: body.items || [] };
               case "credentials":
                 return { ...previous, credentials: body.credentials || [] };
+              case "spikes":
+                return { ...previous, spikes: body.spikes || [], spikesChecked: true };
               case "searchTerms":
                 return {
                   ...previous,

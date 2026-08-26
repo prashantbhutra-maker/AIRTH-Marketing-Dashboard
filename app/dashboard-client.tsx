@@ -168,6 +168,6 @@ function SectionView({
   if (section === "cvr") return <Conversion rows={rows} current={current} previous={previous} cities={detail.cities} states={detail.states} geoAvailable={detail.geoAvailable} />;
   if (section === "shiprocket") return <Shiprocket rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
   if (section === "ga4") return <GA4 realtime={payload.realtime?.ga4} rows={rows} />;
-  if (section === "insights") return <Insights rows={rows} current={current} previous={previous} recommendations={recommendations} news={detail.news} />;
+  if (section === "insights") return <Insights rows={rows} current={current} previous={previous} recommendations={recommendations} news={detail.news} spikes={detail.spikes} spikesChecked={detail.spikesChecked} />;
   return <Health sources={payload.sourceStatus || []} generatedAt={payload.generatedAt} credentials={detail.credentials} />;
 }

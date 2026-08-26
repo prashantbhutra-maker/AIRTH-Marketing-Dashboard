@@ -1,0 +1,127 @@
+/**
+ * "Why did that day happen?"
+ *
+ * Finds days that genuinely stand out, then decomposes each one into the
+ * factors that account for the movement — traffic versus conversion versus
+ * basket size, which states moved, which campaigns moved — and attaches
+ * coincident news as context.
+ *
+ * The baseline for each spike is a synthetic typical day for that weekday,
+ * built from the median of recent same-weekday history. Comparing against
+ * "yesterday" would mostly measure the weekly cycle.
+ */
+
+import { NextRequest, NextResponse } from "next/server";
+import { requireSession, failure } from "@/lib/api/guard";
+import { getDaily, getGeo, getCampaigns, getNews } from "@/lib/sources";
+import { detectSpikes, explainSpike, type Spike } from "@/lib/insights/spikes";
+import { summariseCampaigns } from "@/lib/metrics/campaigns";
+import type { Day } from "@/lib/dashboard/types";
+
+export const dynamic = "force-dynamic";
+
+const median = (values: number[]): number => {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+};
+
+const weekdayOf = (isoDate: string): number => {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+};
+
+/**
+ * A typical day for this weekday, from the median of each metric.
+ *
+ * Median per metric rather than picking one past day: a single day carries its
+ * own noise, and the point of the comparison is what normal looks like.
+ */
+function typicalDay(rows: Day[], spike: Spike): Day {
+  const history = rows
+    .filter((row) => row.date < spike.date && weekdayOf(row.date) === spike.weekday)
+    .slice(-8);
+
+  const pick = (get: (row: Day) => number) => median(history.map(get));
+
+  return {
+    date: history.at(-1)?.date ?? spike.date,
+    revenue: pick((row) => Number(row.revenue) || 0),
+    orders: pick((row) => Number(row.orders) || 0),
+    sessions: pick((row) => Number(row.sessions) || 0),
+    spend: pick((row) => Number(row.spend) || 0),
+    meta: {
+      spend: pick((row) => Number(row.meta?.spend) || 0),
+      verifiedRevenue: pick((row) => Number(row.meta?.verifiedRevenue) || 0),
+      verifiedOrders: pick((row) => Number(row.meta?.verifiedOrders) || 0),
+    },
+    google: {
+      spend: pick((row) => Number(row.google?.spend) || 0),
+      verifiedRevenue: pick((row) => Number(row.google?.verifiedRevenue) || 0),
+      verifiedOrders: pick((row) => Number(row.google?.verifiedOrders) || 0),
+    },
+  };
+}
+
+export async function GET(request: NextRequest) {
+  const denied = await requireSession();
+  if (denied) return denied;
+
+  try {
+    const params = request.nextUrl.searchParams;
+    const limit = Math.min(10, Math.max(1, Number(params.get("limit") || 3)));
+    const threshold = Math.max(1, Number(params.get("threshold") || 2));
+
+    const daily = await getDaily(400);
+    const rows = [...daily.value].sort((a, b) => a.date.localeCompare(b.date));
+
+    const spikes = detectSpikes(rows, { threshold }).slice(0, limit);
+    if (spikes.length === 0) {
+      return NextResponse.json({
+        ok: true,
+        spikes: [],
+        // Distinguishes "nothing unusual happened" from "not enough history to tell".
+        reason: rows.length < 30 ? "not-enough-history" : "no-unusual-days",
+        daysAnalysed: rows.length,
+      });
+    }
+
+    // Detail data is fetched once across the whole span the spikes cover.
+    const dates = spikes.map((spike) => spike.date).sort();
+    const spanStart = dates[0];
+    const spanEnd = dates.at(-1)!;
+
+    const [geo, campaignRows, news] = await Promise.all([
+      getGeo(spanStart, spanEnd).catch(() => []),
+      getCampaigns(spanStart, spanEnd).catch(() => []),
+      getNews(60).catch(() => []),
+    ]);
+
+    const byDate = new Map(rows.map((row) => [row.date, row]));
+
+    const explanations = spikes.map((spike) => {
+      const day = byDate.get(spike.date)!;
+      const baseline = typicalDay(rows, spike);
+
+      return explainSpike(spike, {
+        day,
+        baseline,
+        geoOnDay: geo.filter((row) => row.date === spike.date),
+        geoOnBaseline: geo.filter((row) => row.date === baseline.date),
+        campaignsOnDay: summariseCampaigns(campaignRows.filter((row) => row.date === spike.date)),
+        campaignsOnBaseline: summariseCampaigns(
+          campaignRows.filter((row) => row.date === baseline.date),
+        ),
+        news,
+      });
+    });
+
+    return NextResponse.json(
+      { ok: true, spikes: explanations, daysAnalysed: rows.length },
+      { headers: { "Cache-Control": "private, max-age=120, stale-while-revalidate=600" } },
+    );
+  } catch (error) {
+    return failure(error);
+  }
+}

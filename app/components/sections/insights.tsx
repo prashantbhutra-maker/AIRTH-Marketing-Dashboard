@@ -7,8 +7,9 @@
  */
 
 import { aggregate, channelAggregate, dateLabel, delta, reason } from "@/lib/dashboard/analytics";
-import type { Day, NewsItem, Recommendation } from "@/lib/dashboard/types";
+import type { Day, NewsItem, Recommendation, SpikeExplanationView } from "@/lib/dashboard/types";
 import { Decision, Panel, RankList, Unavailable } from "../ui";
+import { SpikePanel } from "./spike-panel";
 
 type Aggregate = ReturnType<typeof aggregate>;
 
@@ -35,12 +36,16 @@ export function Insights({
   previous,
   recommendations,
   news,
+  spikes,
+  spikesChecked,
 }: {
   rows: Day[];
   current: Aggregate;
   previous: Aggregate;
   recommendations: Recommendation[];
   news: NewsItem[];
+  spikes: SpikeExplanationView[];
+  spikesChecked: boolean;
 }) {
   const meta = channelAggregate(rows, "meta");
   const google = channelAggregate(rows, "google");
@@ -52,6 +57,10 @@ export function Insights({
   ];
 
   return <div className="page-stack">
+    <SpikePanel spikes={spikes} />
+    {spikesChecked && spikes.length === 0 && (
+      <Unavailable title="No unusual days found" text="Every day in the loaded history sits within normal variation for its weekday. Once more history is synced, days that genuinely stand out will be explained here — what moved, which states and campaigns accounted for it, and what was happening that day." />
+    )}
     <div className="insight-grid">{actions.map((a) => <Decision key={a.title} tone={a.tone as "good" | "warn" | "neutral"} title={a.title} body={a.body} />)}</div>
     <Panel title="Daily anomaly scan" subtitle="Largest revenue movements inside the selected period"><RankList items={rows.slice(1).map((row, index) => ({ label: dateLabel(row.date), value: Math.abs(delta(row.revenue, rows[index].revenue)), suffix: "% movement" })).sort((a, b) => b.value - a.value).slice(0, 8)} /></Panel>
     {recommendations.length > 0

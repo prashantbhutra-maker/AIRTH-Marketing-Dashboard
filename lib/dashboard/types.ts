@@ -152,6 +152,10 @@ export type NewsItem = {
   source: string;
   summary: string;
   topic: string;
+  /** Indian state the story applies to. Null means national or unplaceable. */
+  state: string | null;
+  /** 0-100. How much this should matter to an air purification brand. */
+  relevance: number;
   publishedAt: string | null;
 };
 
@@ -201,4 +205,29 @@ export type SearchTermSummaryView = {
   googleConversions: number;
   ctr: number;
   cpc: number;
+};
+
+/** Browser-safe view of one explained spike. Mirrors lib/insights/spikes. */
+export type SpikeFactorView = {
+  kind: string;
+  label: string;
+  detail: string;
+  contribution: number | null;
+  share: number | null;
+  actionable: boolean;
+};
+
+export type SpikeExplanationView = {
+  spike: {
+    date: string;
+    revenue: number;
+    expected: number;
+    delta: number;
+    score: number;
+    direction: "spike" | "slump";
+    weekday: number;
+  };
+  headline: string;
+  factors: SpikeFactorView[];
+  context: NewsItem[];
 };
