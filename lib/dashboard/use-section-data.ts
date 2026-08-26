@@ -38,6 +38,9 @@ export type SectionData = {
   spikesChecked: boolean;
 };
 
+/** How often open screens re-pull their detail data. */
+const REFRESH_MS = 5 * 60 * 1000;
+
 const EMPTY: SectionData = {
   campaigns: [],
   campaignsAvailable: false,
@@ -89,8 +92,10 @@ export function useSectionData(section: Section, start: string, end: string): Se
   );
 
   // Keyed by dataset + range so a range change refetches but a section change
-  // between two screens needing the same data does not.
+  // between two screens needing the same data does not. Bumping `generation`
+  // clears it, which is how the refresh button re-pulls detail data too.
   const loaded = useRef(new Set<string>());
+  const [generation, setGeneration] = useState(0);
   const needed = NEEDS[section];
 
   useEffect(() => {
@@ -149,7 +154,18 @@ export function useSectionData(section: Section, start: string, end: string): Se
     return () => {
       cancelled = true;
     };
-  }, [section, rangeQuery, needed]);
+  }, [section, rangeQuery, needed, generation]);
+
+  // Live refresh. News, spikes and campaign data go stale while a dashboard is
+  // left open all day, and previously only a page reload brought them back.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      loaded.current.clear();
+      setGeneration((value) => value + 1);
+    }, REFRESH_MS);
+    return () => clearInterval(timer);
+  }, []);
 
   return data;
 }

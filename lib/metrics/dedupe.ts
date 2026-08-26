@@ -88,12 +88,19 @@ export function dedupeStories<T extends Deduplicable>(items: T[]): Deduped<T>[] 
     const day = (item.publishedAt ?? "").slice(0, 10);
 
     const match = clusters.find((cluster) => {
-      if (similarity(tokens, cluster.tokens) >= 0.45) return true;
-      // Same day, same subject, at least two identifying terms in common.
-      if (day && day === cluster.day && ents.size >= 2) {
-        let shared = 0;
-        for (const entity of ents) if (cluster.entities.has(entity)) shared++;
-        if (shared >= 2) return true;
+      if (similarity(tokens, cluster.tokens) >= 0.4) return true;
+
+      // Subject match within a few days. A product launch generates an
+      // announcement, a launch story and a pricing story across several days —
+      // one event as far as this dashboard is concerned. Three days is wide
+      // enough to catch that and narrow enough not to merge separate events.
+      if (day && cluster.day && ents.size >= 2) {
+        const gap = Math.abs(Date.parse(day) - Date.parse(cluster.day)) / 86_400_000;
+        if (gap <= 3) {
+          let shared = 0;
+          for (const entity of ents) if (cluster.entities.has(entity)) shared++;
+          if (shared >= 2) return true;
+        }
       }
       return false;
     });

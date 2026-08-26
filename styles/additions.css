@@ -81,3 +81,74 @@
   color: #666;
   margin: 22px 0 0;
 }
+
+/* Interactive line chart — hover reads an exact day.
+   The frame wraps the SVG so the tooltip can be positioned in normal CSS
+   rather than inside the SVG's distorted coordinate space. */
+.chart-frame {
+  position: relative;
+  cursor: crosshair;
+}
+
+.chart-guide {
+  stroke: #4a4a4a;
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+
+.chart-hint {
+  margin-left: auto;
+  font-style: normal;
+  font-size: 8px;
+  color: #5a5a5a;
+  letter-spacing: .4px;
+  white-space: nowrap;
+}
+
+.chart-hint.reading {
+  color: #bbb;
+}
+
+.chart-tooltip {
+  position: absolute;
+  top: 6px;
+  z-index: 5;
+  /* Pointer events off: the tooltip sits over the plot and would otherwise
+     interrupt the mousemove that positions it. */
+  pointer-events: none;
+  background: #16191a;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 9px 11px;
+  display: grid;
+  gap: 5px;
+  min-width: 132px;
+  box-shadow: 0 8px 24px -10px #000;
+}
+
+.chart-tooltip strong {
+  font-size: 9px;
+  color: #ddd;
+  letter-spacing: .3px;
+}
+
+.chart-tooltip span {
+  display: grid;
+  grid-template-columns: 7px 1fr auto;
+  align-items: center;
+  gap: 6px;
+  font-size: 9px;
+  color: #8a8a8a;
+}
+
+.chart-tooltip i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.chart-tooltip b {
+  color: #ededed;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
