@@ -106,13 +106,16 @@ export function useDashboardData(): DashboardData {
       const body = (await response.json()) as RealtimeResponse;
       if (!response.ok || !body.ok) throw new Error(body.error || "Realtime request failed");
 
-      setPayload((previous) => ({ ...previous, realtime: body.realtime }));
+      setPayload((previous) => ({ ...previous, realtime: body.realtime, error: undefined }));
       setStatus("live");
       setUpdated(new Date());
-    } catch {
-      // A realtime blip must not blank the historical view that is already on
-      // screen, so this records the state without discarding loaded data.
+    } catch (error) {
+      // A realtime blip must not blank the historical view already on screen,
+      // so loaded data is kept — but the reason is recorded. Swallowing it
+      // produced a bare "last refresh failed" with nothing to act on.
+      const message = error instanceof Error ? error.message : "Live data unavailable";
       setStatus("error");
+      setPayload((previous) => ({ ...previous, error: previous.error ?? message }));
     }
   }, []);
 

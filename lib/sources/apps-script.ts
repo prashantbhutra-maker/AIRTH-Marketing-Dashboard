@@ -63,8 +63,11 @@ async function load(): Promise<Payload> {
     const payload = await requestJson<Payload>({
       platform: "apps-script",
       url: url.toString(),
-      timeoutMs: 20_000,
-      attempts: 2,
+      // Must fail before the serverless function does. Vercel Hobby caps a
+      // function at 60s, and this endpoint has been measured at 16s, so one
+      // attempt with headroom rather than two that could exceed the limit.
+      timeoutMs: 25_000,
+      attempts: 1,
     });
     if (!payload.ok) throw new Error(payload.error || "Apps Script reported a failure.");
     store.__airthAppsScriptCache = { payload, expiresAt: Date.now() + CACHE_MS };

@@ -11,6 +11,8 @@ import { requireSession, failure } from "@/lib/api/guard";
 import { getDaily, getSourceStatus } from "@/lib/sources";
 
 export const dynamic = "force-dynamic";
+/** The Apps Script fallback can take ~16s; the default 10s limit is too tight. */
+export const maxDuration = 60;
 
 const DEFAULT_DAYS = 400;
 const MAX_DAYS = 1095;

@@ -65,7 +65,7 @@ export type Payload = {
 };
 
 export type Section = "dashboard" | "meta" | "google" | "traffic" | "cvr" | "shiprocket" | "ga4" | "insights" | "health";
-export type Preset = "today" | "7d" | "14d" | "30d" | "custom";
+export type Preset = "today" | "yesterday" | "7d" | "14d" | "30d" | "custom";
 
 // ---------------------------------------------------------------------------
 // Datasets the Apps Script connectors already produce but never exposed.

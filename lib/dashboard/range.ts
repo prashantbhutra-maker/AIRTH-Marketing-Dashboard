@@ -57,14 +57,21 @@ export const isValidDate = (value: string): boolean => {
   return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
 };
 
-export type PresetSpec = { id: Preset; label: string; days: number };
+export type PresetSpec = {
+  id: Preset;
+  label: string;
+  days: number;
+  /** Days to step back from the newest data before the window starts. */
+  offset?: number;
+};
 
 /**
- * `days` is the calendar span including today. "Today" is 1 day, "7D" is today
- * plus the six before it.
+ * `days` is the calendar span. "Today" is 1 day ending at the newest data;
+ * "Yesterday" is 1 day ending the day before that.
  */
 export const PRESETS: PresetSpec[] = [
   { id: "today", label: "Today", days: 1 },
+  { id: "yesterday", label: "Yesterday", days: 1, offset: 1 },
   { id: "7d", label: "7D", days: 7 },
   { id: "14d", label: "14D", days: 14 },
   { id: "30d", label: "30D", days: 30 },
@@ -150,11 +157,11 @@ export function resolveRange(request: RangeRequest): ResolvedRange {
       notices.push("Start and end dates were swapped.");
     }
   } else {
-    const spec = PRESETS.find((item) => item.id === preset) ?? PRESETS[1];
+    const spec = PRESETS.find((item) => item.id === preset) ?? PRESETS[2];
     // Presets anchor to the newest data, not to today. If a sync is a day
     // behind, "7D" should still show seven days of data rather than six plus a
     // blank one.
-    end = dataEnd;
+    end = addDays(dataEnd, -(spec.offset ?? 0));
     start = addDays(end, -(spec.days - 1));
   }
 
