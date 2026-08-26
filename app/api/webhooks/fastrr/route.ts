@@ -19,25 +19,85 @@ import { getSql } from "@/lib/db/client";
 
 export const dynamic = "force-dynamic";
 
-/** Canonical funnel stages. Anything unrecognised is counted as "other". */
-const STAGES = new Set([
-  "cart_initiated",
-  "phone_received",
-  "address_received",
-  "payment_initiated",
-  "order_placed",
-]);
+/**
+ * Works out which funnel stage an event represents.
+ *
+ * Ported from the Apps Script connector, which infers the stage from the event
+ * name AND the payload's field names together. Fastrr does not reliably send a
+ * clean event name, so the shape of the payload is often the only signal —
+ * reading `event` alone filed every real event as "other" and left the funnel
+ * empty while events were arriving normally.
+ *
+ * Only KEY NAMES are read, never values. That keeps the no-PII guarantee: the
+ * presence of a `phone` field tells us the stage; its contents are never
+ * touched, stored, or logged.
+ *
+ * Order matters. A payload can carry hints for several stages at once, and the
+ * furthest-along one is the truth: an order-placed event still contains cart
+ * and payment fields.
+ */
+function stageFrom(eventName: string, payloadKeys: string[], hasOrderId: boolean): string {
+  const text = `${eventName} ${payloadKeys.join(" ")}`.toUpperCase().replace(/[\s-]+/g, "_");
+  const has = (needle: string) => text.includes(needle);
 
-/** Maps the many event names Fastrr emits onto canonical stages. */
-function canonicalStage(raw: string): string {
-  const value = raw.toLowerCase().replace(/[\s-]+/g, "_");
-  if (STAGES.has(value)) return value;
-  if (/cart|checkout_start|initiate/.test(value)) return "cart_initiated";
-  if (/phone|otp|mobile/.test(value)) return "phone_received";
-  if (/address|pincode|shipping/.test(value)) return "address_received";
-  if (/payment|pay_init|upi|prepaid/.test(value)) return "payment_initiated";
-  if (/order|success|placed|confirm/.test(value)) return "order_placed";
+  // A populated order identifier is the strongest evidence an order exists.
+  //
+  // The Apps Script matched only on words like ORDER_PLACED and PURCHASE, so a
+  // completed-order payload carrying `order_id` and `payment_id` matched
+  // PAYMENT first and was filed one stage short — under-counting the number
+  // that matters most. Checking for a filled order id fixes that.
+  if (hasOrderId || has("ORDER_PLACED") || has("ORDER_CREATED") || has("PURCHASE") || has("SUCCESS")) {
+    return "order_placed";
+  }
+  if (has("PAYMENT_INITIATED") || has("PAYMENT_STARTED") || has("PAYMENT")) {
+    return "payment_initiated";
+  }
+  if (has("PHONE_RECEIVED") || has("PHONE") || has("CONTACT")) {
+    return "phone_received";
+  }
+  if (has("ABANDON") || has("DROPOFF") || has("DROP_OFF")) {
+    return "abandoned";
+  }
+  if (has("INIT") || has("CHECKOUT_STARTED") || has("CHECKOUT") || has("CART")) {
+    return "cart_initiated";
+  }
   return "other";
+}
+
+/**
+ * Collects the key names of a nested object.
+ *
+ * Depth-limited and count-limited: a webhook payload is attacker-adjacent
+ * input, and an unbounded walk over a deeply nested body is an easy way to
+ * stall the function. Values are never read.
+ */
+function collectKeys(value: unknown, depth = 0, out: string[] = []): string[] {
+  if (depth > 4 || out.length > 200 || value === null || typeof value !== "object") return out;
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    out.push(key);
+    if (child && typeof child === "object") collectKeys(child, depth + 1, out);
+  }
+  return out;
+}
+
+/**
+ * Whether the payload carries a populated order identifier.
+ *
+ * Only emptiness is tested, never the value itself — an order id is a customer
+ * record and is neither stored nor logged. Presence of the key alone is not
+ * enough: some payloads include `order_id: null` at earlier stages, which would
+ * otherwise mark every cart as a completed order.
+ */
+function hasPopulatedOrderId(value: unknown, depth = 0): boolean {
+  if (depth > 4 || value === null || typeof value !== "object") return false;
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (/order[_-]?(id|number|no)$/i.test(key)) {
+      if (typeof child === "number" && Number.isFinite(child)) return true;
+      if (typeof child === "string" && child.trim() !== "") return true;
+    }
+    if (child && typeof child === "object" && hasPopulatedOrderId(child, depth + 1)) return true;
+  }
+  return false;
 }
 
 function authorised(request: NextRequest): boolean {
@@ -74,8 +134,9 @@ export async function POST(request: NextRequest) {
       (typeof body.event === "string" && body.event) ||
       (typeof body.event_name === "string" && body.event_name) ||
       (typeof body.type === "string" && body.type) ||
+      (typeof body.status === "string" && body.status) ||
       "";
-    stage = canonicalStage(String(eventName));
+    stage = stageFrom(String(eventName), collectKeys(body), hasPopulatedOrderId(body));
   } catch {
     // Malformed JSON is not retryable — acknowledge so Fastrr stops resending.
     return NextResponse.json({ ok: true, ignored: "unparseable payload" });
