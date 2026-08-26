@@ -64,7 +64,7 @@ export type Payload = {
   error?: string;
 };
 
-export type Section = "dashboard" | "meta" | "google" | "traffic" | "cvr" | "shiprocket" | "ga4" | "insights" | "health";
+export type Section = "dashboard" | "spikes" | "meta" | "google" | "traffic" | "cvr" | "shiprocket" | "ga4" | "insights" | "health";
 export type Preset = "today" | "yesterday" | "7d" | "14d" | "30d" | "custom";
 
 // ---------------------------------------------------------------------------
@@ -156,6 +156,8 @@ export type NewsItem = {
   state: string | null;
   /** 0-100. How much this should matter to an air purification brand. */
   relevance: number;
+  /** How many outlets ran this story. */
+  coverage: number;
   publishedAt: string | null;
 };
 

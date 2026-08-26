@@ -21,6 +21,7 @@
 import { request, settleWithConcurrency } from "@/lib/http/client";
 import { readCredential } from "@/lib/config/credentials";
 import { statesInText, type IndianState } from "@/lib/metrics/geography";
+import { dedupeStories } from "@/lib/metrics/dedupe";
 
 /**
  * Feeds chosen for AIRTH's actual business: air quality and respiratory health
@@ -54,6 +55,8 @@ export type NewsRecord = {
   /** 0–100. How much this should matter to an air purification brand. */
   relevance: number;
   publishedAt: string | null;
+  /** How many outlets ran this story. Broad coverage means a bigger event. */
+  coverage: number;
 };
 
 function feeds(): string[] {
@@ -196,6 +199,7 @@ function parseFeed(xml: string, feedUrl: string): NewsRecord[] {
       source,
       summary,
       topic,
+      coverage: 1,
       // One state only. A story naming several is national in effect.
       state: states.length === 1 ? states[0] : null,
       relevance,
@@ -239,11 +243,19 @@ export async function fetchNews(): Promise<{ records: NewsRecord[]; failures: st
 
   // Most relevant first, then most recent. A high-AQI story from yesterday
   // matters more than a generic retail piece from an hour ago.
-  records.sort(
-    (a, b) => b.relevance - a.relevance || (b.publishedAt ?? "").localeCompare(a.publishedAt ?? ""),
+  // Collapse the same event reported by many outlets. Deduplicating by URL
+  // alone leaves one story repeated eight times where eight distinct stories
+  // should be.
+  const unique = dedupeStories(records);
+
+  unique.sort(
+    (a, b) =>
+      b.relevance - a.relevance ||
+      b.coverage - a.coverage ||
+      (b.publishedAt ?? "").localeCompare(a.publishedAt ?? ""),
   );
 
-  return { records, failures };
+  return { records: unique, failures };
 }
 
 export function configured(): boolean {

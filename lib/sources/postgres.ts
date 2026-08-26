@@ -164,7 +164,7 @@ export async function news(limit: number): Promise<NewsItem[]> {
   const sql = getSql();
   if (!sql) return [];
   const rows = await sql`
-    SELECT url, title, source, summary, topic, state, relevance, published_at
+    SELECT url, title, source, summary, topic, state, relevance, coverage, published_at
     FROM news_items
     ORDER BY relevance DESC, published_at DESC NULLS LAST
     LIMIT ${limit}
@@ -177,6 +177,7 @@ export async function news(limit: number): Promise<NewsItem[]> {
     topic: String(row.topic ?? ""),
     state: row.state ? String(row.state) : null,
     relevance: Number(row.relevance) || 0,
+    coverage: Number(row.coverage) || 1,
     publishedAt: row.published_at ? new Date(row.published_at as string).toISOString() : null,
   }));
 }

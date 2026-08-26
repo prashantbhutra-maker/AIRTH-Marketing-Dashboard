@@ -20,12 +20,12 @@ export async function GET(request: NextRequest) {
 
       const rowsWritten = await upsert(sql, {
         table: "news_items",
-        columns: ["url", "title", "source", "summary", "topic", "state", "relevance", "published_at"],
+        columns: ["url", "title", "source", "summary", "topic", "state", "relevance", "coverage", "published_at"],
         conflict: ["url"],
         touchColumn: "fetched_at",
         rows: records.map((record) => [
           record.url, record.title, record.source, record.summary,
-          record.topic, record.state, record.relevance, record.publishedAt,
+          record.topic, record.state, record.relevance, record.coverage, record.publishedAt,
         ]),
       });
 

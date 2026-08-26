@@ -58,6 +58,7 @@ const EMPTY: SectionData = {
 /** Which endpoints each screen actually needs. */
 const NEEDS: Record<Section, Array<keyof typeof LOADERS>> = {
   dashboard: [],
+  spikes: ["spikes", "news"],
   meta: ["campaigns"],
   google: ["campaigns", "searchTerms"],
   traffic: ["traffic"],

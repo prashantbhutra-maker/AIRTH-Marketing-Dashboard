@@ -39,7 +39,7 @@ export function SpikePanel({ spikes }: { spikes: SpikeExplanationView[] }) {
 
         {item.context.length > 0 && <>
           <p className="spike-context-label">What else was happening that day</p>
-          <div className="news-list">{item.context.map((news) => <a key={news.url} href={news.url} target="_blank" rel="noreferrer noopener"><time>{news.state || "national"}</time>{news.title}<span>{news.source}</span></a>)}</div>
+          <div className="news-list">{item.context.map((news) => <a key={news.url} href={news.url} target="_blank" rel="noreferrer noopener"><time>{news.state || "national"}</time>{news.title}<span>{news.coverage > 1 ? `${news.source} +${news.coverage - 1} more` : news.source}</span></a>)}</div>
         </>}
 
         <p className="footnote">Factors account for parts of the movement arithmetically — they describe where the money came from, not what caused it. News is shown because it coincided, never as evidence it drove sales.</p>

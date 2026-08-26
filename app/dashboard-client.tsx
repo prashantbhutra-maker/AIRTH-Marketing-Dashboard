@@ -18,7 +18,7 @@ import { useSectionData } from "@/lib/dashboard/use-section-data";
 import { buildRecommendations } from "@/lib/insights/engine";
 import { Sidebar } from "./components/sidebar";
 import { RangeBar } from "./components/range-bar";
-import { Empty } from "./components/ui";
+import { Empty, Unavailable } from "./components/ui";
 import { Overview } from "./components/sections/overview";
 import { AdsCenter } from "./components/sections/ads-center";
 import { Traffic } from "./components/sections/traffic";
@@ -26,10 +26,12 @@ import { Conversion } from "./components/sections/conversion";
 import { Shiprocket } from "./components/sections/shiprocket";
 import { GA4 } from "./components/sections/ga4";
 import { Insights } from "./components/sections/insights";
+import { SpikePanel } from "./components/sections/spike-panel";
 import { Health } from "./components/sections/health";
 
 const TITLES: Record<Section, string> = {
   dashboard: "Executive dashboard",
+  spikes: "Why did that day happen?",
   meta: "Meta Ads Center",
   google: "Google Ads Center",
   traffic: "Traffic Center",
@@ -163,11 +165,20 @@ function SectionView({
   recommendations: ReturnType<typeof buildRecommendations>;
 }) {
   if (section === "dashboard") return <Overview rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
+  if (section === "spikes") {
+    return <div className="page-stack">
+      <SpikePanel spikes={detail.spikes} />
+      {detail.spikesChecked && detail.spikes.length === 0 && (
+        <Unavailable title="No unusual days found" text="Every day in the loaded history sits within normal variation for its weekday. A day is only judged once there are at least four comparable same-weekday days behind it, so this stays quiet rather than calling ordinary movement a spike." />
+      )}
+      {!detail.spikesChecked && <Unavailable title="Looking for unusual days" text="Comparing each day against what that weekday normally earns." />}
+    </div>;
+  }
   if (section === "meta" || section === "google") return <AdsCenter type={section} rows={rows} previousRows={previousRows} campaigns={detail.campaigns.filter((campaign) => campaign.platform === section)} campaignsAvailable={detail.campaignsAvailable} searchTerms={detail.searchTerms} wastedTerms={detail.wastedTerms} wastedTermSpend={detail.wastedTermSpend} />;
   if (section === "traffic") return <Traffic rows={rows} previous={previous} channels={detail.traffic} channelsAvailable={detail.trafficAvailable} />;
   if (section === "cvr") return <Conversion rows={rows} current={current} previous={previous} cities={detail.cities} states={detail.states} geoAvailable={detail.geoAvailable} />;
   if (section === "shiprocket") return <Shiprocket rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
   if (section === "ga4") return <GA4 realtime={payload.realtime?.ga4} rows={rows} />;
-  if (section === "insights") return <Insights rows={rows} current={current} previous={previous} recommendations={recommendations} news={detail.news} spikes={detail.spikes} spikesChecked={detail.spikesChecked} />;
+  if (section === "insights") return <Insights rows={rows} current={current} previous={previous} recommendations={recommendations} news={detail.news} />;
   return <Health sources={payload.sourceStatus || []} generatedAt={payload.generatedAt} credentials={detail.credentials} />;
 }

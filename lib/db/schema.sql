@@ -270,3 +270,7 @@ ALTER TABLE news_items ADD COLUMN IF NOT EXISTS relevance integer NOT NULL DEFAU
 
 CREATE INDEX IF NOT EXISTS news_items_state_idx ON news_items (state, published_at DESC);
 CREATE INDEX IF NOT EXISTS news_items_relevance_idx ON news_items (relevance DESC, published_at DESC);
+
+-- How many outlets ran a story. Kept because breadth of coverage is a signal:
+-- eight outlets on a competitor launch matters more than one.
+ALTER TABLE news_items ADD COLUMN IF NOT EXISTS coverage integer NOT NULL DEFAULT 1;
