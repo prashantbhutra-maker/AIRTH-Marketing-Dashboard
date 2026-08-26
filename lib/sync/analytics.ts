@@ -70,16 +70,16 @@ export async function syncAnalytics(startDate: string, endDate: string): Promise
       byPlace.set(key, entry);
     }
 
-    for (const entry of byPlace.values()) {
-      await sql.query(
-        `INSERT INTO geo_daily (date, state, city, sessions, orders, revenue)
-         VALUES ($1::date, $2, $3, $4, 0, 0)
-         ON CONFLICT (date, state, city)
-         DO UPDATE SET sessions = EXCLUDED.sessions, synced_at = now()`,
-        [entry.date, entry.state, entry.city, entry.sessions],
-      );
-      geoRows += 1;
-    }
+    // One statement, not one per row. At ~3,600 rows the per-row version made
+    // ~3,600 round trips and could not finish inside a function timeout.
+    geoRows = await upsert(sql, {
+      table: "geo_daily",
+      columns: ["date", "state", "city", "sessions"],
+      conflict: ["date", "state", "city"],
+      // Only sessions: orders and revenue belong to the commerce sync.
+      updateColumns: ["sessions"],
+      rows: [...byPlace.values()].map((entry) => [entry.date, entry.state, entry.city, entry.sessions]),
+    });
     rowsWritten += geoRows;
   } else {
     warnings.push(`GA4 geography: ${geoResult.reason}`);
@@ -108,16 +108,15 @@ export async function syncAnalytics(startDate: string, endDate: string): Promise
       byChannel.set(key, entry);
     }
 
-    for (const entry of byChannel.values()) {
-      await sql.query(
-        `INSERT INTO traffic_daily (date, source, medium, campaign, landing_page, sessions, orders, revenue)
-         VALUES ($1::date, $2, $3, $4, $5, $6, 0, 0)
-         ON CONFLICT (date, source, medium, campaign, landing_page)
-         DO UPDATE SET sessions = EXCLUDED.sessions, synced_at = now()`,
-        [entry.date, entry.source, entry.medium, entry.campaign, entry.landingPage, entry.sessions],
-      );
-      trafficRows += 1;
-    }
+    trafficRows = await upsert(sql, {
+      table: "traffic_daily",
+      columns: ["date", "source", "medium", "campaign", "landing_page", "sessions"],
+      conflict: ["date", "source", "medium", "campaign", "landing_page"],
+      updateColumns: ["sessions"],
+      rows: [...byChannel.values()].map((entry) => [
+        entry.date, entry.source, entry.medium, entry.campaign, entry.landingPage, entry.sessions,
+      ]),
+    });
     rowsWritten += trafficRows;
   } else {
     warnings.push(`GA4 traffic: ${trafficResult.reason}`);

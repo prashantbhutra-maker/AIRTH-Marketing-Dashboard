@@ -166,10 +166,28 @@ if (sessions === 0) {
 
 // --- write .env.local -----------------------------------------------------
 
-const answer = await rl.question("  Write these three values into .env.local? [Y/n] ");
+/**
+ * Confirms before writing.
+ *
+ * Falls through to yes when there is no terminal to ask — piped input or CI.
+ * Asking a closed stdin throws, which previously crashed the script *after* it
+ * had already proved the credentials work, which is the worst possible moment.
+ */
+async function confirmWrite() {
+  if (process.argv.includes("--yes")) return true;
+  if (!process.stdin.isTTY) return true;
+  try {
+    const reply = await rl.question("  Write these three values into .env.local? [Y/n] ");
+    return !reply.trim() || reply.trim().toLowerCase().startsWith("y");
+  } catch {
+    return true;
+  }
+}
+
+const proceed = await confirmWrite();
 rl.close();
 
-if (answer.trim() && !answer.trim().toLowerCase().startsWith("y")) {
+if (!proceed) {
   console.log(`
   Nothing written. To do it by hand, add:
 

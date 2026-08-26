@@ -27,6 +27,15 @@ export type UpsertOptions = {
    * news_items uses `fetched_at`. Pass null for a table with neither.
    */
   touchColumn?: string | null;
+  /**
+   * Columns to overwrite when the row already exists. Defaults to every
+   * non-key column.
+   *
+   * Needed where two syncs own different halves of one row: the GA4 sync fills
+   * sessions in geo_daily while the commerce sync fills orders and revenue.
+   * Without this each would blank the other's work on every run.
+   */
+  updateColumns?: string[];
 };
 
 /**
@@ -34,7 +43,7 @@ export type UpsertOptions = {
  * Returns the number of rows sent.
  */
 export async function upsert(sql: SqlClient, options: UpsertOptions): Promise<number> {
-  const { table, columns, conflict, rows, touchColumn = "synced_at" } = options;
+  const { table, columns, conflict, rows, touchColumn = "synced_at", updateColumns } = options;
   if (rows.length === 0) return 0;
 
   const perRow = columns.length;
@@ -42,7 +51,9 @@ export async function upsert(sql: SqlClient, options: UpsertOptions): Promise<nu
 
   // Every non-key column is refreshed, and the touch column is bumped so the
   // health screen can tell a stale table from one written but unchanged.
-  const updatable = columns.filter((column) => !conflict.includes(column) && column !== touchColumn);
+  const updatable = (updateColumns ?? columns).filter(
+    (column) => !conflict.includes(column) && column !== touchColumn,
+  );
   const setClause = [
     ...updatable.map((column) => `${column} = EXCLUDED.${column}`),
     ...(touchColumn && !columns.includes(touchColumn) ? [`${touchColumn} = now()`] : []),

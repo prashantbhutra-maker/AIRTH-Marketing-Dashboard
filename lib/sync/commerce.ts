@@ -150,16 +150,16 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
       byPlace.set(placeKey, entry);
     }
 
-    for (const entry of byPlace.values()) {
-      await sql.query(
-        `INSERT INTO geo_daily (date, state, city, sessions, orders, revenue)
-         VALUES ($1::date, $2, $3, 0, $4, $5)
-         ON CONFLICT (date, state, city)
-         DO UPDATE SET orders = EXCLUDED.orders, revenue = EXCLUDED.revenue, synced_at = now()`,
-        [entry.date, entry.state, entry.city, entry.orders, entry.revenue],
-      );
-      rowsWritten += 1;
-    }
+    rowsWritten += await upsert(sql, {
+      table: "geo_daily",
+      columns: ["date", "state", "city", "orders", "revenue"],
+      conflict: ["date", "state", "city"],
+      // Only the commerce half; sessions belong to the GA4 sync.
+      updateColumns: ["orders", "revenue"],
+      rows: [...byPlace.values()].map((entry) => [
+        entry.date, entry.state, entry.city, entry.orders, entry.revenue,
+      ]),
+    });
   }
 
   // ------------------------------------------------------- traffic orders
@@ -187,16 +187,15 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
       byChannel.set(channelKey, entry);
     }
 
-    for (const entry of byChannel.values()) {
-      await sql.query(
-        `INSERT INTO traffic_daily (date, source, medium, campaign, landing_page, sessions, orders, revenue)
-         VALUES ($1::date, $2, $3, $4, '', 0, $5, $6)
-         ON CONFLICT (date, source, medium, campaign, landing_page)
-         DO UPDATE SET orders = EXCLUDED.orders, revenue = EXCLUDED.revenue, synced_at = now()`,
-        [entry.date, entry.source, entry.medium, entry.campaign, entry.orders, entry.revenue],
-      );
-      rowsWritten += 1;
-    }
+    rowsWritten += await upsert(sql, {
+      table: "traffic_daily",
+      columns: ["date", "source", "medium", "campaign", "landing_page", "orders", "revenue"],
+      conflict: ["date", "source", "medium", "campaign", "landing_page"],
+      updateColumns: ["orders", "revenue"],
+      rows: [...byChannel.values()].map((entry) => [
+        entry.date, entry.source, entry.medium, entry.campaign, "", entry.orders, entry.revenue,
+      ]),
+    });
   }
 
   return {
