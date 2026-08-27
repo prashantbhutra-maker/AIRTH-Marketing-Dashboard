@@ -224,16 +224,23 @@ export type NormalisedOrder = {
  */
 export async function fetchOrders(startDate: string, endDate: string): Promise<NormalisedOrder[]> {
   const search = `created_at:>='${shiftDays(startDate, -1)}' created_at:<'${shiftDays(endDate, 2)}'`;
-  const orders: ShopifyOrder[] = [];
+  // Keyed by id. Cursor pagination is stable under inserts, unlike Shiprocket's
+  // offset pages — but a duplicate here would inflate revenue just as silently,
+  // and the guard costs nothing.
+  const byId = new Map<string, ShopifyOrder>();
   let cursor: string | null = null;
 
   do {
     const body: OrdersResponse = await graphql({ cursor, search });
     const connection = body.data?.orders;
     if (!connection) throw new Error("Shopify returned no orders connection.");
-    orders.push(...(connection.nodes ?? []));
+    for (const node of connection.nodes ?? []) {
+      if (node?.id) byId.set(node.id, node);
+    }
     cursor = connection.pageInfo?.hasNextPage ? (connection.pageInfo.endCursor ?? null) : null;
   } while (cursor);
+
+  const orders = [...byId.values()];
 
   return orders
     .filter((order) => !order.test)

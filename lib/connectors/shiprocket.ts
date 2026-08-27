@@ -136,16 +136,46 @@ async function authorised<T>(work: (token: string) => Promise<T>): Promise<T> {
   }
 }
 
+const MONTHS: Record<string, number> = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+
 /**
- * Shiprocket returns dates in several formats depending on endpoint and account
- * age ("2026-08-24 14:03:22", "24 Aug 2026", ISO). Parsed defensively because an
- * unparsed date silently becomes an order on the wrong day.
+ * The calendar date an order belongs to, in Asia/Kolkata.
+ *
+ * Shiprocket returns local Indian time with no timezone marker — "26 Aug 2026,
+ * 11:04 PM". Handing that to `new Date()` parses it in the *server's* zone,
+ * which is IST on a developer's laptop and UTC on Vercel. In production every
+ * order after 18:30 IST was therefore filed to the following day: evening is
+ * peak for a D2C brand, so a large share of each day's orders landed on the
+ * wrong date, and the error was invisible locally.
+ *
+ * Since the timestamp is already Indian local time and the reporting calendar
+ * is also Indian local time, the date is read straight out of the string. No
+ * conversion is correct here — any conversion is the bug.
  */
 function reportingDate(value: string | undefined): string | null {
   if (!value) return null;
-  const normalised = value.includes("T") ? value : value.replace(" ", "T");
-  let parsed = new Date(normalised);
-  if (Number.isNaN(parsed.getTime())) parsed = new Date(value);
+  const text = value.trim();
+
+  // "26 Aug 2026, 11:04 PM" — Shiprocket's usual shape.
+  const worded = /^(\d{1,2})\s+([A-Za-z]{3,})\s+(\d{4})/.exec(text);
+  if (worded) {
+    const month = MONTHS[worded[2].slice(0, 3).toLowerCase()];
+    if (month) {
+      return `${worded[3]}-${String(month).padStart(2, "0")}-${worded[1].padStart(2, "0")}`;
+    }
+  }
+
+  // "2026-08-26 23:04:00" or "2026-08-26" — already Indian local time.
+  const dashed = /^(\d{4})-(\d{2})-(\d{2})/.exec(text);
+  if (dashed && !/[TZ]|[+-]\d{2}:\d{2}$/.test(text)) {
+    return `${dashed[1]}-${dashed[2]}-${dashed[3]}`;
+  }
+
+  // A genuine instant with a zone — convert properly.
+  const parsed = new Date(text);
   if (Number.isNaN(parsed.getTime())) return null;
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: REPORTING_TIME_ZONE,
@@ -181,7 +211,13 @@ export type NormalisedShiprocketOrder = {
  * newest order backwards and stop once a page is entirely older than the range.
  */
 export async function fetchOrders(startDate: string, endDate: string): Promise<NormalisedShiprocketOrder[]> {
-  const collected: NormalisedShiprocketOrder[] = [];
+  // Keyed by order id, not appended blindly.
+  //
+  // Shiprocket pages by offset (?page=1, page=2 …), so an order placed while
+  // the sync is walking those pages shifts every later row down one — and the
+  // order at the boundary is returned twice. Counting both inflates revenue,
+  // which is the worst kind of bug here: the number still looks plausible.
+  const collected = new Map<string, NormalisedShiprocketOrder>();
 
   for (let page = 1; page <= MAX_PAGES; page++) {
     const body = await authorised((token) =>
@@ -208,7 +244,12 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
       if (date < startDate || date > endDate) continue;
 
       const status = String(order.status ?? "");
-      collected.push({
+      // Shiprocket's own id is the stable key; channel_order_id can be blank
+      // for orders created directly in Shiprocket rather than via the store.
+      const key = String(order.id ?? order.channel_order_id ?? "");
+      if (!key) continue;
+
+      collected.set(key, {
         date,
         orderId: String(order.channel_order_id || order.id || ""),
         revenue: Number(order.total) || 0,
@@ -231,7 +272,7 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
     await new Promise((resolve) => setTimeout(resolve, 400));
   }
 
-  return collected;
+  return [...collected.values()];
 }
 
 export function configured(): boolean {

@@ -20,9 +20,26 @@ import type {
 
 const num = (value: unknown) => Number(value) || 0;
 
-/** Postgres `date` comes back as a Date or an ISO string depending on driver settings. */
-const dateKey = (value: unknown): string =>
-  value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
+/**
+ * The calendar date of a Postgres `date` column.
+ *
+ * The driver returns these as JS Date objects at *local* midnight. Calling
+ * toISOString() on one converts to UTC first, so in any zone ahead of UTC —
+ * India among them — every date shifts back a day. The bug hides on Vercel,
+ * whose servers run UTC, and appears only on a developer's machine, which is
+ * the worst way round: it makes local verification quietly disagree with
+ * production.
+ *
+ * Reading the local components matches how the driver built the object, and is
+ * correct in every timezone.
+ */
+const dateKey = (value: unknown): string => {
+  if (value instanceof Date) {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
+  }
+  return String(value).slice(0, 10);
+};
 
 export async function daily(days: number): Promise<Day[]> {
   const sql = getSql();
