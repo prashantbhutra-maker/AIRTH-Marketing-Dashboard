@@ -152,3 +152,39 @@
   font-size: 9px;
   font-variant-numeric: tabular-nums;
 }
+
+/* Live now — the 30-minute window sits above today's running totals, because
+   a quiet half hour on a low-volume store otherwise reads as a dead feed. */
+.live-today-label {
+  font-size: 8px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: #666;
+  margin: 18px 0 8px;
+}
+
+.live-today {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.live-today span {
+  display: grid;
+  gap: 3px;
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0c0c0c;
+  font-size: 8px;
+  letter-spacing: .5px;
+  text-transform: uppercase;
+  color: #6f6f6f;
+}
+
+.live-today b {
+  font-size: 15px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.02em;
+}

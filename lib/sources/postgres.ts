@@ -164,9 +164,19 @@ export async function news(limit: number): Promise<NewsItem[]> {
   const sql = getSql();
   if (!sql) return [];
   const rows = await sql`
+    -- At most three stories per topic. Without this a single busy category —
+    -- a competitor launch covered by twenty outlets — fills the whole panel and
+    -- buries the AQI and policy news the business actually reacts to.
     SELECT url, title, source, summary, topic, state, relevance, coverage, published_at
-    FROM news_items
-    ORDER BY relevance DESC, published_at DESC NULLS LAST
+    FROM (
+      SELECT *, ROW_NUMBER() OVER (
+        PARTITION BY topic ORDER BY relevance DESC, coverage DESC, published_at DESC NULLS LAST
+      ) AS rank
+      FROM news_items
+      WHERE topic <> 'other'
+    ) ranked
+    WHERE rank <= 3
+    ORDER BY relevance DESC, coverage DESC, published_at DESC NULLS LAST
     LIMIT ${limit}
   `;
   return rows.map((row) => ({

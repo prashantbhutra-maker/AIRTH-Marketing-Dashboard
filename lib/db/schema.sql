@@ -274,3 +274,18 @@ CREATE INDEX IF NOT EXISTS news_items_relevance_idx ON news_items (relevance DES
 -- How many outlets ran a story. Kept because breadth of coverage is a signal:
 -- eight outlets on a competitor launch matters more than one.
 ALTER TABLE news_items ADD COLUMN IF NOT EXISTS coverage integer NOT NULL DEFAULT 1;
+
+-- Stable identifier for the underlying event rather than the article.
+-- Deduplicating within a single crawl left the table accumulating one row per
+-- crawl for the same story; keying on the event makes a re-crawl an update.
+ALTER TABLE news_items ADD COLUMN IF NOT EXISTS story_key text;
+
+-- Rows predating story keys are exactly the duplicates this replaces, so they
+-- are cleared rather than backfilled. News is re-crawled continuously; nothing
+-- of value is lost.
+DELETE FROM news_items WHERE story_key IS NULL;
+
+-- A plain unique index, not a partial one: ON CONFLICT cannot infer a partial
+-- index without repeating its predicate, and the upsert helper does not emit one.
+DROP INDEX IF EXISTS news_items_story_key_idx;
+CREATE UNIQUE INDEX IF NOT EXISTS news_items_story_key_uniq ON news_items (story_key);

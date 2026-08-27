@@ -37,6 +37,10 @@ export type Realtime = {
     funnel?: { cartInitiated?: number; phoneReceived?: number; paymentInitiated?: number; orderPlaced?: number };
     checkoutConversionRate?: number;
     paymentConversionRate?: number;
+    /** Running totals for today, so a quiet half hour does not read as zero. */
+    today?: { cartInitiated?: number; phoneReceived?: number; paymentInitiated?: number; orderPlaced?: number };
+    todayCheckoutConversionRate?: number;
+    lastEventAt?: string | null;
     recentStages?: Array<{ stage: string; count: number }>;
   };
   sourceStatus?: Array<{ source: string; available: boolean; sheets?: string[]; lastUpdated?: string }>;

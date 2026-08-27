@@ -18,16 +18,25 @@ export async function GET(request: NextRequest) {
       const sql = requireSql();
       const { records, failures } = await fetchNews();
 
+      // Keyed on the event, not the article URL. Two crawls of the same launch
+      // pick different representative URLs, which is how the table ended up
+      // holding fourteen rows for one Xiaomi announcement.
       const rowsWritten = await upsert(sql, {
         table: "news_items",
-        columns: ["url", "title", "source", "summary", "topic", "state", "relevance", "coverage", "published_at"],
-        conflict: ["url"],
+        columns: [
+          "story_key", "url", "title", "source", "summary",
+          "topic", "state", "relevance", "coverage", "published_at",
+        ],
+        conflict: ["story_key"],
         touchColumn: "fetched_at",
         rows: records.map((record) => [
-          record.url, record.title, record.source, record.summary,
+          record.storyKey, record.url, record.title, record.source, record.summary,
           record.topic, record.state, record.relevance, record.coverage, record.publishedAt,
         ]),
       });
+
+      // Retire rows written before story keys existed; they are the duplicates.
+      await sql`DELETE FROM news_items WHERE story_key IS NULL`;
 
       // Context older than a quarter is no longer useful for reading a movement.
       await sql`DELETE FROM news_items WHERE published_at < now() - interval '90 days'`;

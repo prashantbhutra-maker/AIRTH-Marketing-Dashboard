@@ -150,23 +150,35 @@ export async function syncRealtime(): Promise<{ rowsWritten: number; warnings: s
     }
   }
 
-  // Checkout funnel over the last 30 minutes, to match GA4's realtime window.
-  const funnelRows = await sql`
+  // Two windows, because they answer different questions.
+  //
+  // The 30-minute window matches GA4's realtime view and shows what is
+  // happening right now. On a store doing tens of orders a day it reads zero
+  // for most of the day, which looks like a broken feed rather than a quiet
+  // hour — so today's running total is carried alongside it.
+  const recentRows = await sql`
     SELECT stage, SUM(count)::int AS total
     FROM checkout_events
     WHERE bucket >= now() - interval '30 minutes'
     GROUP BY stage
   `;
 
-  const stages = new Map(funnelRows.map((row) => [String(row.stage), Number(row.total) || 0]));
-  const cartInitiated = stages.get("cart_initiated") ?? 0;
-  const orderPlaced = stages.get("order_placed") ?? 0;
-  const paymentInitiated = stages.get("payment_initiated") ?? 0;
+  const todayRows = await sql`
+    SELECT stage, SUM(count)::int AS total
+    FROM checkout_events
+    WHERE (bucket AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date
+    GROUP BY stage
+  `;
 
-  const payload = {
-    ga4: realtimeGa4 ?? { available: false },
-    fastrr: {
-      available: stages.size > 0,
+  const lastEvent = await sql`SELECT MAX(bucket) AS last FROM checkout_events`;
+
+  const asFunnel = (rows: Array<Record<string, unknown>>) => {
+    const stages = new Map(rows.map((row) => [String(row.stage), Number(row.total) || 0]));
+    const cartInitiated = stages.get("cart_initiated") ?? 0;
+    const paymentInitiated = stages.get("payment_initiated") ?? 0;
+    const orderPlaced = stages.get("order_placed") ?? 0;
+    return {
+      stages,
       funnel: {
         cartInitiated,
         phoneReceived: stages.get("phone_received") ?? 0,
@@ -175,6 +187,25 @@ export async function syncRealtime(): Promise<{ rowsWritten: number; warnings: s
       },
       checkoutConversionRate: cartInitiated ? (orderPlaced / cartInitiated) * 100 : 0,
       paymentConversionRate: paymentInitiated ? (orderPlaced / paymentInitiated) * 100 : 0,
+    };
+  };
+
+  const recent = asFunnel(recentRows);
+  const todayTotals = asFunnel(todayRows);
+  const stages = recent.stages;
+
+  const payload = {
+    ga4: realtimeGa4 ?? { available: false },
+    fastrr: {
+      // "Available" means the webhook has ever delivered, not that something
+      // happened in the last half hour. A quiet hour is not a broken connector.
+      available: todayTotals.stages.size > 0 || recent.stages.size > 0,
+      funnel: recent.funnel,
+      checkoutConversionRate: recent.checkoutConversionRate,
+      paymentConversionRate: recent.paymentConversionRate,
+      today: todayTotals.funnel,
+      todayCheckoutConversionRate: todayTotals.checkoutConversionRate,
+      lastEventAt: lastEvent[0]?.last ? new Date(lastEvent[0].last as string).toISOString() : null,
       recentStages: [...stages.entries()].map(([stage, count]) => ({ stage, count })),
     },
   };

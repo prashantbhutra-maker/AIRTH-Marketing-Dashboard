@@ -21,22 +21,27 @@
 import { request, settleWithConcurrency } from "@/lib/http/client";
 import { readCredential } from "@/lib/config/credentials";
 import { statesInText, type IndianState } from "@/lib/metrics/geography";
-import { dedupeStories } from "@/lib/metrics/dedupe";
+import { dedupeStories, storyKey } from "@/lib/metrics/dedupe";
 
 /**
  * Feeds chosen for AIRTH's actual business: air quality and respiratory health
  * first, general retail second. Override entirely with NEWS_FEEDS.
  */
 const DEFAULT_FEEDS = [
-  // Air quality and environment
+  // Air quality — the core demand driver for air purification
   "https://news.google.com/rss/search?q=air+quality+india+AQI&hl=en-IN&gl=IN&ceid=IN:en",
   "https://news.google.com/rss/search?q=air+pollution+india+PM2.5&hl=en-IN&gl=IN&ceid=IN:en",
+  "https://news.google.com/rss/search?q=%22dust+storm%22+OR+%22dust+pollution%22+OR+haze+india&hl=en-IN&gl=IN&ceid=IN:en",
+  // Weather that precedes air quality events, and the monsoon that suppresses them
+  "https://news.google.com/rss/search?q=monsoon+alert+OR+%22heavy+rain%22+OR+%22weather+warning%22+india+IMD&hl=en-IN&gl=IN&ceid=IN:en",
+  // Respiratory and infectious illness — protective demand
+  "https://news.google.com/rss/search?q=respiratory+illness+OR+asthma+OR+bronchitis+india&hl=en-IN&gl=IN&ceid=IN:en",
+  "https://news.google.com/rss/search?q=%22infection+spread%22+OR+outbreak+OR+influenza+OR+%22viral+fever%22+india&hl=en-IN&gl=IN&ceid=IN:en",
+  // Policy that changes behaviour and therefore demand
+  "https://news.google.com/rss/search?q=GRAP+OR+%22stubble+burning%22+OR+%22pollution+curbs%22+delhi+NCR&hl=en-IN&gl=IN&ceid=IN:en",
+  // Category and competitors
   "https://news.google.com/rss/search?q=%22air+purifier%22+OR+%22indoor+air+quality%22+india&hl=en-IN&gl=IN&ceid=IN:en",
-  // Respiratory health and seasonal illness
-  "https://news.google.com/rss/search?q=respiratory+illness+OR+asthma+OR+%22viral+infection%22+india&hl=en-IN&gl=IN&ceid=IN:en",
-  // Policy that moves demand — GRAP stages, stubble burning, construction bans
-  "https://news.google.com/rss/search?q=GRAP+OR+%22stubble+burning%22+OR+%22pollution+curbs%22+delhi&hl=en-IN&gl=IN&ceid=IN:en",
-  // Category and retail context
+  // General retail context
   "https://retail.economictimes.indiatimes.com/rss/topstories",
 ];
 
@@ -57,6 +62,8 @@ export type NewsRecord = {
   publishedAt: string | null;
   /** How many outlets ran this story. Broad coverage means a bigger event. */
   coverage: number;
+  /** Stable id for the underlying event, so re-crawls update rather than append. */
+  storyKey: string;
 };
 
 function feeds(): string[] {
@@ -200,6 +207,7 @@ function parseFeed(xml: string, feedUrl: string): NewsRecord[] {
       summary,
       topic,
       coverage: 1,
+      storyKey: storyKey(title, parsed && !Number.isNaN(parsed.getTime()) ? parsed.toISOString() : null),
       // One state only. A story naming several is national in effect.
       state: states.length === 1 ? states[0] : null,
       relevance,
@@ -246,7 +254,23 @@ export async function fetchNews(): Promise<{ records: NewsRecord[]; failures: st
   // Collapse the same event reported by many outlets. Deduplicating by URL
   // alone leaves one story repeated eight times where eight distinct stories
   // should be.
-  const unique = dedupeStories(records);
+  const clustered = dedupeStories(records);
+
+  // Then collapse again on the story key. Headline clustering can produce two
+  // clusters that resolve to the same underlying event — and a batch carrying
+  // the same key twice is rejected outright by the upsert.
+  const byKey = new Map<string, (typeof clustered)[number]>();
+  for (const record of clustered) {
+    const existing = byKey.get(record.storyKey);
+    if (!existing) {
+      byKey.set(record.storyKey, record);
+      continue;
+    }
+    // Keep the better-covered headline, but carry the combined outlet count.
+    const winner = record.coverage > existing.coverage ? record : existing;
+    byKey.set(record.storyKey, { ...winner, coverage: existing.coverage + record.coverage });
+  }
+  const unique = [...byKey.values()];
 
   unique.sort(
     (a, b) =>

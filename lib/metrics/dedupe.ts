@@ -58,6 +58,41 @@ function entities(tokens: Set<string>): Set<string> {
   return new Set([...tokens].filter((token) => KNOWN.includes(token)));
 }
 
+/**
+ * A stable identifier for the underlying event, not the article.
+ *
+ * Deduplicating within one crawl is not enough: each crawl picked a different
+ * representative URL for the same launch, and the database accumulated fourteen
+ * rows describing one event. This key is computed the same way every time, so a
+ * later crawl of the same story overwrites the earlier row instead of adding to
+ * it.
+ *
+ * Entity-based when the headline names a brand or place, since wording drifts
+ * between outlets while the subject does not. Falls back to the strongest
+ * shared words otherwise. Both are scoped to a week, so genuinely separate
+ * events about the same subject stay separate.
+ */
+export function storyKey(title: string, publishedAt: string | null): string {
+  const tokens = signature(title);
+  const ents = [...entities(tokens)].sort();
+  const week = weekOf(publishedAt);
+
+  if (ents.length >= 2) return `${ents.slice(0, 4).join("-")}|${week}`;
+
+  const strongest = [...tokens].sort().slice(0, 5);
+  return `${strongest.join("-") || "untitled"}|${week}`;
+}
+
+/** ISO-ish year and week number. Groups an event's coverage across a few days. */
+function weekOf(publishedAt: string | null): string {
+  if (!publishedAt) return "noweek";
+  const date = new Date(publishedAt);
+  if (Number.isNaN(date.getTime())) return "noweek";
+  const start = Date.UTC(date.getUTCFullYear(), 0, 1);
+  const week = Math.floor((date.getTime() - start) / (7 * 86_400_000));
+  return `${date.getUTCFullYear()}w${week}`;
+}
+
 export type Deduplicable = {
   title: string;
   publishedAt: string | null;
