@@ -42,6 +42,7 @@ const EMPTY: Payload = { ok: false, daily: [], sourceStatus: [] };
 
 type HistoryResponse = {
   ok: boolean;
+  freshness?: Payload["freshness"];
   daily?: Day[];
   sourceStatus?: SourceStatus[];
   generatedAt?: string;
@@ -86,6 +87,7 @@ export function useDashboardData(): DashboardData {
         sourceStatus: body.sourceStatus || [],
         generatedAt: body.generatedAt,
         availableRange: body.availableRange,
+        freshness: body.freshness ?? null,
         error: undefined,
       }));
       setStatus("live");

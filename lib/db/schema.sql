@@ -289,3 +289,16 @@ DELETE FROM news_items WHERE story_key IS NULL;
 -- index without repeating its predicate, and the upsert helper does not emit one.
 DROP INDEX IF EXISTS news_items_story_key_idx;
 CREATE UNIQUE INDEX IF NOT EXISTS news_items_story_key_uniq ON news_items (story_key);
+
+-- Cross-instance coordination for scheduled and on-demand syncs.
+--
+-- An in-process guard is not enough: every serverless instance has its own
+-- memory, so ten instances run ten simultaneous syncs. Claiming a job here
+-- makes the check atomic across all of them.
+CREATE TABLE IF NOT EXISTS sync_state (
+  job                   text        PRIMARY KEY,
+  last_attempt_at       timestamptz,
+  last_success_at       timestamptz,
+  consecutive_failures  integer     NOT NULL DEFAULT 0,
+  last_error            text
+);

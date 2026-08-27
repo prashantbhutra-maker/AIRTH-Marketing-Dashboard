@@ -9,6 +9,7 @@ import { NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { inspectCredentials } from "@/lib/config/credentials";
 import { latestSyncRuns, databaseConfigured } from "@/lib/db/client";
+import { syncHealth } from "@/lib/sync/coordination";
 
 export const dynamic = "force-dynamic";
 
@@ -17,9 +18,10 @@ export async function GET() {
   if (denied) return denied;
 
   try {
-    const [credentials, syncs] = await Promise.all([
+    const [credentials, syncs, freshness] = await Promise.all([
       Promise.resolve(inspectCredentials()),
       latestSyncRuns().catch(() => []),
+      syncHealth().catch(() => []),
     ]);
 
     return NextResponse.json(
@@ -27,6 +29,7 @@ export async function GET() {
         ok: true,
         credentials,
         syncs,
+        freshness,
         database: databaseConfigured(),
         generatedAt: new Date().toISOString(),
       },

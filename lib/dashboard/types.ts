@@ -57,8 +57,19 @@ export type SourceStatus = {
   sheets?: string[];
 };
 
+/** How recently the store was refreshed. Null when never synced. */
+export type Freshness = {
+  job: string;
+  lastAttemptAt: string | null;
+  lastSuccessAt: string | null;
+  consecutiveFailures: number;
+  lastError: string | null;
+  minutesSinceSuccess: number | null;
+};
+
 export type Payload = {
   ok: boolean;
+  freshness?: Freshness | null;
   daily?: Day[];
   data?: Day[];
   realtime?: Realtime;

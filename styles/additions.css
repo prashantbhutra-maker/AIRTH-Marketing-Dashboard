@@ -245,3 +245,11 @@
   color: #555;
   margin: 0;
 }
+
+/* Stale-data warning. Amber rather than red: the numbers are real, just old —
+   which is a different situation from a failed request. */
+.notice.warn {
+  border-color: color-mix(in srgb, var(--amber) 40%, transparent);
+  background: color-mix(in srgb, var(--amber) 8%, transparent);
+  color: var(--amber);
+}

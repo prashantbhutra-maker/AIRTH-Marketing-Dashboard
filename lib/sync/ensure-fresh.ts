@@ -1,125 +1,93 @@
 /**
- * Keeps the store current without relying on frequent cron jobs.
+ * Keeps the store current without frequent cron jobs.
  *
  * Vercel's Hobby plan allows two cron jobs, daily only — nowhere near enough
- * for a dashboard that should show today's sales. So freshness is pulled rather
- * than pushed: when a read finds the data behind, it triggers a short sync and
- * waits briefly for it.
+ * for a dashboard meant to show today's sales. So freshness is pulled as well
+ * as pushed: a read that finds the data behind triggers a short sync.
  *
- * Three properties make that safe to do on a read path:
- *
- *  - Deduplicated. One refresh runs at a time per instance, so ten people
- *    opening the dashboard at once cause one sync, not ten.
- *  - Bounded. Only a few trailing days are re-fetched, so a refresh is seconds
- *    rather than the minutes a full backfill takes.
- *  - Non-fatal. If the refresh is slow or fails, the read returns the data it
- *    already has. A stale number beats a spinner, and beats an error page.
+ * Coordination lives in the database, not in process memory. Every serverless
+ * instance has its own memory, so an in-process guard lets ten instances run
+ * ten simultaneous syncs against the same rate-limited APIs.
  */
 
 import { getSql } from "@/lib/db/client";
 import { syncCommerce } from "./commerce";
 import { syncAnalytics } from "./analytics";
 import { syncAds } from "./ads";
+import { claimSync, releaseSync, isFresh } from "./coordination";
 import { shiftDays, today } from "@/lib/metrics/range";
 
-/** Days re-fetched on an automatic refresh. Wide enough for late restatement. */
+export const FRESHNESS_JOB = "freshness";
+
+/** Days re-fetched on a refresh. Wide enough for platforms that restate. */
 const REFRESH_DAYS = 3;
 
-/** How stale the data must be before a read triggers a sync. */
-const STALE_AFTER_MS = 30 * 60 * 1000;
+/** How old a successful sync may be before a read triggers another. */
+const MAX_AGE_MINUTES = 30;
 
-/** How long a read will wait before giving up and serving what it has. */
+/** Shortest gap between attempts, before failure backoff multiplies it. */
+const MIN_INTERVAL_MINUTES = 10;
+
+/** How long a read waits before serving what it already has. */
 const MAX_WAIT_MS = 25_000;
 
-const store = globalThis as typeof globalThis & {
-  __airthFreshness?: { inflight?: Promise<void>; lastAttempt?: number; lastSuccess?: number };
-};
-
-function state() {
-  store.__airthFreshness ??= {};
-  return store.__airthFreshness;
-}
-
-/** Latest date present across the tables the dashboard reads. */
-async function latestDataDate(): Promise<string | null> {
-  const sql = getSql();
-  if (!sql) return null;
-  try {
-    const rows = await sql`
-      SELECT GREATEST(
-        COALESCE((SELECT MAX(date) FROM commerce_daily), '1970-01-01'::date),
-        COALESCE((SELECT MAX(date) FROM platform_daily), '1970-01-01'::date)
-      ) AS latest`;
-    const value = rows[0]?.latest;
-    if (!value) return null;
-    return value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
-  } catch {
-    return null;
-  }
-}
+/** Deduplicates within one instance; the database handles across them. */
+const store = globalThis as typeof globalThis & { __airthFreshInflight?: Promise<void> };
 
 /**
  * Runs the three syncs over a short trailing window.
  *
- * Settled rather than awaited together: one platform being down must not stop
- * the others from updating. Commerce runs first because ad attribution reads
- * the orders it writes.
+ * Commerce first: ad attribution reads the orders it writes. The other two are
+ * settled together, so one platform being down does not stop the other.
+ *
+ * Throws if commerce fails, so the caller records a failure and backs off —
+ * silently swallowing everything would let a broken connector look healthy.
  */
-async function refresh(): Promise<void> {
+async function runRefresh(): Promise<void> {
   const endDate = today();
   const startDate = shiftDays(endDate, -(REFRESH_DAYS - 1));
 
-  await syncCommerce(startDate, endDate).catch((error) =>
-    console.error("[freshness] commerce:", error),
-  );
-  await Promise.allSettled([
-    syncAnalytics(startDate, endDate).catch((error) => console.error("[freshness] analytics:", error)),
-    syncAds(startDate, endDate).catch((error) => console.error("[freshness] ads:", error)),
+  await syncCommerce(startDate, endDate);
+
+  const results = await Promise.allSettled([
+    syncAnalytics(startDate, endDate),
+    syncAds(startDate, endDate),
   ]);
+  for (const result of results) {
+    if (result.status === "rejected") console.error("[freshness]", result.reason);
+  }
 }
 
 /**
- * Brings the store up to date if it has fallen behind, then returns.
+ * Brings the store up to date if it has fallen behind.
  *
- * Returns whether a refresh actually completed, so a caller can decide to
- * re-read. Never throws.
+ * Never throws, and never blocks longer than MAX_WAIT_MS — a stale number
+ * beats a spinner, and beats an error page.
  */
 export async function ensureFresh(): Promise<boolean> {
-  const sql = getSql();
-  if (!sql) return false;
+  if (!getSql()) return false;
 
-  const current = state();
-
-  // Someone else is already refreshing — wait for that rather than starting
-  // a second one.
-  if (current.inflight) {
-    await Promise.race([current.inflight, new Promise((r) => setTimeout(r, MAX_WAIT_MS))]);
+  // Another request on this instance is already waiting on one.
+  if (store.__airthFreshInflight) {
+    await Promise.race([store.__airthFreshInflight, new Promise((r) => setTimeout(r, MAX_WAIT_MS))]);
     return true;
   }
 
-  // Back off after any attempt, successful or not. Without this a platform
-  // outage means every single page load retries a failing sync.
-  if (current.lastAttempt && Date.now() - current.lastAttempt < STALE_AFTER_MS) return false;
+  if (await isFresh(FRESHNESS_JOB, MAX_AGE_MINUTES)) return false;
 
-  const latest = await latestDataDate();
-  const yesterday = shiftDays(today(), -1);
-  // Today's own row is expected to be incomplete, so the bar is "has yesterday
-  // landed" rather than "has today".
-  if (latest && latest >= yesterday) return false;
+  // Atomic across instances: only one caller gets true.
+  if (!(await claimSync(FRESHNESS_JOB, MIN_INTERVAL_MINUTES))) return false;
 
-  current.lastAttempt = Date.now();
-  current.inflight = refresh()
-    .then(() => {
-      current.lastSuccess = Date.now();
-    })
-    .catch((error) => {
+  store.__airthFreshInflight = runRefresh()
+    .then(() => releaseSync(FRESHNESS_JOB, true))
+    .catch(async (error) => {
       console.error("[freshness] refresh failed:", error);
+      await releaseSync(FRESHNESS_JOB, false, error);
     })
     .finally(() => {
-      current.inflight = undefined;
+      store.__airthFreshInflight = undefined;
     });
 
-  // Wait, but never long enough to time the function out.
-  await Promise.race([current.inflight, new Promise((r) => setTimeout(r, MAX_WAIT_MS))]);
+  await Promise.race([store.__airthFreshInflight, new Promise((r) => setTimeout(r, MAX_WAIT_MS))]);
   return true;
 }

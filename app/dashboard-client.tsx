@@ -95,6 +95,16 @@ export default function DashboardClient() {
     if (earliestNeeded) ensureHistoryFrom(earliestNeeded);
   }, [earliestNeeded, ensureHistoryFrom]);
 
+  // Say how old the numbers are once they are genuinely behind. Presenting
+  // yesterday's figures as today's is the failure mode worth guarding against.
+  const staleNotice = useMemo(() => {
+    const minutes = payload.freshness?.minutesSinceSuccess;
+    if (minutes === null || minutes === undefined) return null;
+    if (minutes < 90) return null;
+    if (minutes < 60 * 24) return `${Math.round(minutes / 60)} hours old`;
+    return `${Math.round(minutes / (60 * 24))} days old`;
+  }, [payload.freshness]);
+
   const detail = useSectionData(section, range.start, range.end);
 
   // Memoised so the recommendation engine below has stable inputs; recomputing
@@ -136,6 +146,7 @@ export default function DashboardClient() {
       </header>
 
       <RangeBar preset={preset} setPreset={setPreset} start={start} end={end} setStart={setStart} setEnd={setEnd} compareStart={compareStart} compareEnd={compareEnd} setCompareStart={setCompareStart} setCompareEnd={setCompareEnd} range={range} bounds={available} />
+      {staleNotice && <div className="notice warn"><strong>Data is {staleNotice}.</strong> {payload.freshness?.lastError ? `Last sync failed: ${payload.freshness.lastError}` : "A refresh runs automatically; press ↻ to force one now."}</div>}
       {resolved.notice && <div className="notice"><strong>Date range adjusted.</strong> {resolved.notice}</div>}
       {status === "error" && <div className="notice error"><strong>Last refresh failed.</strong> {payload.error}</div>}
       {!range.rows.length && status !== "loading"

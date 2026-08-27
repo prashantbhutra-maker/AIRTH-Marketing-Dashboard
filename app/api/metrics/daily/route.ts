@@ -9,7 +9,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { getDaily, getSourceStatus } from "@/lib/sources";
-import { ensureFresh } from "@/lib/sync/ensure-fresh";
+import { ensureFresh, FRESHNESS_JOB } from "@/lib/sync/ensure-fresh";
+import { syncHealth } from "@/lib/sync/coordination";
 
 export const dynamic = "force-dynamic";
 /** The Apps Script fallback can take ~16s; the default 10s limit is too tight. */
@@ -32,7 +33,15 @@ export async function GET(request: NextRequest) {
     // deduplicated and time-boxed, so it costs one slow request rather than many.
     await ensureFresh();
 
-    const [daily, status] = await Promise.all([getDaily(days), getSourceStatus()]);
+    const [daily, status, health] = await Promise.all([
+      getDaily(days),
+      getSourceStatus(),
+      syncHealth().catch(() => []),
+    ]);
+
+    // Tell the browser how old the data is. Showing yesterday's numbers as if
+    // they were today's is worse than showing them with a date attached.
+    const freshness = health.find((entry) => entry.job === FRESHNESS_JOB) ?? null;
 
     return NextResponse.json(
       {
@@ -41,6 +50,7 @@ export async function GET(request: NextRequest) {
         daily: daily.value,
         sourceStatus: status.value,
         servedFrom: daily.from,
+        freshness,
         availableRange: daily.value.length
           ? { from: daily.value[0].date, to: daily.value.at(-1)!.date }
           : undefined,
