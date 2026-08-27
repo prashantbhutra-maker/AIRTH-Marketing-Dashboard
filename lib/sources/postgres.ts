@@ -33,7 +33,7 @@ const num = (value: unknown) => Number(value) || 0;
  * Reading the local components matches how the driver built the object, and is
  * correct in every timezone.
  */
-const dateKey = (value: unknown): string => {
+export const dateKey = (value: unknown): string => {
   if (value instanceof Date) {
     const pad = (n: number) => String(n).padStart(2, "0");
     return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;

@@ -6,8 +6,10 @@ export const compact = (value: number) => Math.round(value).toLocaleString("en-I
 export const pct = (value: number, digits = 1) => `${value.toFixed(digits)}%`;
 export const delta = (current: number, previous: number) => previous ? (current - previous) / Math.abs(previous) * 100 : current ? 100 : 0;
 export const parseDate = (value: string) => new Date(`${value}T00:00:00`);
-export const iso = (date: Date) => date.toISOString().slice(0, 10);
-export const shift = (value: string | Date, days: number) => { const date = value instanceof Date ? new Date(value) : parseDate(value); date.setDate(date.getDate() + days); return date; };
+// Date arithmetic lives in lib/dashboard/range.ts, which is UTC-in/UTC-out and
+// tested under two timezones. `iso` and `shift` used to live here as a second,
+// local-midnight implementation; mixing the two conventions is what put a day's
+// revenue on the wrong date, so there is deliberately only one now.
 export const dateLabel = (value: string) => value ? new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric" }).format(parseDate(value)) : "—";
 
 export function aggregate(rows: Day[]) {

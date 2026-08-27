@@ -15,7 +15,8 @@
     "typecheck": "tsc --noEmit",
     "google-ads-auth": "node scripts/google-ads-auth.mjs",
     "test-connections": "node scripts/test-connections.mjs",
-    "ga4-setup": "node scripts/ga4-setup.mjs"
+    "ga4-setup": "node scripts/ga4-setup.mjs",
+    "test": "node test/run.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.1.0",

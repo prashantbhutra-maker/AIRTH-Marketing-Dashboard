@@ -155,7 +155,7 @@ const MONTHS: Record<string, number> = {
  * is also Indian local time, the date is read straight out of the string. No
  * conversion is correct here — any conversion is the bug.
  */
-function reportingDate(value: string | undefined): string | null {
+export function reportingDate(value: string | undefined): string | null {
   if (!value) return null;
   const text = value.trim();
 

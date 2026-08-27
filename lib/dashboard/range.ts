@@ -44,8 +44,14 @@ export function addDays(isoDate: string, days: number): string {
 
 /** Inclusive calendar-day count between two ISO dates. */
 export function daysBetween(start: string, end: string): number {
-  const a = Date.UTC(...(start.split("-").map(Number) as [number, number, number]));
-  const b = Date.UTC(...(end.split("-").map(Number) as [number, number, number]));
+  // Date.UTC takes a 0-indexed month, so the month must be decremented. Spreading
+  // the split date straight in shifts both ends forward one month, which cancels
+  // out within a month and silently does not across one — a 30-day comparison
+  // window came back as 31.
+  const [ay, am, ad] = start.split("-").map(Number);
+  const [by, bm, bd] = end.split("-").map(Number);
+  const a = Date.UTC(ay, am - 1, ad);
+  const b = Date.UTC(by, bm - 1, bd);
   return Math.round((b - a) / 86_400_000) + 1;
 }
 
