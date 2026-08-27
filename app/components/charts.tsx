@@ -66,7 +66,29 @@ export function LineChart({ rows, series }: { rows: Day[]; series: Series[] }) {
     [rows.length],
   );
 
-  if (rows.length < 2) return <div className="chart-empty">Not enough data in this range</div>;
+  if (rows.length === 0) return <div className="chart-empty">No data in this range</div>;
+
+  // A line needs two points. Rather than claiming there is no data — the metric
+  // cards above are populated from these very rows — show the single day's
+  // values and say plainly that a trend needs a wider range.
+  if (rows.length === 1) {
+    const only = rows[0];
+    return (
+      <div className="chart-single">
+        <p className="chart-single-date">{dayLabel(only.date)}</p>
+        <div className="chart-single-values">
+          {series.map((item) => (
+            <span key={item.key}>
+              <i style={{ background: item.color }} />
+              {item.label}
+              <b>{format(item.key, valueAt(only, item.key))}</b>
+            </span>
+          ))}
+        </div>
+        <p className="chart-single-note">Pick 7D or a wider range to see a trend.</p>
+      </div>
+    );
+  }
 
   const allValues = series.flatMap((item) => rows.map((row) => valueAt(row, item.key)));
   const rawMin = Math.min(...allValues);

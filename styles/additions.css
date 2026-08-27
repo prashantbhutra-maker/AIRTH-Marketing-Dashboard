@@ -188,3 +188,60 @@
   font-variant-numeric: tabular-nums;
   letter-spacing: -.02em;
 }
+
+/* A one-day range has data but no trend. Showing the day beats an empty box
+   claiming there is nothing here, which contradicts the metric cards above. */
+.chart-single {
+  min-height: 190px;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 14px;
+  border: 1px dashed var(--line);
+  border-radius: 11px;
+  padding: 24px;
+}
+
+.chart-single-date {
+  font-size: 9px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: #666;
+  margin: 0;
+}
+
+.chart-single-values {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 26px;
+}
+
+.chart-single-values span {
+  display: grid;
+  justify-items: center;
+  gap: 5px;
+  font-size: 8px;
+  letter-spacing: .6px;
+  text-transform: uppercase;
+  color: #6f6f6f;
+}
+
+.chart-single-values i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.chart-single-values b {
+  font-size: 19px;
+  color: var(--text);
+  letter-spacing: -.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-single-note {
+  font-size: 8px;
+  color: #555;
+  margin: 0;
+}
