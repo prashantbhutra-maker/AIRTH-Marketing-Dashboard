@@ -102,6 +102,7 @@ export type SyncStatus = {
   rowsWritten: number;
   durationMs: number | null;
   error: string | null;
+  ageHours: number | null;
 };
 
 /** Latest run per connector, for the Data health screen. */
@@ -110,7 +111,10 @@ export async function latestSyncRuns(): Promise<SyncStatus[]> {
   if (!sql) return [];
   const rows = await sql`
     SELECT DISTINCT ON (connector)
-      connector, status, started_at, finished_at, rows_written, duration_ms, error
+      connector, status, started_at, finished_at, rows_written, duration_ms, error,
+      -- Age is measured here rather than in the browser: the server's clock is
+      -- the one the schedule runs on, and a viewer's may be anything at all.
+      EXTRACT(EPOCH FROM (now() - started_at)) / 3600 AS age_hours
     FROM sync_runs
     ORDER BY connector, started_at DESC
   `;
@@ -122,5 +126,6 @@ export async function latestSyncRuns(): Promise<SyncStatus[]> {
     rowsWritten: Number(row.rows_written) || 0,
     durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
     error: row.error ? String(row.error) : null,
+    ageHours: row.age_hours === null ? null : Number(row.age_hours),
   }));
 }

@@ -32,9 +32,12 @@ try {
 
 const url = process.env.DATABASE_URL;
 if (!url) {
-  console.error("DATABASE_URL is not set. Add it to .env.local or export it, then re-run.");
-  console.error("Get it from: Vercel dashboard -> Storage -> your Postgres database -> .env.local tab.");
-  process.exit(1);
+  // Runs as part of `next build`, including on Vercel. Without a database there
+  // is nothing to migrate and the app falls back to its other sources, so this
+  // must not fail the build — a developer cloning the repo has no DATABASE_URL
+  // and should still be able to build.
+  console.log("DATABASE_URL is not set — skipping migration.");
+  process.exit(0);
 }
 
 const schema = readFileSync(join(root, "lib", "db", "schema.sql"), "utf8");

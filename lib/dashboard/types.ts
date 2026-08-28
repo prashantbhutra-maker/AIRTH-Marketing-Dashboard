@@ -180,6 +180,19 @@ export type ChannelShift = {
   priorOrders: number;
 };
 
+/** The most recent run of one connector, scheduled or on demand. */
+export type SyncRunView = {
+  connector: string;
+  status: string;
+  startedAt: string;
+  finishedAt: string | null;
+  rowsWritten: number;
+  durationMs: number | null;
+  error: string | null;
+  /** Hours since the run started, measured on the server. */
+  ageHours: number | null;
+};
+
 export type NewsItem = {
   url: string;
   title: string;

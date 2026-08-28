@@ -398,3 +398,73 @@
   .shift-bar { grid-column: 1 / -1; order: 3; }
   .shift-meta, .shift-orders { grid-column: 1 / -1; order: 4; }
 }
+
+/* Backfill control — a run takes minutes, so it reports months completed rather
+   than spinning. "Working" gives no way to tell slow from stuck. */
+.backfill-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.backfill-controls label { display: flex; flex-direction: column; gap: 6px; }
+
+.backfill-controls span {
+  font-size: 8px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: #666;
+}
+
+.backfill-controls select,
+.backfill-controls input {
+  background: #0d0d0d;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--text);
+  font-size: 11px;
+  font-family: inherit;
+  padding: 7px 9px;
+}
+
+.backfill-controls select:disabled,
+.backfill-controls input:disabled { opacity: 0.45; }
+
+.backfill-progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+  font-size: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.backfill-bar {
+  flex: 1;
+  height: 4px;
+  background: var(--line-soft);
+  border-radius: 2px;
+  overflow: hidden;
+}
+.backfill-bar i { display: block; height: 100%; background: var(--green); border-radius: 2px; transition: width 0.25s ease; }
+
+.backfill-log {
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  border-left: 2px solid var(--line);
+  padding-left: 12px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 190px;
+  overflow-y: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .backfill-bar i { transition: none; }
+}

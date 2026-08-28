@@ -13,6 +13,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   CampaignSummary,
   CredentialStatusView,
+  SyncRunView,
   GeoSummary,
   NewsItem,
   SearchTermSummaryView,
@@ -33,6 +34,7 @@ export type SectionData = {
   trafficAvailable: boolean;
   news: NewsItem[];
   credentials: CredentialStatusView[];
+  syncs: SyncRunView[];
   searchTerms: SearchTermSummaryView[];
   wastedTerms: SearchTermSummaryView[];
   wastedTermSpend: number;
@@ -54,6 +56,7 @@ const EMPTY: SectionData = {
   trafficAvailable: false,
   news: [],
   credentials: [],
+  syncs: [],
   searchTerms: [],
   wastedTerms: [],
   wastedTermSpend: 0,
@@ -132,7 +135,7 @@ export function useSectionData(section: Section, start: string, end: string): Se
               case "news":
                 return { ...previous, news: body.items || [] };
               case "credentials":
-                return { ...previous, credentials: body.credentials || [] };
+                return { ...previous, credentials: body.credentials || [], syncs: body.syncs || [] };
               case "spikes":
                 return { ...previous, spikes: body.spikes || [], spikesChecked: true };
               case "searchTerms":
