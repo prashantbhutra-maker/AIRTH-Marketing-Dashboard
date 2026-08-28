@@ -145,11 +145,13 @@ export default function DashboardClient() {
         </div>
       </header>
 
-      <RangeBar preset={preset} setPreset={setPreset} start={start} end={end} setStart={setStart} setEnd={setEnd} compareStart={compareStart} compareEnd={compareEnd} setCompareStart={setCompareStart} setCompareEnd={setCompareEnd} range={range} bounds={available} />
+      {/* Data health answers "is this connected right now", which no date range
+          changes. Showing the selector there implies the answer depends on it. */}
+      {section !== "health" && <RangeBar preset={preset} setPreset={setPreset} start={start} end={end} setStart={setStart} setEnd={setEnd} compareStart={compareStart} compareEnd={compareEnd} setCompareStart={setCompareStart} setCompareEnd={setCompareEnd} range={range} bounds={available} />}
       {staleNotice && <div className="notice warn"><strong>Data is {staleNotice}.</strong> {payload.freshness?.lastError ? `Last sync failed: ${payload.freshness.lastError}` : "A refresh runs automatically; press ↻ to force one now."}</div>}
       {resolved.notice && <div className="notice"><strong>Date range adjusted.</strong> {resolved.notice}</div>}
       {status === "error" && <div className="notice error"><strong>Last refresh failed.</strong> {payload.error}</div>}
-      {!range.rows.length && status !== "loading"
+      {!range.rows.length && status !== "loading" && section !== "health"
         ? <Empty />
         : <SectionView section={section} rows={range.rows} previousRows={range.priorRows} current={current} previous={previous} payload={payload} detail={detail} recommendations={recommendations} />}
     </main>
@@ -181,7 +183,7 @@ function SectionView({
   if (section === "traffic") return <Traffic rows={rows} previous={previous} channels={detail.traffic} shifts={detail.trafficShifts} channelsAvailable={detail.trafficAvailable} />;
   if (section === "cvr") return <Conversion rows={rows} current={current} previous={previous} cities={detail.cities} states={detail.states} geoAvailable={detail.geoAvailable} />;
   if (section === "shiprocket") return <Shiprocket rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
-  if (section === "ga4") return <GA4 realtime={payload.realtime?.ga4} rows={rows} />;
+  if (section === "ga4") return <GA4 realtime={payload.realtime?.ga4} rows={rows} days={detail.trafficDays} channels={detail.trafficChannels} trend={detail.trafficTrend} />;
   if (section === "insights") return <Insights rows={rows} current={current} previous={previous} recommendations={recommendations} news={detail.news} />;
   return <Health connectors={detail.connectors} />;
 }

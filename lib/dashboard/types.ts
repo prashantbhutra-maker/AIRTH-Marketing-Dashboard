@@ -180,6 +180,18 @@ export type ChannelShift = {
   priorOrders: number;
 };
 
+/** Sessions for one channel on one day. */
+export type ChannelDayView = { date: string; channel: string; sessions: number };
+
+/** One channel's last three days against the three before. */
+export type ChannelTrendView = {
+  channel: string;
+  recent: number;
+  earlier: number;
+  delta: number;
+  changePct: number | null;
+};
+
 /** Whether one data source is connected. Deliberately carries nothing else. */
 export type ConnectorHealthView = {
   platform: string;

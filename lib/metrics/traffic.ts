@@ -1,5 +1,6 @@
 /** Source and medium rollups, including the unattributed bucket. */
 
+import { today } from "@/lib/metrics/range";
 import type { TrafficRow, TrafficSummary } from "@/lib/dashboard/types";
 
 /**
@@ -74,7 +75,9 @@ export function channelOf(source: string, medium: string): string {
   if (/whatsapp/.test(s)) return "WhatsApp";
   if (/youtube/.test(s)) return "YouTube";
   if (/bing|yahoo|duckduckgo/.test(s)) return "Other search";
-  if (/^\(?not set\)?$/.test(s)) return "Unattributed";
+  // GA4 writes several placeholders for traffic it could not attribute:
+  // "(not set)", "(data not available)", "(none)". They are one thing.
+  if (/^\(.*\)$/.test(s) || /not set|not available|unknown/.test(s)) return "Unattributed";
   if (/cpc|ppc|paid|display|cpm/.test(m)) return `${source.trim()} (paid)`;
   return source.trim();
 }
@@ -138,5 +141,95 @@ export function compareTraffic(now: TrafficRow[], prior: TrafficRow[]): ChannelS
       };
     })
     .filter((row) => row.sessions > 0 || row.priorSessions > 0)
+    .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+}
+
+/** Sessions for one channel on one day. */
+export type ChannelDay = { date: string; channel: string; sessions: number };
+
+/**
+ * Sessions per channel per day, for the channels that actually matter.
+ *
+ * GA4's own reports work this way — a day, a medium, a number — and it is the
+ * shape a person reads without being taught anything. Everything below the top
+ * few channels is collapsed into "Other", because a legend with twenty entries
+ * is a legend nobody reads.
+ */
+export function dailyByChannel(rows: TrafficRow[], topN = 6): { days: ChannelDay[]; channels: string[] } {
+  const totals = new Map<string, number>();
+  for (const row of rows) {
+    const channel = channelOf(row.source, row.medium);
+    totals.set(channel, (totals.get(channel) ?? 0) + (Number(row.sessions) || 0));
+  }
+
+  const ranked = [...totals.entries()].sort((a, b) => b[1] - a[1]);
+  const kept = new Set(ranked.slice(0, topN).map(([channel]) => channel));
+  const hasRest = ranked.length > topN;
+
+  const grid = new Map<string, number>();
+  for (const row of rows) {
+    const raw = channelOf(row.source, row.medium);
+    const channel = kept.has(raw) ? raw : "Other";
+    const key = `${row.date}|${channel}`;
+    grid.set(key, (grid.get(key) ?? 0) + (Number(row.sessions) || 0));
+  }
+
+  const days: ChannelDay[] = [...grid.entries()].map(([key, sessions]) => {
+    const [date, channel] = key.split("|");
+    return { date, channel, sessions };
+  }).sort((a, b) => a.date.localeCompare(b.date) || b.sessions - a.sessions);
+
+  return {
+    days,
+    channels: [...ranked.slice(0, topN).map(([channel]) => channel), ...(hasRest ? ["Other"] : [])],
+  };
+}
+
+export type ChannelTrend = {
+  channel: string;
+  recent: number;
+  earlier: number;
+  delta: number;
+  changePct: number | null;
+};
+
+/**
+ * Each channel's last three days against the three before them.
+ *
+ * Three days rather than one because a single day is mostly noise — a weekend,
+ * a paused campaign, a slow news day — and mostly what a reader would
+ * over-interpret. Three is short enough to catch something turning this week
+ * and long enough that one quiet Sunday does not invent a trend.
+ */
+export function channelTrend(rows: TrafficRow[], windowDays = 3, todayDate = today()): ChannelTrend[] {
+  // Today is still being counted — GA4 keeps processing a day for up to 48
+  // hours, and a partial day at the end of the window makes every channel look
+  // like it is falling, every day. Comparing complete days is the only version
+  // of this that is not misleading by construction.
+  const dates = [...new Set(rows.map((row) => row.date))].filter((date) => date < todayDate).sort();
+  if (dates.length < windowDays * 2) return [];
+
+  const recentDates = new Set(dates.slice(-windowDays));
+  const earlierDates = new Set(dates.slice(-windowDays * 2, -windowDays));
+
+  const totals = new Map<string, { recent: number; earlier: number }>();
+  for (const row of rows) {
+    const bucket = recentDates.has(row.date) ? "recent" : earlierDates.has(row.date) ? "earlier" : null;
+    if (!bucket) continue;
+    const channel = channelOf(row.source, row.medium);
+    const entry = totals.get(channel) ?? { recent: 0, earlier: 0 };
+    entry[bucket] += Number(row.sessions) || 0;
+    totals.set(channel, entry);
+  }
+
+  return [...totals.entries()]
+    .map(([channel, entry]) => ({
+      channel,
+      recent: entry.recent,
+      earlier: entry.earlier,
+      delta: entry.recent - entry.earlier,
+      changePct: entry.earlier > 0 ? ((entry.recent - entry.earlier) / entry.earlier) * 100 : null,
+    }))
+    .filter((row) => row.recent > 0 || row.earlier > 0)
     .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
 }

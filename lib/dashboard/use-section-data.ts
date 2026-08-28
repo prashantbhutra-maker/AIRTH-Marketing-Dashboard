@@ -13,6 +13,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   CampaignSummary,
   ConnectorHealthView,
+  ChannelDayView,
+  ChannelTrendView,
   GeoSummary,
   NewsItem,
   SearchTermSummaryView,
@@ -30,6 +32,9 @@ export type SectionData = {
   geoAvailable: boolean;
   traffic: TrafficSummary[];
   trafficShifts: ChannelShift[];
+  trafficDays: ChannelDayView[];
+  trafficChannels: string[];
+  trafficTrend: ChannelTrendView[];
   trafficAvailable: boolean;
   news: NewsItem[];
   connectors: ConnectorHealthView[];
@@ -51,6 +56,9 @@ const EMPTY: SectionData = {
   geoAvailable: false,
   traffic: [],
   trafficShifts: [],
+  trafficDays: [],
+  trafficChannels: [],
+  trafficTrend: [],
   trafficAvailable: false,
   news: [],
   connectors: [],
@@ -70,7 +78,7 @@ const NEEDS: Record<Section, Array<keyof typeof LOADERS>> = {
   traffic: ["traffic"],
   cvr: ["geo"],
   shiprocket: [],
-  ga4: [],
+  ga4: ["traffic"],
   insights: ["campaigns", "geo", "traffic", "news", "spikes"],
   health: ["connectors"],
 };
@@ -128,7 +136,7 @@ export function useSectionData(section: Section, start: string, end: string): Se
               case "geo":
                 return { ...previous, cities: body.cities || [], states: body.states || [], geoAvailable: Boolean(body.available) };
               case "traffic":
-                return { ...previous, traffic: body.channels || [], trafficShifts: body.shifts || [], trafficAvailable: Boolean(body.available) };
+                return { ...previous, traffic: body.channels || [], trafficShifts: body.shifts || [], trafficDays: body.days || [], trafficChannels: body.channelNames || [], trafficTrend: body.trend || [], trafficAvailable: Boolean(body.available) };
               case "news":
                 return { ...previous, news: body.items || [] };
               case "connectors":

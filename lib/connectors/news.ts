@@ -24,8 +24,13 @@ import { statesInText, type IndianState } from "@/lib/metrics/geography";
 import { dedupeStories, storyKey } from "@/lib/metrics/dedupe";
 
 /**
- * Feeds chosen for AIRTH's actual business: air quality and respiratory health
- * first, general retail second. Override entirely with NEWS_FEEDS.
+ * Feeds chosen for AIRTH's actual business: air quality, respiratory health,
+ * policy, and the category. Override entirely with NEWS_FEEDS.
+ *
+ * A general India-retail feed used to sit at the end of this list and supplied
+ * most of what the screen showed: Swiggy expanding on trains, a Pernod Ricard
+ * IPO, the malls of 2047. None of it moves air purifier demand, and it crowded
+ * out the stories that do. Retail context is not worth a feed of its own here.
  */
 const DEFAULT_FEEDS = [
   // Air quality — the core demand driver for air purification
@@ -41,13 +46,21 @@ const DEFAULT_FEEDS = [
   "https://news.google.com/rss/search?q=GRAP+OR+%22stubble+burning%22+OR+%22pollution+curbs%22+delhi+NCR&hl=en-IN&gl=IN&ceid=IN:en",
   // Category and competitors
   "https://news.google.com/rss/search?q=%22air+purifier%22+OR+%22indoor+air+quality%22+india&hl=en-IN&gl=IN&ceid=IN:en",
-  // General retail context
-  "https://retail.economictimes.indiatimes.com/rss/topstories",
 ];
 
 const MAX_ITEMS_PER_FEED = 25;
 
 export type NewsTopic = "air-quality" | "health" | "policy" | "competitor" | "retail" | "other";
+
+/**
+ * Below this, a story is not about this business.
+ *
+ * Scoring zero and being stored anyway is what filled the screen: half the
+ * table was topic "other" at relevance 0, and the genuinely useful stories sat
+ * underneath it. A crawler that keeps everything it finds has not classified
+ * anything — it has only sorted it.
+ */
+export const MIN_RELEVANCE = 10;
 
 export type NewsRecord = {
   url: string;
@@ -108,7 +121,7 @@ const SIGNALS: Array<{ topic: NewsTopic; weight: number; terms: RegExp }> = [
   // Direct demand drivers — the strongest signal for this business.
   // Plurals are matched explicitly: `\bair purifier\b` does not match
   // "air purifiers", which silently dropped competitor launch coverage.
-  { topic: "air-quality", weight: 40, terms: /\b(aqi|air quality index|pm\s?2\.?5|pm\s?10|smogs?|severe air|hazardous air|air pollution)\b/i },
+  { topic: "air-quality", weight: 40, terms: /\b(aqi|air quality|pm\s?2\.?5|pm\s?10|smogs?|severe air|hazardous air|pollution|polluted|pollutants?)\b/i },
   { topic: "air-quality", weight: 35, terms: /\b(air[- ]purifiers?|air[- ]cleaners?|indoor air|hepa|air filtration|air filters?|clean air)\b/i },
 
   // Competitor and category moves. A rival launching or discounting in India
@@ -242,6 +255,9 @@ export async function fetchNews(): Promise<{ records: NewsRecord[]; failures: st
       return;
     }
     for (const record of result.value) {
+      // Anything the classifier could not connect to this business is dropped
+      // rather than stored and sorted below the useful stories.
+      if (record.relevance < MIN_RELEVANCE) continue;
       // The same story appears across feeds; the URL is the natural key.
       if (seen.has(record.url)) continue;
       seen.add(record.url);

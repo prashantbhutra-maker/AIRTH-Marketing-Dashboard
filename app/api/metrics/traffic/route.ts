@@ -3,7 +3,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { getTraffic } from "@/lib/sources";
-import { compareTraffic, summariseTraffic } from "@/lib/metrics/traffic";
+import { channelTrend, compareTraffic, dailyByChannel, summariseTraffic } from "@/lib/metrics/traffic";
 import { resolveRange, shiftDays, daysBetween } from "@/lib/metrics/range";
 
 export const dynamic = "force-dynamic";
@@ -26,6 +26,8 @@ export async function GET(request: NextRequest) {
       getTraffic(priorStart, priorEnd),
     ]);
 
+    const byDay = dailyByChannel(rows);
+
     return NextResponse.json(
       {
         ok: true,
@@ -33,6 +35,10 @@ export async function GET(request: NextRequest) {
         priorRange: { start: priorStart, end: priorEnd },
         channels: summariseTraffic(rows),
         shifts: compareTraffic(rows, priorRows),
+        days: byDay.days,
+        // Named apart from `channels`, which is the source/medium summary.
+        channelNames: byDay.channels,
+        trend: channelTrend(rows),
         available: rows.length > 0,
       },
       { headers: { "Cache-Control": "private, max-age=60, stale-while-revalidate=300" } },

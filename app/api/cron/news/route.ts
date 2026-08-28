@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireCron, failure } from "@/lib/api/guard";
 import { recordSync, requireSql } from "@/lib/db/client";
 import { upsert } from "@/lib/db/upsert";
-import { fetchNews } from "@/lib/connectors/news";
+import { fetchNews, MIN_RELEVANCE } from "@/lib/connectors/news";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -60,6 +60,12 @@ export async function GET(request: NextRequest) {
 
       // Retire rows written before story keys existed; they are the duplicates.
       await sql`DELETE FROM news_items WHERE story_key IS NULL`;
+
+      // Clear stories kept under an earlier, looser classifier. Half the table
+      // was retail filler at relevance zero — a food-delivery expansion, a
+      // drinks IPO — sitting above the air quality stories that matter. Cleaned
+      // here rather than by hand so the fix travels with the deploy.
+      await sql`DELETE FROM news_items WHERE relevance < ${MIN_RELEVANCE}`;
 
       // Context older than a quarter is no longer useful for reading a movement.
       await sql`DELETE FROM news_items WHERE published_at < now() - interval '90 days'`;
