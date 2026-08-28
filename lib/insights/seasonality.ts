@@ -30,6 +30,17 @@ import type { Day } from "@/lib/dashboard/types";
 const SEASON_RADIUS = 10;
 /** Trailing days defining the current business level. */
 const LEVEL_DAYS = 28;
+/**
+ * Trailing days used to estimate year-on-year growth.
+ *
+ * Deliberately longer than the level window. Growth measured over 28 days is
+ * measured over whatever month happens to be ending: in August 2026 that gave
+ * 2.43x, off a quiet base of ₹11k a day, which extrapolated to ₹1.81Cr for
+ * November against last year's ₹67L. A genuinely strong November would then
+ * have registered as a slump every day. Ninety days spans a season boundary and
+ * gives 1.29x for the same date.
+ */
+const GROWTH_DAYS = 90;
 /** Trailing days used to measure the weekly shape. */
 const WEEKDAY_DAYS = 56;
 /** Fewest observations in a window before its median is trustworthy. */
@@ -50,8 +61,16 @@ export type SeasonalBaseline = {
   seasonFactor: number;
   /** Multiplicative weekday effect, relative to an average day. */
   weekdayFactor: number;
-  /** This year's trading versus the same 28 days last year. */
+  /** This year's trading versus the same 90 days last year. */
   growth: number;
+  /**
+   * Spread of the comparable period last year, relative to its own median.
+   *
+   * Carried out so the caller can size "unusual" against the season being
+   * predicted rather than against the season it is standing in. A November
+   * expectation judged by August's variance makes every ordinary day extreme.
+   */
+  dispersion: number;
   /** Prior-year days backing the seasonal estimate. */
   observations: number;
 };
@@ -159,13 +178,19 @@ export function seasonalBaseline(rows: Day[], date: string): SeasonalBaseline | 
     // The same trailing window a year ago. Comparing this year's level to that
     // one isolates growth: both windows sit at the same point in the season, so
     // whatever separates them is the business changing size, not the calendar.
-    const priorLevel = median(trailingValues(byDate, anchor, LEVEL_DAYS));
-    if (priorLevel <= 0) continue;
-
     const seasonLevel = median(season);
     if (seasonLevel <= 0) continue;
 
-    const growth = Math.min(MAX_GROWTH, Math.max(MIN_GROWTH, level / priorLevel));
+    // Growth compares equally long windows at the same point in the season, so
+    // what separates them is the business changing size, not the calendar.
+    const priorGrowthWindow = median(trailingValues(byDate, anchor, GROWTH_DAYS));
+    const currentGrowthWindow = median(trailingValues(byDate, date, GROWTH_DAYS));
+    if (priorGrowthWindow <= 0 || currentGrowthWindow <= 0) continue;
+
+    const growth = Math.min(
+      MAX_GROWTH,
+      Math.max(MIN_GROWTH, currentGrowthWindow / priorGrowthWindow),
+    );
     const weekdayFactor = weekdayFactorFor(byDate, date, weekdayOf(date));
 
     // Last year's level at this point in the calendar, carried forward by
@@ -182,6 +207,7 @@ export function seasonalBaseline(rows: Day[], date: string): SeasonalBaseline | 
       seasonFactor: level > 0 ? expected / level : 1,
       weekdayFactor,
       growth,
+      dispersion: robustScale(season) / seasonLevel,
       observations: season.length,
     };
   }

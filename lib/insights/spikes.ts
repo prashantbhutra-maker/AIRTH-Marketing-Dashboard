@@ -17,8 +17,7 @@
  */
 
 import type { Day, GeoRow, CampaignSummary, NewsItem } from "@/lib/dashboard/types";
-import { addDays } from "@/lib/dashboard/range";
-import { median, robustScale, revenueByDate, seasonalBaseline } from "./seasonality";
+import { median, robustScale, seasonalBaseline } from "./seasonality";
 
 // ---------------------------------------------------------------------------
 // Detection
@@ -78,7 +77,6 @@ export function detectSpikes(rows: Day[], options: DetectOptions = {}): Spike[] 
   const minRevenue = options.minRevenue ?? 1_000;
 
   const sorted = [...rows].sort((a, b) => a.date.localeCompare(b.date));
-  const byDate = revenueByDate(sorted);
   const spikes: Spike[] = [];
 
   for (let index = 0; index < sorted.length; index++) {
@@ -105,15 +103,11 @@ export function detectSpikes(rows: Day[], options: DetectOptions = {}): Spike[] 
       // What the calendar predicted on its own, before anything this day did.
       seasonalLift = seasonal.expected - seasonal.level;
       method = "seasonal";
-      // Spread of the recent past, which in season is wide — deliberately so.
-      // A rising trend inflates it, making detection more conservative rather
-      // than flooding the screen every day the season turns.
-      const recent: number[] = [];
-      for (let offset = 1; offset <= 28; offset++) {
-        const value = byDate.get(addDays(row.date, -offset));
-        if (value !== undefined) recent.push(value);
-      }
-      scale = robustScale(recent);
+      // Sized against the season being predicted, not the one the day is
+      // standing in. Taking the spread from the trailing four weeks would judge
+      // a November expectation by August's variance, and every ordinary day of
+      // the season would clear the threshold.
+      scale = expected * Math.max(seasonal.dispersion, 0.1);
     } else {
       // No prior year: the original per-weekday baseline. Saturday is not
       // unusual for being busier than Tuesday.
