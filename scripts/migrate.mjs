@@ -40,8 +40,15 @@ if (!url) {
 const schema = readFileSync(join(root, "lib", "db", "schema.sql"), "utf8");
 const sql = neon(url);
 
-// Split on a semicolon ending a line. The schema contains no functions or
-// dollar-quoted bodies, so this is sufficient and needs no SQL parser.
+// Split on a semicolon ending a line. This is sufficient only while the schema
+// contains no dollar-quoted bodies, because a DO block's internal semicolons
+// would be split into fragments — which is how a migration once appeared to
+// apply and did not. Checked rather than assumed.
+if (/\$\$/.test(schema)) {
+  console.error("schema.sql contains dollar quoting, which this splitter cannot parse.");
+  console.error("Rewrite the block as plain statements, or teach this script to parse them.");
+  process.exit(1);
+}
 const statements = schema
   .split(/;\s*$/m)
   .map((statement) => statement.trim())

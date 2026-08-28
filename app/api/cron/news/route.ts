@@ -21,6 +21,29 @@ export async function GET(request: NextRequest) {
       // Keyed on the event, not the article URL. Two crawls of the same launch
       // pick different representative URLs, which is how the table ended up
       // holding fourteen rows for one Xiaomi announcement.
+      // A story key must appear once per statement. Postgres refuses to let one
+      // ON CONFLICT touch the same row twice, and two feeds carrying the same
+      // event in one crawl is the normal case, not the exception.
+      const unique = new Map<string, (typeof records)[number]>();
+      for (const record of records) {
+        const existing = unique.get(record.storyKey);
+        unique.set(
+          record.storyKey,
+          existing ? { ...record, coverage: existing.coverage + record.coverage } : record,
+        );
+      }
+      const deduped = [...unique.values()];
+
+      // A feed re-titling an article gives the same url a new story key. Without
+      // clearing the old row it would sit beside the new one and the screen
+      // would carry the story twice — the duplication this keying set out to end.
+      if (deduped.length) {
+        await sql`
+          DELETE FROM news_items
+          WHERE url = ANY(${deduped.map((record) => record.url)})
+            AND story_key <> ALL(${deduped.map((record) => record.storyKey)})`;
+      }
+
       const rowsWritten = await upsert(sql, {
         table: "news_items",
         columns: [
@@ -29,7 +52,7 @@ export async function GET(request: NextRequest) {
         ],
         conflict: ["story_key"],
         touchColumn: "fetched_at",
-        rows: records.map((record) => [
+        rows: deduped.map((record) => [
           record.storyKey, record.url, record.title, record.source, record.summary,
           record.topic, record.state, record.relevance, record.coverage, record.publishedAt,
         ]),

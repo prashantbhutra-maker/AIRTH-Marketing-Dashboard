@@ -285,10 +285,29 @@ ALTER TABLE news_items ADD COLUMN IF NOT EXISTS story_key text;
 -- of value is lost.
 DELETE FROM news_items WHERE story_key IS NULL;
 
--- A plain unique index, not a partial one: ON CONFLICT cannot infer a partial
--- index without repeating its predicate, and the upsert helper does not emit one.
+-- The identity of a news row is the story, not the article that carried it.
+--
+-- The table was keyed by url while the upsert resolved conflicts on story_key,
+-- so the two disagreed whenever a feed re-titled a piece: the new story key
+-- found no conflict, the insert proceeded, and the old url rejected it on the
+-- primary key. The nightly crawl failed on precisely the articles that changed.
+--
+-- Written as plain statements rather than a guarded DO block because the
+-- migration runner splits on semicolons and cannot see inside dollar quoting.
+-- Re-running drops and recreates the key on a small table, which is cheap.
 DROP INDEX IF EXISTS news_items_story_key_idx;
-CREATE UNIQUE INDEX IF NOT EXISTS news_items_story_key_uniq ON news_items (story_key);
+
+DELETE FROM news_items a USING news_items b
+  WHERE a.story_key = b.story_key AND a.ctid < b.ctid;
+
+ALTER TABLE news_items ALTER COLUMN story_key SET NOT NULL;
+
+ALTER TABLE news_items DROP CONSTRAINT IF EXISTS news_items_pkey;
+
+ALTER TABLE news_items ADD CONSTRAINT news_items_pkey PRIMARY KEY (story_key);
+
+-- Superseded by the primary key above, which ON CONFLICT (story_key) now uses.
+DROP INDEX IF EXISTS news_items_story_key_uniq;
 
 -- Cross-instance coordination for scheduled and on-demand syncs.
 --
