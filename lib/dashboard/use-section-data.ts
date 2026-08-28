@@ -19,6 +19,7 @@ import type {
   Section,
   SpikeExplanationView,
   TrafficSummary,
+  ChannelShift,
 } from "./types";
 
 export type SectionData = {
@@ -28,6 +29,7 @@ export type SectionData = {
   states: GeoSummary[];
   geoAvailable: boolean;
   traffic: TrafficSummary[];
+  trafficShifts: ChannelShift[];
   trafficAvailable: boolean;
   news: NewsItem[];
   credentials: CredentialStatusView[];
@@ -48,6 +50,7 @@ const EMPTY: SectionData = {
   states: [],
   geoAvailable: false,
   traffic: [],
+  trafficShifts: [],
   trafficAvailable: false,
   news: [],
   credentials: [],
@@ -125,7 +128,7 @@ export function useSectionData(section: Section, start: string, end: string): Se
               case "geo":
                 return { ...previous, cities: body.cities || [], states: body.states || [], geoAvailable: Boolean(body.available) };
               case "traffic":
-                return { ...previous, traffic: body.channels || [], trafficAvailable: Boolean(body.available) };
+                return { ...previous, traffic: body.channels || [], trafficShifts: body.shifts || [], trafficAvailable: Boolean(body.available) };
               case "news":
                 return { ...previous, news: body.items || [] };
               case "credentials":

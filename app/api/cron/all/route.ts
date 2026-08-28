@@ -25,8 +25,21 @@ import { shiftDays, today } from "@/lib/metrics/range";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-/** Trailing window. Short enough to finish inside the limit, wide enough for restatement. */
+/** Trailing window for analytics and ads. GA4 finishes processing within 48 hours. */
 const DEFAULT_DAYS = 3;
+
+/**
+ * Trailing window for commerce, which restates for much longer than it is fetched.
+ *
+ * COD orders are confirmed by phone the day after they are placed and a share
+ * of them are cancelled on that call; Shiprocket also flips orders to RTO well
+ * after the fact. At three days a cancellation made on the fifth day was never
+ * looked at again, so that day's revenue stayed as first recorded — permanently
+ * overstated, and no error anywhere to show for it.
+ *
+ * Fourteen days measured at 18.5s against a 60s limit, so the room is there.
+ */
+const COMMERCE_DAYS = 14;
 
 export async function GET(request: NextRequest) {
   const denied = requireCron(request);
@@ -66,7 +79,8 @@ export async function GET(request: NextRequest) {
   };
 
   // Commerce first — ad attribution reads the orders it writes.
-  await step("commerce", () => syncCommerce(startDate, endDate));
+  const commerceStart = shiftDays(endDate, -(Math.max(days, COMMERCE_DAYS) - 1));
+  await step("commerce", () => syncCommerce(commerceStart, endDate));
   await Promise.all([
     step("analytics", () => syncAnalytics(startDate, endDate)),
     step("ads", () => syncAds(startDate, endDate)),

@@ -75,22 +75,38 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
 
   // ---------------------------------------------------- official commerce
   if (shiprocketOrders.length > 0) {
-    const byDate = new Map<string, { orders: number; revenue: number; cancelled: number; returned: number }>();
+    const byDate = new Map<string, {
+      orders: number; revenue: number;
+      cancelled: number; cancelledRevenue: number;
+      returned: number; returnedRevenue: number;
+    }>();
     for (const order of shiprocketOrders) {
-      const entry = byDate.get(order.date) ?? { orders: 0, revenue: 0, cancelled: 0, returned: 0 };
+      const entry = byDate.get(order.date) ?? {
+        orders: 0, revenue: 0, cancelled: 0, cancelledRevenue: 0, returned: 0, returnedRevenue: 0,
+      };
       if (order.cancelled) {
         entry.cancelled += 1;
+        // Kept out of revenue, as before, but recorded — a cancellation the
+        // team made on a confirmation call is a number they need to see, not
+        // just an absence from a total.
+        entry.cancelledRevenue += order.revenue;
       } else {
         entry.orders += 1;
         entry.revenue += order.revenue;
       }
-      if (order.returned) entry.returned += 1;
+      if (order.returned) {
+        entry.returned += 1;
+        entry.returnedRevenue += order.revenue;
+      }
       byDate.set(order.date, entry);
     }
 
     rowsWritten += await upsert(sql, {
       table: "commerce_daily",
-      columns: ["date", "source", "orders", "revenue", "cancelled", "returned"],
+      columns: [
+        "date", "source", "orders", "revenue",
+        "cancelled", "cancelled_revenue", "returned", "returned_revenue",
+      ],
       conflict: ["date", "source"],
       rows: [...byDate.entries()].map(([date, entry]) => [
         date,
@@ -98,7 +114,9 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
         entry.orders,
         entry.revenue,
         entry.cancelled,
+        entry.cancelledRevenue,
         entry.returned,
+        entry.returnedRevenue,
       ]),
     });
   }
@@ -119,7 +137,10 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
 
     rowsWritten += await upsert(sql, {
       table: "commerce_daily",
-      columns: ["date", "source", "orders", "revenue", "cancelled", "returned"],
+      columns: [
+        "date", "source", "orders", "revenue",
+        "cancelled", "cancelled_revenue", "returned", "returned_revenue",
+      ],
       conflict: ["date", "source"],
       rows: [...byDate.entries()].map(([date, entry]) => [
         date,
@@ -127,6 +148,10 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
         entry.orders,
         entry.revenue,
         entry.cancelled,
+        // Shopify zeroes a cancelled order's total, so it knows one happened
+        // and not what it was worth. The amount comes from Shiprocket.
+        0,
+        0,
         0,
       ]),
     });

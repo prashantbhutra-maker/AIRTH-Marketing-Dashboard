@@ -61,6 +61,10 @@ export async function daily(days: number): Promise<Day[]> {
       orders,
       sessions,
       spend: num(row.spend),
+      cancelled: num(row.cancelled),
+      cancelledRevenue: num(row.cancelled_revenue),
+      returned: num(row.returned),
+      returnedRevenue: num(row.returned_revenue),
       cvr: sessions ? (orders / sessions) * 100 : 0,
       aov: orders ? revenue / orders : 0,
       meta: {

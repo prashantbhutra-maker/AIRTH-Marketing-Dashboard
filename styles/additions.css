@@ -361,3 +361,40 @@
 @media (max-width: 560px) {
   .spike-comparison-label { flex-basis: 100%; }
 }
+
+/* Where the sessions went — ranked by movement, so the bar encodes how much a
+   channel changed rather than how large it is. */
+.shift-list { display: flex; flex-direction: column; gap: 1px; }
+
+.shift-row {
+  display: grid;
+  grid-template-columns: 12ch 1fr 7ch 15ch 12ch;
+  align-items: center;
+  gap: 14px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 11px;
+}
+
+.shift-channel { color: var(--text); font-weight: 500; }
+
+.shift-bar {
+  display: block;
+  height: 4px;
+  background: var(--line-soft);
+  border-radius: 2px;
+  overflow: hidden;
+}
+.shift-bar i { display: block; height: 100%; border-radius: 2px; }
+.shift-bar i.up { background: var(--green); }
+.shift-bar i.down { background: var(--red); }
+
+.shift-row b { font-size: 12px; color: var(--green); font-variant-numeric: tabular-nums; text-align: right; }
+.shift-row b.negative { color: var(--red); }
+.shift-meta, .shift-orders { color: #6d6d6d; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 760px) {
+  .shift-row { grid-template-columns: 1fr auto; gap: 4px 12px; }
+  .shift-bar { grid-column: 1 / -1; order: 3; }
+  .shift-meta, .shift-orders { grid-column: 1 / -1; order: 4; }
+}

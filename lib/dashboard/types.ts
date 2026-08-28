@@ -14,6 +14,13 @@ export type Day = {
   orders: number;
   sessions: number;
   spend: number;
+  /** Orders cancelled on this date. Revenue already excludes them. */
+  cancelled?: number;
+  /** What those cancellations were worth. Shiprocket only — Shopify zeroes it. */
+  cancelledRevenue?: number;
+  /** Orders returned or marked RTO. */
+  returned?: number;
+  returnedRevenue?: number;
   cvr?: number;
   aov?: number;
   google: Channel;
@@ -159,6 +166,18 @@ export type TrafficSummary = {
   revenue: number;
   cvr: number;
   revenuePerSession: number;
+};
+
+/** One channel's movement between two equal windows. */
+export type ChannelShift = {
+  channel: string;
+  sessions: number;
+  priorSessions: number;
+  delta: number;
+  changePct: number | null;
+  shareOfMove: number;
+  orders: number;
+  priorOrders: number;
 };
 
 export type NewsItem = {

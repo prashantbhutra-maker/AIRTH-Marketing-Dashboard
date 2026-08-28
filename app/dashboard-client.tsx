@@ -178,7 +178,7 @@ function SectionView({
   if (section === "dashboard") return <Overview rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
   if (section === "spikes") return <SpikesScreen rows={rows} current={current} previous={previous} spikes={detail.spikes} spikesChecked={detail.spikesChecked} />;
   if (section === "meta" || section === "google") return <AdsCenter type={section} rows={rows} previousRows={previousRows} campaigns={detail.campaigns.filter((campaign) => campaign.platform === section)} campaignsAvailable={detail.campaignsAvailable} searchTerms={detail.searchTerms} wastedTerms={detail.wastedTerms} wastedTermSpend={detail.wastedTermSpend} />;
-  if (section === "traffic") return <Traffic rows={rows} previous={previous} channels={detail.traffic} channelsAvailable={detail.trafficAvailable} />;
+  if (section === "traffic") return <Traffic rows={rows} previous={previous} channels={detail.traffic} shifts={detail.trafficShifts} channelsAvailable={detail.trafficAvailable} />;
   if (section === "cvr") return <Conversion rows={rows} current={current} previous={previous} cities={detail.cities} states={detail.states} geoAvailable={detail.geoAvailable} />;
   if (section === "shiprocket") return <Shiprocket rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
   if (section === "ga4") return <GA4 realtime={payload.realtime?.ga4} rows={rows} />;

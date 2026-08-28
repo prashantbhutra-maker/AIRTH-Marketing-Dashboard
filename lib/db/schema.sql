@@ -166,6 +166,14 @@ SELECT
     WHEN sh.date IS NOT NULL THEN 'shopify'
     ELSE 'none'
   END                                   AS revenue_source,
+  -- Cancellations follow revenue's provenance. The count exists on both sides,
+  -- but only Shiprocket knows what a cancelled order was worth: Shopify zeroes
+  -- a cancelled order's total, so it can report that one happened and not its
+  -- value. Taking the amount from Shopify would silently report zero.
+  COALESCE(sr.cancelled, sh.cancelled, 0)                      AS cancelled,
+  COALESCE(sr.cancelled_revenue, 0)                            AS cancelled_revenue,
+  COALESCE(sr.returned, 0)                                     AS returned,
+  COALESCE(sr.returned_revenue, 0)                             AS returned_revenue,
   COALESCE(s.sessions, 0)                                      AS sessions,
   COALESCE(meta.spend, 0) + COALESCE(google.spend, 0)          AS spend,
   COALESCE(meta.spend, 0)                                      AS meta_spend,
@@ -284,6 +292,19 @@ ALTER TABLE news_items ADD COLUMN IF NOT EXISTS story_key text;
 -- are cleared rather than backfilled. News is re-crawled continuously; nothing
 -- of value is lost.
 DELETE FROM news_items WHERE story_key IS NULL;
+
+-- What a cancellation removed, not merely that one happened.
+--
+-- COD orders are confirmed by phone the next day and a share of them are
+-- cancelled on that call. Revenue already excludes them, so the daily total was
+-- correct — but the amount withdrawn was nowhere on the screen, and in August
+-- that was Rs 2.49L against Rs 8.17L kept: a quarter of gross, invisible.
+--
+-- The figure has to come from Shiprocket. Shopify reports a cancelled order's
+-- current total as zero, so it can say that one was cancelled and not what it
+-- was worth.
+ALTER TABLE commerce_daily ADD COLUMN IF NOT EXISTS cancelled_revenue numeric(14,2) NOT NULL DEFAULT 0;
+ALTER TABLE commerce_daily ADD COLUMN IF NOT EXISTS returned_revenue numeric(14,2) NOT NULL DEFAULT 0;
 
 -- The identity of a news row is the story, not the article that carried it.
 --

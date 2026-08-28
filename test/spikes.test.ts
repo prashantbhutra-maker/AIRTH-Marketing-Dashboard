@@ -14,6 +14,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { detectSpikes, explainSpike } from "../lib/insights/spikes.ts";
+import { compareTraffic } from "../lib/metrics/traffic.ts";
 import { seasonalBaseline, shiftYears } from "../lib/insights/seasonality.ts";
 import { addDays } from "../lib/dashboard/range.ts";
 import type { Day } from "../lib/dashboard/types.ts";
@@ -164,4 +165,49 @@ test(`[${ZONE}] the two-month reading survives with no prior year`, () => {
   assert.ok(flagged.length > 0);
   assert.ok(flagged.every((s) => s.season === null), "there is no prior year to compare to");
   assert.ok(flagged.every((s) => s.trend !== null), "the two-month reading is always available");
+});
+
+// ---------------------------------------------------------------------------
+// Where the sessions went
+// ---------------------------------------------------------------------------
+
+test(`[${ZONE}] channel shares account for the whole movement`, () => {
+  const row = (source: string, medium: string, sessions: number) =>
+    ({ date: "2026-08-01", source, medium, campaign: "", landingPage: "", sessions, orders: 0, revenue: 0 });
+
+  const prior = [
+    row("facebook", "cpc", 800), row("google", "cpc", 200),
+    row("google", "organic", 190), row("(direct)", "(none)", 180),
+  ];
+  const now = [
+    row("facebook", "cpc", 90), row("google", "cpc", 480),
+    row("google", "organic", 110), row("(direct)", "(none)", 85),
+  ];
+
+  const shifts = compareTraffic(now, prior);
+
+  // Ranked by what moved, not by size — the biggest channel is not the answer
+  // to "where did the traffic go" unless it is also what changed.
+  assert.equal(shifts[0].channel, "Meta");
+  assert.equal(shifts[0].delta, -710);
+  assert.equal(Math.round(shifts[0].changePct ?? 0), -89);
+
+  // Paid and organic Google must not be merged; they moved opposite ways.
+  const paid = shifts.find((s) => s.channel === "Google Ads");
+  const organic = shifts.find((s) => s.channel === "Google organic");
+  assert.ok(paid && organic, "paid and organic Google are separate channels");
+  assert.ok(paid.delta > 0 && organic.delta < 0, "merging these would cancel a real signal out");
+
+  // Shares are of the movement, and must sum to the whole of it.
+  const total = shifts.reduce((sum, s) => sum + s.shareOfMove, 0);
+  assert.ok(Math.abs(total - 1) < 0.0001, `shares sum to ${total}, not 1`);
+});
+
+test(`[${ZONE}] a channel that appears from nothing reports no percentage`, () => {
+  const row = (source: string, medium: string, sessions: number) =>
+    ({ date: "2026-08-01", source, medium, campaign: "", landingPage: "", sessions, orders: 0, revenue: 0 });
+  const shifts = compareTraffic([row("newsletter", "email", 300)], []);
+  // Dividing by a prior of zero is infinity, which is not a growth rate.
+  assert.equal(shifts[0].changePct, null);
+  assert.equal(shifts[0].delta, 300);
 });
