@@ -480,3 +480,57 @@ export function assertRequiredCredentials(): void {
     throw new Error(`Required configuration is missing or invalid:\n${detail}`);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Connector health, without the detail
+// ---------------------------------------------------------------------------
+
+/**
+ * Whether each data source is connected — and nothing else.
+ *
+ * inspectCredentials() reports per key: its name, a partial preview, and the
+ * specific validation problem. That is the right level for someone fixing a
+ * broken connector and the wrong level for a screen anyone signed in can open,
+ * because it travels to the browser whether or not a component renders it.
+ * Hiding a panel does not un-send its data.
+ *
+ * So this collapses the whole picture to one line per platform: connected, or
+ * not. A key name, a preview, and the reason a key is malformed are all absent
+ * from the response, which means they cannot be read out of it.
+ */
+export type ConnectorHealth = {
+  platform: Platform;
+  label: string;
+  /** Every required key for this platform is present and well-formed. */
+  connected: boolean;
+  /** Nothing has been configured for it at all. */
+  unconfigured: boolean;
+};
+
+/** The platforms worth reporting. Internal plumbing is deliberately absent. */
+const REPORTED: Array<{ platform: Platform; label: string }> = [
+  { platform: "meta", label: "Meta Ads" },
+  { platform: "google-ads", label: "Google Ads" },
+  { platform: "ga4", label: "GA4" },
+  { platform: "shopify", label: "Shopify" },
+  { platform: "shiprocket", label: "Shiprocket" },
+  { platform: "fastrr", label: "Fastrr checkout" },
+];
+
+export function connectorHealth(): ConnectorHealth[] {
+  const all = inspectCredentials();
+
+  return REPORTED.map(({ platform, label }) => {
+    const keys = all.filter((item) => item.platform === platform);
+    const present = keys.filter((item) => item.present);
+    return {
+      platform,
+      label,
+      // Required keys must be valid; optional ones only when they are set at all.
+      connected:
+        present.length > 0 &&
+        keys.every((item) => (item.required || item.present ? item.valid : true)),
+      unconfigured: present.length === 0,
+    };
+  });
+}

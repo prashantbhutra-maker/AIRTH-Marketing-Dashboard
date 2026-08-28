@@ -1,15 +1,20 @@
 /**
- * Configuration and connector health.
+ * Connector health.
  *
- * Returns whether each credential is present and well-formed — never its value.
- * Secrets are masked in lib/config/credentials before they leave the server.
+ * Reports whether each data source is connected. Deliberately nothing else:
+ * no key names, no partial previews, no validation messages, no sync errors,
+ * no table or job names.
+ *
+ * The screen used to show all of that, which was useful for fixing a connector
+ * and wrong for a page any signed-in person can open — and hiding a panel would
+ * not have helped, because the response reaches the browser whether or not a
+ * component renders it. Anything omitted here cannot be read out of the network
+ * tab, which is the only version of "hidden" that means anything.
  */
 
 import { NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
-import { inspectCredentials } from "@/lib/config/credentials";
-import { latestSyncRuns, databaseConfigured } from "@/lib/db/client";
-import { syncHealth } from "@/lib/sync/coordination";
+import { connectorHealth } from "@/lib/config/credentials";
 
 export const dynamic = "force-dynamic";
 
@@ -18,21 +23,8 @@ export async function GET() {
   if (denied) return denied;
 
   try {
-    const [credentials, syncs, freshness] = await Promise.all([
-      Promise.resolve(inspectCredentials()),
-      latestSyncRuns().catch(() => []),
-      syncHealth().catch(() => []),
-    ]);
-
     return NextResponse.json(
-      {
-        ok: true,
-        credentials,
-        syncs,
-        freshness,
-        database: databaseConfigured(),
-        generatedAt: new Date().toISOString(),
-      },
+      { ok: true, connectors: connectorHealth() },
       { headers: { "Cache-Control": "private, no-store" } },
     );
   } catch (error) {

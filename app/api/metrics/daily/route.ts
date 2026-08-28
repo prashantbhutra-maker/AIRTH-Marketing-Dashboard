@@ -41,7 +41,19 @@ export async function GET(request: NextRequest) {
 
     // Tell the browser how old the data is. Showing yesterday's numbers as if
     // they were today's is worse than showing them with a date attached.
-    const freshness = health.find((entry) => entry.job === FRESHNESS_JOB) ?? null;
+    const state = health.find((entry) => entry.job === FRESHNESS_JOB) ?? null;
+
+    // Timestamps only. The stored error is raw text from whichever upstream
+    // failed and can carry a connection string or a token inside a URL, so it
+    // stays on the server; the browser only needs to know how old the data is.
+    const freshness = state
+      ? {
+          job: state.job,
+          lastSuccessAt: state.lastSuccessAt,
+          minutesSinceSuccess: state.minutesSinceSuccess,
+          stale: state.consecutiveFailures > 0,
+        }
+      : null;
 
     return NextResponse.json(
       {

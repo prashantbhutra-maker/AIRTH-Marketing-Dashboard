@@ -180,6 +180,14 @@ export type ChannelShift = {
   priorOrders: number;
 };
 
+/** Whether one data source is connected. Deliberately carries nothing else. */
+export type ConnectorHealthView = {
+  platform: string;
+  label: string;
+  connected: boolean;
+  unconfigured: boolean;
+};
+
 /** The most recent run of one connector, scheduled or on demand. */
 export type SyncRunView = {
   connector: string;
