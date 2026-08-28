@@ -311,3 +311,53 @@
 @media (max-width: 720px) {
   .season-legend .season-level { margin-left: 0; }
 }
+
+/* Both readings of a day, side by side. They disagree often — against recent
+   weeks a November day looks extraordinary, against last November it may be
+   ordinary — and the disagreement is the informative part, so neither is
+   allowed to be the headline on its own. */
+.spike-comparisons {
+  display: grid;
+  gap: 1px;
+  background: var(--line-soft);
+  border: 1px solid var(--line-soft);
+  border-radius: 3px;
+  margin: 0 0 18px;
+  max-width: 78ch;
+  overflow: hidden;
+}
+
+.spike-comparison {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 13px;
+  background: var(--bg);
+}
+
+.spike-comparison-label {
+  font-size: 10px;
+  color: var(--muted);
+  flex: 1 1 12ch;
+}
+
+.spike-comparison b {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--green);
+  font-variant-numeric: tabular-nums;
+}
+
+.spike-comparison b.negative { color: var(--red); }
+.spike-comparison b.spike-comparison-absent { color: #555; }
+
+.spike-comparison-meta {
+  font-size: 10px;
+  color: #6d6d6d;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 560px) {
+  .spike-comparison-label { flex-basis: 100%; }
+}

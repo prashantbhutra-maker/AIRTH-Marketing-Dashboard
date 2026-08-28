@@ -7,10 +7,47 @@
  */
 
 import { money, dateLabel } from "@/lib/dashboard/analytics";
-import type { SpikeExplanationView } from "@/lib/dashboard/types";
+import type { SpikeComparisonView, SpikeExplanationView } from "@/lib/dashboard/types";
 import { Panel } from "../ui";
 
 const share = (value: number | null) => (value === null ? "—" : `${Math.round(value * 100)}%`);
+
+const signed = (value: number) => `${value >= 0 ? "+" : "−"}${money(Math.abs(value))}`;
+
+/**
+ * Both readings of the same day, because they answer different questions and
+ * routinely disagree.
+ *
+ *   against last year   is this good *for November*?
+ *   against two months  is this good compared with how we have been running?
+ *
+ * Entering the season a day is far above recent weeks and merely ordinary for
+ * the time of year. Showing only the first hides that the business is climbing;
+ * showing only the second calls the whole season a success. The gap between
+ * them is the useful part.
+ */
+function Comparisons({ season, trend }: { season: SpikeComparisonView | null; trend: SpikeComparisonView | null }) {
+  const row = (label: string, note: string, reading: SpikeComparisonView | null) => (
+    <div className="spike-comparison">
+      <span className="spike-comparison-label">{label}</span>
+      {reading ? <>
+        <b className={reading.delta >= 0 ? undefined : "negative"}>{signed(reading.delta)}</b>
+        <span className="spike-comparison-meta">
+          expected {money(reading.expected)} · {reading.changePct >= 0 ? "+" : "−"}
+          {Math.abs(Math.round(reading.changePct))}% · {Math.abs(reading.score).toFixed(1)}σ
+        </span>
+      </> : <>
+        <b className="spike-comparison-absent">—</b>
+        <span className="spike-comparison-meta">{note}</span>
+      </>}
+    </div>
+  );
+
+  return <div className="spike-comparisons">
+    {row("Against this time last year", "no prior year for this date yet", season)}
+    {row("Against the last two months", "fewer than four comparable days", trend)}
+  </div>;
+}
 
 /**
  * The one question worth answering first: was that us, or was it the calendar?
@@ -55,6 +92,7 @@ export function SpikePanel({ spikes }: { spikes: SpikeExplanationView[] }) {
         subtitle={`${money(item.spike.revenue)} against a typical ${money(item.spike.expected)} for ${item.seasonal ? "this time of year" : "that weekday"}`}
       >
         <p className="spike-headline">{item.headline}</p>
+        <Comparisons season={item.spike.season} trend={item.spike.trend} />
         {item.seasonal && <SeasonSplit split={item.seasonal} />}
 
         <div className="channel-table">

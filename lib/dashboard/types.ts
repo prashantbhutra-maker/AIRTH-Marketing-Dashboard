@@ -234,6 +234,14 @@ export type SpikeFactorView = {
   actionable: boolean;
 };
 
+/** One reading of a day against one kind of expectation. */
+export type SpikeComparisonView = {
+  expected: number;
+  delta: number;
+  score: number;
+  changePct: number;
+};
+
 export type SpikeExplanationView = {
   spike: {
     date: string;
@@ -243,6 +251,10 @@ export type SpikeExplanationView = {
     score: number;
     direction: "spike" | "slump";
     weekday: number;
+    /** Against the same dates last year. Null before a year of history exists. */
+    season: SpikeComparisonView | null;
+    /** Against the last two months of the same weekday. */
+    trend: SpikeComparisonView | null;
   };
   headline: string;
   /**

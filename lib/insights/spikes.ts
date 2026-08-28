@@ -23,6 +23,17 @@ import { median, robustScale, seasonalBaseline } from "./seasonality";
 // Detection
 // ---------------------------------------------------------------------------
 
+/** One reading of a day against one kind of expectation. */
+export type Comparison = {
+  expected: number;
+  /** Signed difference from expected. */
+  delta: number;
+  /** Robust standard deviations from expected. */
+  score: number;
+  /** Difference as a percentage of expected, for display. */
+  changePct: number;
+};
+
 export type Spike = {
   date: string;
   revenue: number;
@@ -35,8 +46,23 @@ export type Spike = {
   direction: "spike" | "slump";
   /** Day of week, 0 = Sunday. */
   weekday: number;
-  /** How the expectation was formed. "trailing" has no prior year to learn from. */
+  /** Which comparison decided the day was unusual. */
   method: "seasonal" | "trailing";
+  /**
+   * The same dates last year, adjusted for growth. Null until a year of
+   * history exists. Answers "is this good *for November*?"
+   */
+  season: Comparison | null;
+  /**
+   * The last two months of the same weekday. Answers "is this good compared
+   * with how we have been running lately?"
+   *
+   * Kept even when the seasonal comparison is available, because the two
+   * disagree in ways worth seeing: entering the season a day is far above
+   * recent weeks and merely ordinary for the time of year, and that gap is the
+   * whole point.
+   */
+  trend: Comparison | null;
   /**
    * What the time of year alone predicted, above the current business level.
    *
@@ -79,6 +105,19 @@ export function detectSpikes(rows: Day[], options: DetectOptions = {}): Spike[] 
   const sorted = [...rows].sort((a, b) => a.date.localeCompare(b.date));
   const spikes: Spike[] = [];
 
+  const reading = (revenue: number, expected: number, scale: number): Comparison | null => {
+    if (expected <= 0) return null;
+    // When history is unusually flat the scale collapses toward zero and every
+    // small wobble looks enormous; floor it at 10% of expected.
+    const delta = revenue - expected;
+    return {
+      expected,
+      delta,
+      score: delta / Math.max(scale, expected * 0.1),
+      changePct: (delta / expected) * 100,
+    };
+  };
+
   for (let index = 0; index < sorted.length; index++) {
     const row = sorted[index];
     const revenue = Number(row.revenue) || 0;
@@ -89,62 +128,48 @@ export function detectSpikes(rows: Day[], options: DetectOptions = {}): Spike[] 
     // Only history strictly before this day may inform its expectation, or the
     // day helps predict itself and nothing ever looks unusual.
     const past = sorted.slice(0, index);
-    const seasonal = seasonalBaseline(past, row.date);
 
-    let expected: number;
-    let scale: number;
-    let method: Spike["method"];
-    let seasonalLift: number | null = null;
-    let seasonFactor: number | null = null;
+    // Both comparisons are computed for every day, whether or not either fires.
+    // A day is routinely remarkable against one and ordinary against the other.
+    const baseline = seasonalBaseline(past, row.date);
+    const season = baseline
+      ? reading(revenue, baseline.expected, baseline.expected * Math.max(baseline.dispersion, 0.1))
+      : null;
 
-    if (seasonal && seasonal.expected > 0) {
-      expected = seasonal.expected;
-      seasonFactor = seasonal.seasonFactor;
-      // What the calendar predicted on its own, before anything this day did.
-      seasonalLift = seasonal.expected - seasonal.level;
-      method = "seasonal";
-      // Sized against the season being predicted, not the one the day is
-      // standing in. Taking the spread from the trailing four weeks would judge
-      // a November expectation by August's variance, and every ordinary day of
-      // the season would clear the threshold.
-      scale = expected * Math.max(seasonal.dispersion, 0.1);
-    } else {
-      // No prior year: the original per-weekday baseline. Saturday is not
-      // unusual for being busier than Tuesday.
-      const history = past
-        .filter((other) => weekdayOf(other.date) === weekday)
-        .slice(-Math.ceil(lookbackDays / 7))
-        .map((other) => Number(other.revenue) || 0);
+    // Two months of the same weekday. Saturday is not unusual for being busier
+    // than Tuesday, so the comparison is like for like.
+    const sameWeekday = past
+      .filter((other) => weekdayOf(other.date) === weekday)
+      .slice(-Math.ceil(lookbackDays / 7))
+      .map((other) => Number(other.revenue) || 0);
+    // Four comparable days is the fewest that gives a meaningful median.
+    const trend = sameWeekday.length >= 4
+      ? reading(revenue, median(sameWeekday), robustScale(sameWeekday))
+      : null;
 
-      // Four comparable days is the fewest that gives a meaningful median.
-      if (history.length < 4) continue;
+    // The season decides, when there is one. Triggering on either would put the
+    // arrival of the season back on the screen every day — measured on the real
+    // 2025 season that is 49 days of 76, which is the noise this exists to
+    // remove. The trend reading is still carried and shown.
+    const primary = season ?? trend;
+    if (!primary) continue;
+    if (Math.abs(primary.score) < threshold) continue;
 
-      expected = median(history);
-      scale = robustScale(history);
-      method = "trailing";
-    }
-
-    if (expected <= 0) continue;
-
-    // When history is unusually flat the scale collapses toward zero and every
-    // small wobble looks enormous; floor it at 10% of expected.
-    const effectiveScale = Math.max(scale, expected * 0.1);
-    const delta = revenue - expected;
-    const score = delta / effectiveScale;
-
-    if (Math.abs(score) < threshold) continue;
+    const seasonalLift = baseline ? baseline.expected - baseline.level : null;
 
     spikes.push({
       date: row.date,
       revenue,
-      expected,
-      delta,
-      score,
-      direction: delta >= 0 ? "spike" : "slump",
+      expected: primary.expected,
+      delta: primary.delta,
+      score: primary.score,
+      direction: primary.delta >= 0 ? "spike" : "slump",
       weekday,
-      method,
+      method: season ? "seasonal" : "trailing",
+      season,
+      trend,
       seasonalLift,
-      seasonFactor,
+      seasonFactor: baseline ? baseline.seasonFactor : null,
     });
   }
 

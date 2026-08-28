@@ -128,3 +128,40 @@ test(`[${ZONE}] November expects more than August from the same run rate`, () =>
     `November ${inSeason?.seasonFactor.toFixed(2)} should exceed August ${offSeason?.seasonFactor.toFixed(2)}`,
   );
 });
+
+test(`[${ZONE}] both readings are carried, and they disagree in season`, () => {
+  // A perfectly regular series is predicted exactly and flags nothing, so the
+  // days to inspect have to be put there deliberately.
+  const rows = series("2024-01-01", "2026-11-30", {
+    "2026-07-14": 900_000,
+    "2026-11-12": 1_400_000,
+  });
+  const spikes = detectSpikes(rows);
+
+  // Every flagged day in a year with history must carry both readings.
+  const recent = spikes.filter((s) => s.date >= "2025-06-01");
+  assert.ok(recent.length > 0, "expected some flagged days to inspect");
+  for (const spike of recent) {
+    assert.ok(spike.season, `${spike.date} is missing its seasonal reading`);
+    assert.ok(spike.trend, `${spike.date} is missing its two-month reading`);
+  }
+
+  // The point of showing both: entering the season a day is far above recent
+  // weeks while being unremarkable for the time of year.
+  const arriving = detectSpikes(rows.filter((r) => r.date <= "2026-11-05"))
+    .find((s) => s.date.startsWith("2026-11"));
+  if (arriving?.season && arriving.trend) {
+    assert.ok(
+      arriving.trend.changePct > arriving.season.changePct,
+      "the season should look more ordinary against last year than against recent weeks",
+    );
+  }
+});
+
+test(`[${ZONE}] the two-month reading survives with no prior year`, () => {
+  const oneYearOnly = series("2026-04-30", "2026-11-30");
+  const flagged = detectSpikes(oneYearOnly);
+  assert.ok(flagged.length > 0);
+  assert.ok(flagged.every((s) => s.season === null), "there is no prior year to compare to");
+  assert.ok(flagged.every((s) => s.trend !== null), "the two-month reading is always available");
+});
