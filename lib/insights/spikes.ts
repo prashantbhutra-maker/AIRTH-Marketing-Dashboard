@@ -17,6 +17,8 @@
  */
 
 import type { Day, GeoRow, CampaignSummary, NewsItem } from "@/lib/dashboard/types";
+import { addDays } from "@/lib/dashboard/range";
+import { median, robustScale, revenueByDate, seasonalBaseline } from "./seasonality";
 
 // ---------------------------------------------------------------------------
 // Detection
@@ -34,27 +36,20 @@ export type Spike = {
   direction: "spike" | "slump";
   /** Day of week, 0 = Sunday. */
   weekday: number;
+  /** How the expectation was formed. "trailing" has no prior year to learn from. */
+  method: "seasonal" | "trailing";
+  /**
+   * What the time of year alone predicted, above the current business level.
+   *
+   * This is the number that separates "the air got worse" from "we did
+   * something right". Null when there is no prior year to compare against.
+   */
+  seasonalLift: number | null;
+  /** Multiplicative seasonal effect. 1.0 is an ordinary time of year. */
+  seasonFactor: number | null;
 };
 
-/** Median. Used throughout instead of the mean, which one spike drags around. */
-function median(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
-}
-
-/**
- * Median absolute deviation, scaled to be comparable to a standard deviation.
- *
- * Chosen over standard deviation because a few big days would inflate the
- * latter enough to hide the very spikes being looked for.
- */
-function robustScale(values: number[]): number {
-  if (values.length < 2) return 0;
-  const centre = median(values);
-  return 1.4826 * median(values.map((value) => Math.abs(value - centre)));
-}
+// median() and robustScale() live in ./seasonality, which also needs them.
 
 const weekdayOf = (isoDate: string): number => {
   const [y, m, d] = isoDate.split("-").map(Number);
@@ -83,6 +78,7 @@ export function detectSpikes(rows: Day[], options: DetectOptions = {}): Spike[] 
   const minRevenue = options.minRevenue ?? 1_000;
 
   const sorted = [...rows].sort((a, b) => a.date.localeCompare(b.date));
+  const byDate = revenueByDate(sorted);
   const spikes: Spike[] = [];
 
   for (let index = 0; index < sorted.length; index++) {
@@ -92,18 +88,48 @@ export function detectSpikes(rows: Day[], options: DetectOptions = {}): Spike[] 
 
     const weekday = weekdayOf(row.date);
 
-    // Same weekday, strictly before this one, inside the lookback.
-    const history = sorted
-      .slice(0, index)
-      .filter((other) => weekdayOf(other.date) === weekday)
-      .slice(-Math.ceil(lookbackDays / 7))
-      .map((other) => Number(other.revenue) || 0);
+    // Only history strictly before this day may inform its expectation, or the
+    // day helps predict itself and nothing ever looks unusual.
+    const past = sorted.slice(0, index);
+    const seasonal = seasonalBaseline(past, row.date);
 
-    // Four comparable days is the fewest that gives a meaningful median.
-    if (history.length < 4) continue;
+    let expected: number;
+    let scale: number;
+    let method: Spike["method"];
+    let seasonalLift: number | null = null;
+    let seasonFactor: number | null = null;
 
-    const expected = median(history);
-    const scale = robustScale(history);
+    if (seasonal && seasonal.expected > 0) {
+      expected = seasonal.expected;
+      seasonFactor = seasonal.seasonFactor;
+      // What the calendar predicted on its own, before anything this day did.
+      seasonalLift = seasonal.expected - seasonal.level;
+      method = "seasonal";
+      // Spread of the recent past, which in season is wide — deliberately so.
+      // A rising trend inflates it, making detection more conservative rather
+      // than flooding the screen every day the season turns.
+      const recent: number[] = [];
+      for (let offset = 1; offset <= 28; offset++) {
+        const value = byDate.get(addDays(row.date, -offset));
+        if (value !== undefined) recent.push(value);
+      }
+      scale = robustScale(recent);
+    } else {
+      // No prior year: the original per-weekday baseline. Saturday is not
+      // unusual for being busier than Tuesday.
+      const history = past
+        .filter((other) => weekdayOf(other.date) === weekday)
+        .slice(-Math.ceil(lookbackDays / 7))
+        .map((other) => Number(other.revenue) || 0);
+
+      // Four comparable days is the fewest that gives a meaningful median.
+      if (history.length < 4) continue;
+
+      expected = median(history);
+      scale = robustScale(history);
+      method = "trailing";
+    }
+
     if (expected <= 0) continue;
 
     // When history is unusually flat the scale collapses toward zero and every
@@ -122,6 +148,9 @@ export function detectSpikes(rows: Day[], options: DetectOptions = {}): Spike[] 
       score,
       direction: delta >= 0 ? "spike" : "slump",
       weekday,
+      method,
+      seasonalLift,
+      seasonFactor,
     });
   }
 
@@ -133,7 +162,7 @@ export function detectSpikes(rows: Day[], options: DetectOptions = {}): Spike[] 
 // ---------------------------------------------------------------------------
 
 export type Factor = {
-  kind: "volume" | "conversion" | "basket" | "geography" | "channel" | "campaign" | "calendar" | "context";
+  kind: "volume" | "conversion" | "basket" | "geography" | "channel" | "campaign" | "calendar" | "context" | "season";
   label: string;
   detail: string;
   /** Rupees of the movement this accounts for. Null when not quantifiable. */
@@ -144,9 +173,29 @@ export type Factor = {
   actionable: boolean;
 };
 
+/**
+ * How a day's gap over the current run rate divides between the calendar and
+ * everything else.
+ *
+ * `revenue - level` splits exactly into `fromSeason + beyondSeason`, so the two
+ * always account for the whole movement and neither can be quietly inflated.
+ */
+export type SeasonalSplit = {
+  /** The recent run rate the day is measured against. */
+  level: number;
+  /** What this time of year normally adds to that level. */
+  fromSeason: number;
+  /** What is left once the season is accounted for. This part is yours. */
+  beyondSeason: number;
+  /** Share of the movement the season explains, 0 to 1. Null if the gap is nil. */
+  share: number | null;
+};
+
 export type SpikeExplanation = {
   spike: Spike;
   headline: string;
+  /** Null when there is no prior year to learn a season from. */
+  seasonal: SeasonalSplit | null;
   factors: Factor[];
   /** Coincident news. Context only — never counted as a contribution. */
   context: NewsItem[];
@@ -335,20 +384,92 @@ export function explainSpike(spike: Spike, context: ExplainContext): SpikeExplan
     });
   }
 
+  // The seasonal split, when a prior year existed to learn one from.
+  let seasonal: SeasonalSplit | null = null;
+  if (spike.seasonalLift !== null) {
+    const level = spike.expected - spike.seasonalLift;
+    const gap = spike.revenue - level;
+    // A share is only a share when the season pushed the same way the day went
+    // and did not overshoot it. When the season predicted a rise and revenue
+    // fell, "what fraction was seasonal" has no answer — -572% is not one, and
+    // printing it would be worse than printing nothing.
+    const sameDirection = gap !== 0 && Math.sign(spike.seasonalLift) === Math.sign(gap);
+    seasonal = {
+      level,
+      fromSeason: spike.seasonalLift,
+      beyondSeason: spike.delta,
+      share: sameDirection && Math.abs(spike.seasonalLift) <= Math.abs(gap)
+        ? Math.abs(spike.seasonalLift / gap)
+        : null,
+    };
+
+    const seasonUp = spike.seasonalLift > 0;
+    factors.push({
+      kind: "season",
+      label: seasonUp
+        ? `This time of year normally adds ${money(Math.abs(spike.seasonalLift))}`
+        : `This time of year is normally ${money(Math.abs(spike.seasonalLift))} quieter`,
+      detail:
+        `Against a recent run rate of ${money(level)} a day, the calendar alone predicted ` +
+        `${money(spike.expected)}. The day brought ${money(spike.revenue)}, leaving ` +
+        `${money(Math.abs(spike.delta))} ${spike.delta >= 0 ? "above" : "below"} what the season explains. ` +
+        (spike.seasonFactor && spike.seasonFactor > 1.15
+          ? "Demand for air purifiers is seasonal, so a rise here is expected rather than earned — " +
+            "the part worth acting on is what is left after it."
+          : "The season is not doing much work here, so most of this movement is genuinely yours."),
+      contribution: null,
+      share: null,
+      actionable: false,
+    });
+  }
+
   const ranked = factors.sort(
     (a, b) => Math.abs(b.contribution ?? 0) - Math.abs(a.contribution ?? 0),
   );
 
   const lead = ranked.find((factor) => factor.contribution !== null);
   const verb = spike.direction === "spike" ? "rose" : "fell";
-  const headline = lead
+
+  // Leading with the seasonal share, when there is one, because "was this us or
+  // was it the time of year" has to be answered before any factor beneath it
+  // means anything.
+  // The season is answered before anything else, because until it is, no factor
+  // underneath means much. Three cases are worth their own sentence: the season
+  // did the work, the season worked against the day, or the season was pushing
+  // and the day fell short anyway — the last being the one worth acting on.
+  const generic = lead
     ? `Revenue ${verb} ${money(Math.abs(totalDelta))} against a typical ${WEEKDAYS[spike.weekday]}. ` +
       `Largest single factor: ${lead.label.toLowerCase()}.`
     : `Revenue ${verb} ${money(Math.abs(totalDelta))} against a typical ${WEEKDAYS[spike.weekday]}.`;
 
+  let headline = generic;
+  if (seasonal) {
+    const seasonHelped = seasonal.fromSeason > 0;
+    const dayBeat = seasonal.beyondSeason >= 0;
+
+    if (seasonHelped && !dayBeat) {
+      headline =
+        `This time of year normally adds ${money(seasonal.fromSeason)}, and revenue still came in ` +
+        `${money(Math.abs(seasonal.beyondSeason))} below that. The season was working in your favour ` +
+        `and the day did not follow it` + (lead ? `; the largest factor is ${lead.label.toLowerCase()}.` : ".");
+    } else if (!seasonHelped && dayBeat) {
+      headline =
+        `Revenue reached ${money(spike.revenue)} in a stretch that is normally ` +
+        `${money(Math.abs(seasonal.fromSeason))} quieter, so ${money(seasonal.beyondSeason)} of this is not the ` +
+        `calendar` + (lead ? `. Largest factor: ${lead.label.toLowerCase()}.` : ".");
+    } else if (seasonal.share !== null && seasonal.share > 0.25) {
+      headline =
+        `Revenue ${verb} to ${money(spike.revenue)}, but ${Math.round(seasonal.share * 100)}% of the movement ` +
+        `is normal for this time of year. ${money(Math.abs(seasonal.beyondSeason))} is ` +
+        `${dayBeat ? "beyond" : "short of"} the season` +
+        (lead ? `, and the largest factor in it is ${lead.label.toLowerCase()}.` : ".");
+    }
+  }
+
   return {
     spike,
     headline,
+    seasonal,
     factors: ranked,
     // Same-day context only, most relevant first. Never a contribution.
     context: (context.news ?? [])

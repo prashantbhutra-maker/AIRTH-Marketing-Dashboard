@@ -253,3 +253,61 @@
   background: color-mix(in srgb, var(--amber) 8%, transparent);
   color: var(--amber);
 }
+
+/* Season versus performance — the split that answers "was that us?".
+   Two segments of one bar, because the pair always reconstructs the whole
+   movement; showing them apart would invite reading either as the total. */
+.season-split {
+  margin: 0 0 18px;
+  max-width: 78ch;
+}
+
+.season-split-label {
+  font-size: 8px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: #666;
+  margin: 0 0 9px;
+}
+
+.season-bar {
+  display: flex;
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--line-soft);
+}
+
+.season-bar span { display: block; min-width: 1px; }
+.season-bar .from-season { background: #4a4a4a; }
+.season-bar .beyond { background: var(--green); }
+.season-bar .beyond.negative { background: var(--red); }
+
+.season-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+  margin: 10px 0 0;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.season-legend b { color: var(--text); font-weight: 600; }
+.season-legend .season-level { margin-left: auto; }
+
+.season-legend i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  margin-right: 7px;
+  vertical-align: middle;
+}
+
+.season-legend i.from-season { background: #4a4a4a; }
+.season-legend i.beyond { background: var(--green); }
+.season-legend i.beyond.negative { background: var(--red); }
+
+@media (max-width: 720px) {
+  .season-legend .season-level { margin-left: 0; }
+}

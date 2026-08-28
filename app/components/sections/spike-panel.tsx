@@ -12,6 +12,37 @@ import { Panel } from "../ui";
 
 const share = (value: number | null) => (value === null ? "—" : `${Math.round(value * 100)}%`);
 
+/**
+ * The one question worth answering first: was that us, or was it the calendar?
+ *
+ * Air purifiers sell on air quality, so a good November is not an achievement
+ * and a quiet July is not a failure. The bar splits the day's gap over the
+ * current run rate into the part the time of year predicted and the part left
+ * over — and only the second part is worth trying to repeat.
+ */
+function SeasonSplit({ split }: { split: NonNullable<SpikeExplanationView["seasonal"]> }) {
+  const seasonSize = Math.abs(split.fromSeason);
+  const ownSize = Math.abs(split.beyondSeason);
+  const total = seasonSize + ownSize || 1;
+  const beat = split.beyondSeason >= 0;
+
+  return <div className="season-split">
+    <p className="season-split-label">Season versus performance</p>
+    <div className="season-bar">
+      <span className="from-season" style={{ width: `${(seasonSize / total) * 100}%` }} />
+      <span className={beat ? "beyond" : "beyond negative"} style={{ width: `${(ownSize / total) * 100}%` }} />
+    </div>
+    <div className="season-legend">
+      <span><i className="from-season" />Normal for this time of year <b>{money(split.fromSeason)}</b></span>
+      <span>
+        <i className={beat ? "beyond" : "beyond negative"} />
+        {beat ? "Beyond the season" : "Short of the season"} <b>{money(Math.abs(split.beyondSeason))}</b>
+      </span>
+      <span className="season-level">Recent run rate <b>{money(split.level)}</b> a day</span>
+    </div>
+  </div>;
+}
+
 export function SpikePanel({ spikes }: { spikes: SpikeExplanationView[] }) {
   if (spikes.length === 0) return null;
 
@@ -21,9 +52,10 @@ export function SpikePanel({ spikes }: { spikes: SpikeExplanationView[] }) {
       return <Panel
         key={item.spike.date}
         title={`${dateLabel(item.spike.date)} — ${up ? "revenue spike" : "revenue slump"}`}
-        subtitle={`${money(item.spike.revenue)} against a typical ${money(item.spike.expected)} for that weekday`}
+        subtitle={`${money(item.spike.revenue)} against a typical ${money(item.spike.expected)} for ${item.seasonal ? "this time of year" : "that weekday"}`}
       >
         <p className="spike-headline">{item.headline}</p>
+        {item.seasonal && <SeasonSplit split={item.seasonal} />}
 
         <div className="channel-table">
           <div className="table-row header"><span>Factor</span><span>What changed</span><span>Accounts for</span><span>Share</span><span>Repeatable</span><span /></div>
@@ -42,7 +74,10 @@ export function SpikePanel({ spikes }: { spikes: SpikeExplanationView[] }) {
           <div className="news-list">{item.context.map((news) => <a key={news.url} href={news.url} target="_blank" rel="noreferrer noopener"><time>{news.state || "national"}</time>{news.title}<span>{news.coverage > 1 ? `${news.source} +${news.coverage - 1} more` : news.source}</span></a>)}</div>
         </>}
 
-        <p className="footnote">Factors account for parts of the movement arithmetically — they describe where the money came from, not what caused it. News is shown because it coincided, never as evidence it drove sales.</p>
+        <p className="footnote">{item.seasonal
+          ? "The seasonal share is measured against the same dates last year, rescaled for how much the business has grown since. "
+          : "There is no prior year for this date yet, so the comparison is to recent weeks and cannot separate a seasonal rise from a real one. "}
+          Factors account for parts of the movement arithmetically — they describe where the money came from, not what caused it. News is shown because it coincided, never as evidence it drove sales.</p>
       </Panel>;
     })}
   </>;

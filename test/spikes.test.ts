@@ -1,0 +1,130 @@
+/**
+ * Seasonal spike detection.
+ *
+ * The failure this guards against is specific and expensive: for a seasonal
+ * business, a trailing baseline turns the arrival of the season into a
+ * continuous run of "spikes". The tracker then fires every day through the
+ * period that matters most, which is indistinguishable from it not working.
+ *
+ * These tests build a store with a hard November peak, then assert the
+ * detector stays quiet through an ordinary season and still speaks up for a day
+ * that beats it.
+ */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { detectSpikes, explainSpike } from "../lib/insights/spikes.ts";
+import { seasonalBaseline, shiftYears } from "../lib/insights/seasonality.ts";
+import { addDays } from "../lib/dashboard/range.ts";
+import type { Day } from "../lib/dashboard/types.ts";
+
+const ZONE = process.env.TZ ?? "(unset)";
+
+/** November is eight times August. Everything else is quiet and flat. */
+const SEASON: Record<number, number> = {
+  1: 1.4, 2: 1.2, 3: 1.1, 4: 1.0, 5: 0.9, 6: 0.8,
+  7: 0.8, 8: 1.0, 9: 1.6, 10: 4.0, 11: 8.0, 12: 3.0,
+};
+
+const WEEKDAY = [1.25, 0.9, 0.9, 0.95, 1.0, 1.05, 1.15];
+
+const channel = (): Day["google"] => ({
+  spend: 0, verifiedRevenue: 0, verifiedOrders: 0, clicks: 0, impressions: 0,
+});
+
+function day(date: string, revenue: number): Day {
+  const orders = Math.max(1, Math.round(revenue / 3000));
+  return {
+    date, revenue, orders,
+    sessions: orders * 80, spend: revenue * 0.25,
+    google: channel(), meta: channel(),
+  };
+}
+
+/** A deterministic store: seasonal, weekly, and gently growing. No randomness. */
+function series(from: string, to: string, overrides: Record<string, number> = {}): Day[] {
+  const rows: Day[] = [];
+  for (let date = from; date <= to; date = addDays(date, 1)) {
+    const [y, m, d] = date.split("-").map(Number);
+    const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+    // A small deterministic wobble so the scale is not exactly zero.
+    const wobble = 1 + ((d % 5) - 2) / 40;
+    const growth = 1 + (y - 2024) * 0.15;
+    const revenue = Math.round(30_000 * SEASON[m] * WEEKDAY[weekday] * wobble * growth);
+    rows.push(day(date, overrides[date] ?? revenue));
+  }
+  return rows;
+}
+
+test(`[${ZONE}] shiftYears lands on the same calendar date`, () => {
+  assert.equal(shiftYears("2026-11-15", 1), "2025-11-15");
+  assert.equal(shiftYears("2026-11-15", 2), "2024-11-15");
+  // 2024 was a leap year; 2025 was not.
+  assert.equal(shiftYears("2024-02-29", 1), "2023-02-28");
+});
+
+test(`[${ZONE}] without a prior year, the season reads as a wall of spikes`, () => {
+  // This is the behaviour being fixed, pinned so the fix cannot silently lapse.
+  const oneYearOnly = series("2026-04-30", "2026-11-30");
+  const november = detectSpikes(oneYearOnly).filter((s) => s.date.startsWith("2026-11"));
+  assert.ok(november.length > 10, `expected the season to flood detection, got ${november.length}`);
+  assert.ok(november.every((s) => s.method === "trailing"));
+});
+
+test(`[${ZONE}] with a prior year, an ordinary season is not a spike`, () => {
+  const withHistory = series("2024-01-01", "2026-11-30");
+  const november = detectSpikes(withHistory).filter((s) => s.date.startsWith("2026-11"));
+  assert.equal(
+    november.length, 0,
+    `an ordinary November should be unremarkable, flagged: ${november.map((s) => `${s.date} ${s.score.toFixed(1)}σ`).join(", ")}`,
+  );
+});
+
+test(`[${ZONE}] a day that beats the season is still caught`, () => {
+  const target = "2026-11-12";
+  const ordinary = series("2024-01-01", "2026-11-30");
+  const expected = ordinary.find((row) => row.date === target)!.revenue;
+  const exceptional = series("2024-01-01", "2026-11-30", { [target]: expected * 3 });
+
+  const found = detectSpikes(exceptional).find((s) => s.date === target);
+  assert.ok(found, "a day at three times its seasonal norm should be flagged");
+  assert.equal(found.method, "seasonal");
+  assert.ok(found.score > 2, `weak score ${found?.score.toFixed(2)}`);
+});
+
+test(`[${ZONE}] the seasonal split accounts for the whole movement`, () => {
+  const target = "2026-11-12";
+  // Comfortably past the seasonal expectation: in peak season an ordinary
+  // November day already expects a large number, so the bar is high by design.
+  const rows = series("2024-01-01", "2026-11-30", { [target]: 1_200_000 });
+  const spike = detectSpikes(rows).find((s) => s.date === target);
+  assert.ok(spike, "a day at roughly four times the seasonal expectation should be flagged");
+
+  const explanation = explainSpike(spike, {
+    day: rows.find((r) => r.date === target)!,
+    baseline: rows.find((r) => r.date === "2026-11-05")!,
+  });
+  const split = explanation.seasonal;
+  assert.ok(split, "a seasonal spike must carry its split");
+
+  // The two parts must reconstruct the movement exactly, or one of them is
+  // absorbing error and the whole claim is worthless.
+  assert.ok(
+    Math.abs(split.fromSeason + split.beyondSeason - (spike.revenue - split.level)) < 0.01,
+    `split does not reconstruct: ${split.fromSeason} + ${split.beyondSeason} != ${spike.revenue - split.level}`,
+  );
+  assert.ok(split.fromSeason > 0, "November should carry a positive seasonal lift");
+});
+
+test(`[${ZONE}] November expects more than August from the same run rate`, () => {
+  const rows = series("2024-01-01", "2026-11-30");
+  const inSeason = seasonalBaseline(rows.filter((r) => r.date < "2026-11-12"), "2026-11-12");
+  const offSeason = seasonalBaseline(rows.filter((r) => r.date < "2026-08-12"), "2026-08-12");
+  assert.ok(inSeason && offSeason, "both dates have two prior years available");
+  // November lifts the expectation above the current run rate; August does not.
+  assert.ok(inSeason.seasonFactor > 1.2, `November should lift, got ${inSeason?.seasonFactor.toFixed(2)}`);
+  assert.ok(
+    inSeason.seasonFactor > offSeason.seasonFactor,
+    `November ${inSeason?.seasonFactor.toFixed(2)} should exceed August ${offSeason?.seasonFactor.toFixed(2)}`,
+  );
+});

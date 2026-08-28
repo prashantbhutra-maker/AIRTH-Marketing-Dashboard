@@ -245,6 +245,17 @@ export type SpikeExplanationView = {
     weekday: number;
   };
   headline: string;
+  /**
+   * How the day's gap over the recent run rate divides between the time of year
+   * and everything else. Null when there is no prior year to learn a season
+   * from, in which case the screen says so rather than implying a split exists.
+   */
+  seasonal: {
+    level: number;
+    fromSeason: number;
+    beyondSeason: number;
+    share: number | null;
+  } | null;
   factors: SpikeFactorView[];
   context: NewsItem[];
 };
