@@ -13,6 +13,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { requireCron } from "@/lib/api/guard";
+import { recordSync } from "@/lib/db/client";
 import { syncCommerce } from "@/lib/sync/commerce";
 import { syncAnalytics } from "@/lib/sync/analytics";
 import { syncAds } from "@/lib/sync/ads";
@@ -43,9 +44,19 @@ export async function GET(request: NextRequest) {
   const outcome: Record<string, string> = {};
   let anyFailed = false;
 
-  const step = async (name: string, work: () => Promise<unknown>) => {
+  // Recorded per connector, exactly as the individual cron routes do.
+  //
+  // Without this the one job that does nearly all the work was invisible: the
+  // Data health screen read from sync_runs, this route never wrote to it, and
+  // every connector it syncs appeared to have last succeeded whenever someone
+  // last triggered it by hand. A sync you cannot see is one you cannot trust,
+  // and it cost a diagnosis to notice.
+  const step = async (name: string, work: () => Promise<{ rowsWritten?: number } | unknown>) => {
     try {
-      await work();
+      await recordSync(name, async () => {
+        const result = (await work()) as { rowsWritten?: number } | undefined;
+        return { result, rowsWritten: Number(result?.rowsWritten) || 0 };
+      });
       outcome[name] = "ok";
     } catch (error) {
       anyFailed = true;
