@@ -11,6 +11,7 @@ import { upsert, clearRange } from "@/lib/db/upsert";
 import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
 import { isPaidFrom } from "@/lib/metrics/attribution";
+import { canonicalCity, canonicalState } from "@/lib/metrics/place";
 
 export type CommerceSyncResult = {
   rowsWritten: number;
@@ -166,8 +167,11 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
     const byPlace = new Map<string, { date: string; state: string; city: string; orders: number; revenue: number }>();
     for (const order of geoSource) {
       if (order.cancelled) continue;
-      const state = order.state || "";
-      const city = order.city || "";
+      // Canonicalised so a shipping address meets GA4 on the same row. Without
+      // this, Bengaluru and Bangalore are two cities and neither has both
+      // sessions and orders.
+      const state = canonicalState(order.state);
+      const city = canonicalCity(order.city);
       const placeKey = `${order.date}|${state}|${city}`;
       const entry = byPlace.get(placeKey) ?? { date: order.date, state, city, orders: 0, revenue: 0 };
       entry.orders += 1;

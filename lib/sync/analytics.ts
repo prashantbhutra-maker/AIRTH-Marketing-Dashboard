@@ -8,6 +8,7 @@
 
 import { requireSql } from "@/lib/db/client";
 import { upsert } from "@/lib/db/upsert";
+import { canonicalCity, canonicalState } from "@/lib/metrics/place";
 import * as ga4 from "@/lib/connectors/ga4";
 
 export type AnalyticsSyncResult = {
@@ -23,7 +24,8 @@ export type AnalyticsSyncResult = {
  * often use the same, but casing and spacing vary. Normalising both sides on the
  * way in is what lets sessions and orders land on the same geo_daily row.
  */
-const normalisePlace = (value: string) => value.trim();
+// GA4 and shipping addresses disagree on city names, so both sides are put
+// through the same canonicaliser before they become a key.
 
 export async function syncAnalytics(startDate: string, endDate: string): Promise<AnalyticsSyncResult> {
   const sql = requireSql();
@@ -62,8 +64,8 @@ export async function syncAnalytics(startDate: string, endDate: string): Promise
     // Collapse to one row per date/state/city; GA4 splits by country as well.
     const byPlace = new Map<string, { date: string; state: string; city: string; sessions: number }>();
     for (const row of geoResult.value) {
-      const state = normalisePlace(row.state);
-      const city = normalisePlace(row.city);
+      const state = canonicalState(row.state);
+      const city = canonicalCity(row.city);
       const key = `${row.date}|${state}|${city}`;
       const entry = byPlace.get(key) ?? { date: row.date, state, city, sessions: 0 };
       entry.sessions += row.sessions;

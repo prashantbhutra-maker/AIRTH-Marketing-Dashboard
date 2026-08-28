@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { detectSpikes, explainSpike } from "../lib/insights/spikes.ts";
 import { compareTraffic } from "../lib/metrics/traffic.ts";
+import { canonicalCity, canonicalState } from "../lib/metrics/place.ts";
 import { seasonalBaseline, shiftYears } from "../lib/insights/seasonality.ts";
 import { addDays } from "../lib/dashboard/range.ts";
 import type { Day } from "../lib/dashboard/types.ts";
@@ -210,4 +211,35 @@ test(`[${ZONE}] a channel that appears from nothing reports no percentage`, () =
   // Dividing by a prior of zero is infinity, which is not a growth rate.
   assert.equal(shifts[0].changePct, null);
   assert.equal(shifts[0].delta, 300);
+});
+
+// ---------------------------------------------------------------------------
+// One name per place
+// ---------------------------------------------------------------------------
+
+test(`[${ZONE}] a city with two names becomes one row`, () => {
+  // The real case: GA4 reports the sessions, the shipping address the orders.
+  assert.equal(canonicalCity("Bangalore"), canonicalCity("Bengaluru"));
+  assert.equal(canonicalCity("Bombay"), "Mumbai");
+  assert.equal(canonicalCity("Madras"), "Chennai");
+  assert.equal(canonicalCity("Gurgaon"), canonicalCity("Gurugram"));
+});
+
+test(`[${ZONE}] case and punctuation do not make a second city`, () => {
+  assert.equal(canonicalCity("CHENNAI"), "Chennai");
+  assert.equal(canonicalCity("chennai"), "Chennai");
+  assert.equal(canonicalCity("  Chennai  "), "Chennai");
+  // "K.V.Rangareddy" and "K V Rangareddy" were separate rows.
+  assert.equal(canonicalCity("K.V.Rangareddy"), canonicalCity("K V Rangareddy"));
+  assert.equal(canonicalState("tamil nadu"), "Tamil Nadu");
+});
+
+test(`[${ZONE}] unknown cities pass through, tidied but not invented`, () => {
+  // A speculative gazetteer would be a liability: a wrong merge silently
+  // combines two real places, and nothing on the screen would show it.
+  assert.equal(canonicalCity("Kanchipuram"), "Kanchipuram");
+  assert.equal(canonicalCity("Tiruvallur"), "Tiruvallur");
+  assert.equal(canonicalCity(""), "");
+  assert.equal(canonicalCity(null), "");
+  assert.equal(canonicalCity(undefined), "");
 });
