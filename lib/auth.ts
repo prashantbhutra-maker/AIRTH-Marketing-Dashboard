@@ -17,7 +17,9 @@ import { cookies } from "next/headers";
 
 export const SESSION_COOKIE = "airth_dashboard_session";
 export const ATTEMPT_COOKIE = "airth_login_attempts";
-export const MAX_LOGIN_ATTEMPTS = 10;
+// Re-exported so existing importers keep working; defined in lib/auth-attempts,
+// which tests can load.
+export { MAX_LOGIN_ATTEMPTS } from "./auth-attempts";
 const SESSION_SECONDS = 60 * 60 * 12;
 const ATTEMPT_SECONDS = 60 * 15;
 

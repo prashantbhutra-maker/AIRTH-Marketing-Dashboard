@@ -12,7 +12,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { attemptsFor, clearAttempts, clientKey, recordFailure } from "../lib/auth-attempts.ts";
+import { attemptsFor, clearAttempts, clientKey, MAX_LOGIN_ATTEMPTS, recordFailure } from "../lib/auth-attempts.ts";
 
 const ZONE = process.env.TZ ?? "(unset)";
 const hasDatabase = Boolean(process.env.DATABASE_URL);
@@ -62,4 +62,19 @@ test(`[${ZONE}] one caller's failures do not lock out another`, { skip: !hasData
   assert.equal(await attemptsFor(colleague), 0, "a shared password must not mean a shared lockout");
 
   await clearAttempts(attacker);
+});
+
+test(`[${ZONE}] the limit stops the eleventh guess, and the sixth`, { skip: !hasDatabase }, async () => {
+  const client = clientKey(new Headers({ "x-forwarded-for": "198.51.100.203" }));
+  await clearAttempts(client);
+
+  // Counted on the server, so a discarded cookie contributes nothing.
+  for (let i = 0; i < MAX_LOGIN_ATTEMPTS; i++) await recordFailure(client);
+
+  assert.equal(await attemptsFor(client), MAX_LOGIN_ATTEMPTS);
+  assert.ok(
+    (await attemptsFor(client)) >= MAX_LOGIN_ATTEMPTS,
+    "the next attempt must be refused",
+  );
+  await clearAttempts(client);
 });

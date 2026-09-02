@@ -22,6 +22,20 @@
 import { createHmac } from "node:crypto";
 import { getSql } from "@/lib/db/client";
 
+/**
+ * Wrong passwords allowed within the window, per caller.
+ *
+ * Five is forgiving enough for a typo, caps lock, or an old password from
+ * memory, and low enough that the ceiling is roughly 480 guesses a day rather
+ * than 960. Neither number is what makes the dashboard safe — the password is —
+ * but there is no reason to be generous about it.
+ *
+ * Declared here rather than in lib/auth, which imports Next's request context
+ * and so cannot be loaded by a test. A constant mirrored into a test drifts
+ * from the code the moment either changes.
+ */
+export const MAX_LOGIN_ATTEMPTS = 5;
+
 /** Attempts are forgiven after this long without one. Matches the cookie. */
 const WINDOW_MINUTES = 15;
 
