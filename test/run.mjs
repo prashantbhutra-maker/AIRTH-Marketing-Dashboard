@@ -23,7 +23,16 @@ for (const TZ of zones) {
   console.log(`\n──────── TZ=${TZ} ────────`);
   const result = spawnSync(
     process.execPath,
-    ["--test", "--experimental-strip-types", "--import", `${import.meta.dirname}/register.mjs`, ...files],
+    [
+      "--test",
+      "--experimental-strip-types",
+      // Loads DATABASE_URL when it exists, so the tests that need a database
+      // actually run rather than silently skipping. Absent on a fresh clone,
+      // where those tests skip by design.
+      "--env-file-if-exists=.env.local",
+      "--import", `${import.meta.dirname}/register.mjs`,
+      ...files,
+    ],
     { stdio: "inherit", env: { ...process.env, TZ } },
   );
   if (result.status !== 0) failed = true;

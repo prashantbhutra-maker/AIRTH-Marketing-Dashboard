@@ -330,6 +330,26 @@ ALTER TABLE news_items ADD CONSTRAINT news_items_pkey PRIMARY KEY (story_key);
 -- Superseded by the primary key above, which ON CONFLICT (story_key) now uses.
 DROP INDEX IF EXISTS news_items_story_key_uniq;
 
+-- Failed sign-in attempts, counted on the server.
+--
+-- The count used to live only in a signed cookie in the visitor's own browser.
+-- The signature stopped anyone forging a lower number, but deleting the cookie
+-- reset it to zero — so a limit of ten became no limit at all for anyone who
+-- cleared it between tries.
+--
+-- `client` is a salted hash of the requesting address, never the address
+-- itself. Rate limiting needs to recognise a repeat caller; it does not need to
+-- know who they are, and storing that would be retaining personal data for no
+-- reason.
+CREATE TABLE IF NOT EXISTS login_attempts (
+  client     text        PRIMARY KEY,
+  attempts   integer     NOT NULL DEFAULT 0,
+  first_at   timestamptz NOT NULL DEFAULT now(),
+  last_at    timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS login_attempts_last_at_idx ON login_attempts (last_at);
+
 -- Cross-instance coordination for scheduled and on-demand syncs.
 --
 -- An in-process guard is not enough: every serverless instance has its own
