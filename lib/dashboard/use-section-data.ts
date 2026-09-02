@@ -81,6 +81,8 @@ const NEEDS: Record<Section, Array<keyof typeof LOADERS>> = {
   ga4: ["traffic"],
   insights: ["campaigns", "geo", "traffic", "news", "spikes"],
   health: ["connectors"],
+  // Fetches nothing: the screen performs work rather than reading data.
+  maintenance: [],
 };
 
 const LOADERS = {

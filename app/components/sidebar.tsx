@@ -4,7 +4,7 @@ import type { Section } from "@/lib/dashboard/types";
 const items: Array<[Section, string, string]> = [
   ["dashboard", "Overview", "▦"], ["spikes", "Why / Spikes", "⚡"], ["meta", "Meta Ads Center", "◎"], ["google", "Google Ads Center", "G"],
   ["traffic", "Traffic Center", "↗"], ["cvr", "CVR & Geography", "⌁"], ["shiprocket", "Shiprocket", "◇"],
-  ["ga4", "GA4 Realtime", "◉"], ["insights", "Insights", "✦"], ["health", "Data health", "⊙"],
+  ["ga4", "GA4 Realtime", "◉"], ["insights", "Insights", "✦"], ["health", "Data health", "⊙"], ["maintenance", "Maintenance", "⚒"],
 ];
 
 export function Sidebar({ active, onSelect, open, onClose }: { active: Section; onSelect: (section: Section) => void; open: boolean; onClose: () => void }) {
