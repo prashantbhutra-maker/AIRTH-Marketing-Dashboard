@@ -23,6 +23,7 @@ const SYNCS = {
   commerce: async () => (await import("../lib/sync/commerce.ts")).syncCommerce,
   analytics: async () => (await import("../lib/sync/analytics.ts")).syncAnalytics,
   ads: async () => (await import("../lib/sync/ads.ts")).syncAds,
+  "air-quality": async () => (await import("../lib/sync/air-quality.ts")).syncAirQuality,
 };
 
 if (!SYNCS[connector]) {

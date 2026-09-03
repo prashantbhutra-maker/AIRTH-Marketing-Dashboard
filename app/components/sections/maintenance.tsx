@@ -22,6 +22,7 @@ const CONNECTORS = [
   { id: "commerce", label: "Orders and revenue", note: "Shiprocket and Shopify" },
   { id: "analytics", label: "Sessions and geography", note: "GA4" },
   { id: "ads", label: "Ad spend", note: "Meta and Google" },
+  { id: "air-quality", label: "Air quality", note: "PM2.5 by city zone" },
 ] as const;
 
 /** Every month from `from` to `to`, as first/last day pairs. */

@@ -17,6 +17,7 @@ import { recordSync } from "@/lib/db/client";
 import { syncCommerce } from "@/lib/sync/commerce";
 import { syncAnalytics } from "@/lib/sync/analytics";
 import { syncAds } from "@/lib/sync/ads";
+import { syncAirQuality } from "@/lib/sync/air-quality";
 import { syncRealtime } from "@/lib/sync/analytics";
 import { claimSync, releaseSync } from "@/lib/sync/coordination";
 import { FRESHNESS_JOB } from "@/lib/sync/ensure-fresh";
@@ -84,6 +85,8 @@ export async function GET(request: NextRequest) {
   await Promise.all([
     step("analytics", () => syncAnalytics(startDate, endDate)),
     step("ads", () => syncAds(startDate, endDate)),
+    // Reanalysis revises recent readings, so the same trailing window applies.
+    step("air-quality", () => syncAirQuality(startDate, endDate)),
   ]);
   await step("realtime", () => syncRealtime());
 

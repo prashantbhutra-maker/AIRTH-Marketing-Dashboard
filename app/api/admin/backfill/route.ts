@@ -23,6 +23,7 @@ import { recordSync } from "@/lib/db/client";
 import { syncCommerce } from "@/lib/sync/commerce";
 import { syncAnalytics } from "@/lib/sync/analytics";
 import { syncAds } from "@/lib/sync/ads";
+import { syncAirQuality } from "@/lib/sync/air-quality";
 import { daysBetween, isValidDate } from "@/lib/dashboard/range";
 
 export const dynamic = "force-dynamic";
@@ -35,6 +36,7 @@ const CONNECTORS = {
   commerce: syncCommerce,
   analytics: syncAnalytics,
   ads: syncAds,
+  "air-quality": syncAirQuality,
 } as const;
 
 type Connector = keyof typeof CONNECTORS;

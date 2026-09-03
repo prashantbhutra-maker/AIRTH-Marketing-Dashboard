@@ -330,6 +330,33 @@ ALTER TABLE news_items ADD CONSTRAINT news_items_pkey PRIMARY KEY (story_key);
 -- Superseded by the primary key above, which ON CONFLICT (story_key) now uses.
 DROP INDEX IF EXISTS news_items_story_key_uniq;
 
+-- Daily air quality per zone.
+--
+-- The demand driver behind an air purifier business, and the one external
+-- signal worth collecting before any other: it is measured, free, historical,
+-- and city-level, which is more than can be said for weather or social.
+--
+-- Keyed by zone rather than city because air is measured over an area while
+-- orders arrive from a shipping district. lib/metrics/air-zones.ts maps one to
+-- the other and records where the model genuinely cannot tell two places apart.
+--
+-- Mean and peak are both kept. A day averaging 90 with a spike to 300 is not
+-- the same day as one flat at 90 — the mean is what people breathed, the peak
+-- is what they noticed and what the news reported.
+CREATE TABLE IF NOT EXISTS air_quality_daily (
+  date       date NOT NULL,
+  zone       text NOT NULL,
+  state      text NOT NULL DEFAULT '',
+  pm25_mean  numeric(7,2),
+  pm25_peak  numeric(7,2),
+  pm10_mean  numeric(7,2),
+  category   text,
+  synced_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (date, zone)
+);
+
+CREATE INDEX IF NOT EXISTS air_quality_daily_date_idx ON air_quality_daily (date);
+
 -- Failed sign-in attempts, counted on the server.
 --
 -- The count used to live only in a signed cookie in the visitor's own browser.
