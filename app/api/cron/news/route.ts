@@ -67,8 +67,18 @@ export async function GET(request: NextRequest) {
       // here rather than by hand so the fix travels with the deploy.
       await sql`DELETE FROM news_items WHERE relevance < ${MIN_RELEVANCE}`;
 
-      // Context older than a quarter is no longer useful for reading a movement.
-      await sql`DELETE FROM news_items WHERE published_at < now() - interval '90 days'`;
+      // Kept for years, not a quarter.
+      //
+      // Ninety days is right for "what was happening around this spike" and
+      // exactly wrong for the question worth asking: does coverage actually
+      // move sales? Answering that needs the same base-rate test used for air
+      // quality — how often sales rose on days with coverage against days
+      // without — and that needs enough of both to be worth quoting. At 90
+      // days the table held 154 rows over 54 distinct days, and the prune
+      // guaranteed it would never hold more.
+      //
+      // The cost of keeping it is nothing: roughly 600 rows a year.
+      await sql`DELETE FROM news_items WHERE published_at < now() - interval '3 years'`;
 
       const byTopic: Record<string, number> = {};
       for (const record of records) byTopic[record.topic] = (byTopic[record.topic] ?? 0) + 1;
