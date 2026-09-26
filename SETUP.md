@@ -20,19 +20,30 @@ That alone should end the timeouts. Everything below is migration.
 
 ---
 
-## Step 1 — Harden the password (5 minutes)
+## Step 1 — Set the password (5 minutes)
 
-Your password currently sits in `DASHBOARD_PASSWORD` in plaintext.
+Two supported ways. Set one or the other in Vercel → Settings → Environment
+Variables, as type **Secret**. If both exist, the hash wins.
+
+**`DASHBOARD_PASSWORD`** — the password itself. Change it by editing the
+variable and redeploying. Marked Secret, Vercel hides the value once saved.
+
+**`DASHBOARD_PASSWORD_HASH`** — stricter. Generate it with:
 
 ```bash
-npm run hash-password
+npm run hash-password | pbcopy
 ```
 
-Paste the output as `DASHBOARD_PASSWORD_HASH` in Vercel → Settings →
-Environment Variables, then **delete `DASHBOARD_PASSWORD`**. Redeploy.
+It cannot be turned back into the password, so anyone who reaches the
+environment learns nothing reusable. The cost is that changing the password
+means running the command again rather than typing the new one.
 
-The hash takes precedence while both exist, so this is safe to do before
-deleting the old one.
+Pick by how the password is treated elsewhere: if it is unique to this
+dashboard, the plain variable is a reasonable choice and far easier to rotate.
+If it is shared with anything else, use the hash — and better, stop sharing it.
+
+To switch from the hash back to the plain variable, delete
+`DASHBOARD_PASSWORD_HASH` and redeploy.
 
 Also set a strong `SESSION_SECRET` if you have not:
 

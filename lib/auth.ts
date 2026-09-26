@@ -125,8 +125,11 @@ function verifyHashed(candidate: string, stored: string): boolean {
 /**
  * Verifies a submitted password.
  *
- * Prefers the scrypt hash. Falls back to the plaintext variable only when no
- * hash is configured, so setting DASHBOARD_PASSWORD_HASH is what retires it.
+ * Prefers the scrypt hash, and falls back to the plaintext variable when no
+ * hash is set. Both are supported paths, not a migration: the hash cannot be
+ * turned back into a password, while the plaintext variable can be changed by
+ * editing it in Vercel and redeploying. Setting the hash is therefore what
+ * switches the method, and removing it switches back.
  */
 export function isValidPassword(candidate: string) {
   const hashed = process.env.DASHBOARD_PASSWORD_HASH;
