@@ -24,6 +24,7 @@ import { AdsCenter } from "./components/sections/ads-center";
 import { Traffic } from "./components/sections/traffic";
 import { Conversion } from "./components/sections/conversion";
 import { Shiprocket } from "./components/sections/shiprocket";
+import { OrderGeography } from "./components/sections/order-geography";
 import { GA4 } from "./components/sections/ga4";
 import { Insights } from "./components/sections/insights";
 import { SpikesScreen } from "./components/sections/spikes-screen";
@@ -37,6 +38,7 @@ const TITLES: Record<Section, string> = {
   google: "Google Ads Center",
   traffic: "Traffic Center",
   cvr: "Conversion Center",
+  orderGeo: "Order Geography",
   shiprocket: "Shiprocket & checkout",
   ga4: "GA4 Intelligence",
   insights: "Insights & actions",
@@ -92,7 +94,7 @@ export default function DashboardClient() {
   // A custom range reaching further back than the loaded history widens it once,
   // rather than every screen paying for two years of rows it will never show.
   // In an effect, not during render — ensureHistoryFrom sets state.
-  const earliestNeeded = compareStart || start;
+  const earliestNeeded = preset === "all" ? (payload.availableRange?.from || compareStart || start) : (compareStart || start);
   useEffect(() => {
     if (earliestNeeded) ensureHistoryFrom(earliestNeeded);
   }, [earliestNeeded, ensureHistoryFrom]);
@@ -155,7 +157,7 @@ export default function DashboardClient() {
       {status === "error" && <div className="notice error"><strong>Last refresh failed.</strong> {payload.error}</div>}
       {!range.rows.length && status !== "loading" && section !== "health" && section !== "maintenance"
         ? <Empty />
-        : <SectionView section={section} rows={range.rows} previousRows={range.priorRows} current={current} previous={previous} payload={payload} detail={detail} recommendations={recommendations} />}
+        : <SectionView section={section} rows={range.rows} previousRows={range.priorRows} current={current} previous={previous} payload={payload} detail={detail} recommendations={recommendations} start={range.start} end={range.end} />}
     </main>
   </div>;
 }
@@ -169,6 +171,8 @@ function SectionView({
   payload,
   detail,
   recommendations,
+  start,
+  end,
 }: {
   section: Section;
   rows: Day[];
@@ -178,12 +182,15 @@ function SectionView({
   payload: ReturnType<typeof useDashboardData>["payload"];
   detail: ReturnType<typeof useSectionData>;
   recommendations: ReturnType<typeof buildRecommendations>;
+  start: string;
+  end: string;
 }) {
   if (section === "dashboard") return <Overview rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
   if (section === "spikes") return <SpikesScreen rows={rows} current={current} previous={previous} spikes={detail.spikes} spikesChecked={detail.spikesChecked} />;
   if (section === "meta" || section === "google") return <AdsCenter type={section} rows={rows} previousRows={previousRows} campaigns={detail.campaigns.filter((campaign) => campaign.platform === section)} campaignsAvailable={detail.campaignsAvailable} searchTerms={detail.searchTerms} wastedTerms={detail.wastedTerms} wastedTermSpend={detail.wastedTermSpend} />;
   if (section === "traffic") return <Traffic rows={rows} previous={previous} channels={detail.traffic} shifts={detail.trafficShifts} channelsAvailable={detail.trafficAvailable} />;
   if (section === "cvr") return <Conversion rows={rows} current={current} previous={previous} cities={detail.cities} states={detail.states} geoAvailable={detail.geoAvailable} />;
+  if (section === "orderGeo") return <OrderGeography start={start} end={end} />;
   if (section === "shiprocket") return <Shiprocket rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
   if (section === "ga4") return <GA4 realtime={payload.realtime?.ga4} rows={rows} days={detail.trafficDays} channels={detail.trafficChannels} trend={detail.trafficTrend} />;
   if (section === "maintenance") return <Maintenance />;
