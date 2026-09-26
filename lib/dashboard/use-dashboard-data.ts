@@ -24,7 +24,7 @@ import type { Day, Payload, Realtime, SourceStatus } from "./types";
 // At ~2KB a poll this is cheap; the old cost was the 234KB payload, not the cadence.
 const REALTIME_POLL_MS = 10_000;
 const INITIAL_DAYS = 400;
-const MAX_DAYS = 1095;
+const MAX_DAYS = 3650;
 
 export type ConnectionStatus = "loading" | "live" | "error";
 

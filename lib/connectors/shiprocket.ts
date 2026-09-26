@@ -120,6 +120,9 @@ type ShiprocketOrder = {
   payment_method?: string;
   customer_state?: string;
   customer_city?: string;
+  customer_pincode?: string | number;
+  shipping_pincode?: string | number;
+  billing_pincode?: string | number;
 };
 
 type OrdersResponse = { data?: ShiprocketOrder[]; meta?: { pagination?: { total_pages?: number } } };
@@ -196,6 +199,7 @@ export type NormalisedShiprocketOrder = {
   returned: boolean;
   state: string;
   city: string;
+  pincode: string;
 };
 
 /**
@@ -257,6 +261,10 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
         returned: /^(rto|return)/i.test(status),
         state: String(order.customer_state ?? "").trim(),
         city: String(order.customer_city ?? "").trim(),
+        // Shiprocket has used customer_pincode on the orders endpoint; the
+        // fallbacks keep historical/imported orders usable when an account
+        // exposes the shipping or billing variant instead.
+        pincode: String(order.customer_pincode ?? order.shipping_pincode ?? order.billing_pincode ?? "").trim(),
       });
     }
 

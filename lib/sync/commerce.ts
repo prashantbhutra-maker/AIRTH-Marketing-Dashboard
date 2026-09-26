@@ -191,6 +191,55 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
     });
   }
 
+  // ----------------------------------------------- Shiprocket order geography
+  // Separate from geo_daily: this powers the State -> City -> Pincode explorer
+  // and deliberately keeps cancelled/RTO demand visible without mixing it into
+  // official net sales. No customer name, phone, email, or street address is stored.
+  if (shiprocketOrders.length > 0) {
+    const byOrderPlace = new Map<string, {
+      date: string; state: string; city: string; pincode: string;
+      orders: number; revenue: number; cancelled: number; cancelledRevenue: number;
+      returned: number; returnedRevenue: number;
+    }>();
+
+    for (const order of shiprocketOrders) {
+      const state = canonicalState(order.state);
+      const city = canonicalCity(order.city);
+      const pincode = String(order.pincode ?? "").replace(/\D/g, "").slice(0, 6);
+      const placeKey = `${order.date}|${state}|${city}|${pincode}`;
+      const entry = byOrderPlace.get(placeKey) ?? {
+        date: order.date, state, city, pincode, orders: 0, revenue: 0,
+        cancelled: 0, cancelledRevenue: 0, returned: 0, returnedRevenue: 0,
+      };
+
+      if (order.cancelled) {
+        entry.cancelled += 1;
+        entry.cancelledRevenue += order.revenue;
+      } else {
+        entry.orders += 1;
+        entry.revenue += order.revenue;
+      }
+      if (order.returned) {
+        entry.returned += 1;
+        entry.returnedRevenue += order.revenue;
+      }
+      byOrderPlace.set(placeKey, entry);
+    }
+
+    rowsWritten += await upsert(sql, {
+      table: "order_geo_daily",
+      columns: [
+        "date", "state", "city", "pincode", "orders", "revenue",
+        "cancelled", "cancelled_revenue", "returned", "returned_revenue",
+      ],
+      conflict: ["date", "state", "city", "pincode"],
+      rows: [...byOrderPlace.values()].map((entry) => [
+        entry.date, entry.state, entry.city, entry.pincode, entry.orders, entry.revenue,
+        entry.cancelled, entry.cancelledRevenue, entry.returned, entry.returnedRevenue,
+      ]),
+    });
+  }
+
   // ------------------------------------------------------- traffic orders
   // Same pattern: orders and revenue by source/medium here, sessions from GA4.
   if (shopifyOrders.length > 0) {

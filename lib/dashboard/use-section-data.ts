@@ -77,6 +77,7 @@ const NEEDS: Record<Section, Array<keyof typeof LOADERS>> = {
   google: ["campaigns", "searchTerms"],
   traffic: ["traffic"],
   cvr: ["geo"],
+  orderGeo: [],
   shiprocket: [],
   ga4: ["traffic"],
   insights: ["campaigns", "geo", "traffic", "news", "spikes"],

@@ -63,6 +63,28 @@ CREATE TABLE IF NOT EXISTS geo_daily (
 
 CREATE INDEX IF NOT EXISTS geo_daily_date_idx ON geo_daily (date DESC);
 
+-- Shiprocket-only order geography. Kept separate from geo_daily because this
+-- dataset drills down to pincode and tracks cancelled/RTO demand, while
+-- geo_daily is a GA4 + commerce conversion join at state/city level.
+CREATE TABLE IF NOT EXISTS order_geo_daily (
+  date                date          NOT NULL,
+  state               text          NOT NULL DEFAULT '',
+  city                text          NOT NULL DEFAULT '',
+  pincode             text          NOT NULL DEFAULT '',
+  orders              integer       NOT NULL DEFAULT 0,
+  revenue             numeric(14,2) NOT NULL DEFAULT 0,
+  cancelled           integer       NOT NULL DEFAULT 0,
+  cancelled_revenue   numeric(14,2) NOT NULL DEFAULT 0,
+  returned            integer       NOT NULL DEFAULT 0,
+  returned_revenue    numeric(14,2) NOT NULL DEFAULT 0,
+  synced_at           timestamptz   NOT NULL DEFAULT now(),
+  PRIMARY KEY (date, state, city, pincode)
+);
+
+CREATE INDEX IF NOT EXISTS order_geo_daily_date_idx ON order_geo_daily (date DESC);
+CREATE INDEX IF NOT EXISTS order_geo_daily_state_city_idx ON order_geo_daily (state, city, date DESC);
+CREATE INDEX IF NOT EXISTS order_geo_daily_pincode_idx ON order_geo_daily (pincode, date DESC);
+
 -- Answers "which ads are working" and "where are we losing money".
 CREATE TABLE IF NOT EXISTS campaign_daily (
   date              date        NOT NULL,

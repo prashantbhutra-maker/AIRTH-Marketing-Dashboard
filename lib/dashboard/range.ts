@@ -81,6 +81,10 @@ export const PRESETS: PresetSpec[] = [
   { id: "7d", label: "7D", days: 7 },
   { id: "14d", label: "14D", days: 14 },
   { id: "30d", label: "30D", days: 30 },
+  { id: "90d", label: "90D", days: 90 },
+  { id: "month", label: "This Month", days: 0 },
+  { id: "year", label: "This Year", days: 0 },
+  { id: "all", label: "All Time", days: 0 },
 ];
 
 export type AvailableRange = { first: string; last: string } | null;
@@ -162,6 +166,15 @@ export function resolveRange(request: RangeRequest): ResolvedRange {
       [start, end] = [end, start];
       notices.push("Start and end dates were swapped.");
     }
+  } else if (preset === "month") {
+    end = dataEnd;
+    start = `${dataEnd.slice(0, 7)}-01`;
+  } else if (preset === "year") {
+    end = dataEnd;
+    start = `${dataEnd.slice(0, 4)}-01-01`;
+  } else if (preset === "all") {
+    start = dataStart;
+    end = dataEnd;
   } else {
     const spec = PRESETS.find((item) => item.id === preset) ?? PRESETS[2];
     // Presets anchor to the newest data, not to today. If a sync is a day

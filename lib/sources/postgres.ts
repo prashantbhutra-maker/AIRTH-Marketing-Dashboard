@@ -17,6 +17,7 @@ import type {
   SourceStatus,
   TrafficRow,
 } from "@/lib/dashboard/types";
+import type { OrderGeoRow } from "@/lib/metrics/order-geography";
 
 const num = (value: unknown) => Number(value) || 0;
 
@@ -210,5 +211,24 @@ export async function news(limit: number): Promise<NewsItem[]> {
     relevance: Number(row.relevance) || 0,
     coverage: Number(row.coverage) || 1,
     publishedAt: row.published_at ? new Date(row.published_at as string).toISOString() : null,
+  }));
+}
+
+/** Shiprocket-only State -> City -> Pincode order geography. */
+export async function orderGeography(start: string, end: string): Promise<OrderGeoRow[]> {
+  const sql = getSql();
+  if (!sql) return [];
+  const rows = await sql`
+    SELECT date, state, city, pincode, orders, revenue,
+           cancelled, cancelled_revenue, returned, returned_revenue
+    FROM order_geo_daily
+    WHERE date BETWEEN ${start}::date AND ${end}::date
+    ORDER BY date ASC
+  `;
+  return rows.map((row) => ({
+    date: dateKey(row.date), state: String(row.state ?? ""), city: String(row.city ?? ""),
+    pincode: String(row.pincode ?? ""), orders: num(row.orders), revenue: num(row.revenue),
+    cancelled: num(row.cancelled), cancelledRevenue: num(row.cancelled_revenue),
+    returned: num(row.returned), returnedRevenue: num(row.returned_revenue),
   }));
 }
