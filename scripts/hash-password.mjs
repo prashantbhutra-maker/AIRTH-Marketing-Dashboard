@@ -24,15 +24,23 @@ function hashPassword(password) {
 }
 
 /** Prompts for a line of input without echoing the characters. */
+/**
+ * Prompts go to stderr, not stdout.
+ *
+ * So that `npm run hash-password | pbcopy` still shows the prompts while only
+ * the hash travels down the pipe. Writing them to stdout meant the one command
+ * worth giving someone — generate it and put it straight on the clipboard —
+ * left them typing a password at an invisible prompt.
+ */
 function askHidden(question) {
   return new Promise((resolve, reject) => {
-    const { stdin, stdout } = process;
+    const { stdin, stderr } = process;
     if (!stdin.isTTY) {
       reject(new Error("This script needs an interactive terminal."));
       return;
     }
 
-    stdout.write(question);
+    stderr.write(question);
     stdin.setRawMode(true);
     stdin.resume();
     stdin.setEncoding("utf8");
@@ -46,12 +54,12 @@ function askHidden(question) {
             stdin.setRawMode(false);
             stdin.pause();
             stdin.removeListener("data", onData);
-            stdout.write("\n");
+            stderr.write("\n");
             resolve(value);
             return;
           case "\u0003": // Ctrl-C
             stdin.setRawMode(false);
-            stdout.write("\n");
+            stderr.write("\n");
             process.exit(130);
             return;
           case "\u007f": // Backspace
@@ -84,6 +92,11 @@ if (password !== confirmation) {
   process.exit(1);
 }
 
-console.log("\nAdd this to Vercel -> Settings -> Environment Variables:\n");
-console.log(`DASHBOARD_PASSWORD_HASH=${hashPassword(password)}\n`);
-console.log("Then delete the old DASHBOARD_PASSWORD variable. The hash wins while both are set.\n");
+// Guidance on stderr, the value alone on stdout — so piping to the clipboard
+// copies exactly what belongs in Vercel's Value box and nothing else.
+console.error("\nPaste this into Vercel -> Settings -> Environment Variables");
+console.error("Key:   DASHBOARD_PASSWORD_HASH");
+console.error("Value: the line below\n");
+console.log(hashPassword(password));
+console.error("\nRedeploy, confirm you can sign in, then delete DASHBOARD_PASSWORD.");
+console.error("The hash takes precedence while both are set.\n");
