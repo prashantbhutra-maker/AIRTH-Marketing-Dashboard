@@ -181,7 +181,7 @@ export function detectSpikes(rows: Day[], options: DetectOptions = {}): Spike[] 
 // ---------------------------------------------------------------------------
 
 export type Factor = {
-  kind: "volume" | "conversion" | "basket" | "geography" | "channel" | "campaign" | "calendar" | "context" | "season";
+  kind: "volume" | "conversion" | "basket" | "geography" | "channel" | "campaign" | "calendar" | "context" | "season" | "air-quality";
   label: string;
   detail: string;
   /** Rupees of the movement this accounts for. Null when not quantifiable. */

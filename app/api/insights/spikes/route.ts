@@ -16,6 +16,7 @@ import { requireSession, failure } from "@/lib/api/guard";
 import { getDaily, getGeo, getCampaigns, getNews } from "@/lib/sources";
 import { detectSpikes, explainSpike, type Spike } from "@/lib/insights/spikes";
 import { summariseCampaigns } from "@/lib/metrics/campaigns";
+import { aqiEffectByZone, aqiEvidenceFor, strengthOf } from "@/lib/insights/external-signals";
 import type { Day } from "@/lib/dashboard/types";
 
 export const dynamic = "force-dynamic";
@@ -92,11 +93,26 @@ export async function GET(request: NextRequest) {
     const spanStart = dates[0];
     const spanEnd = dates.at(-1)!;
 
-    const [geo, campaignRows, news] = await Promise.all([
+    const [geo, campaignRows, news, aqiEffects] = await Promise.all([
       getGeo(spanStart, spanEnd).catch(() => []),
       getCampaigns(spanStart, spanEnd).catch(() => []),
       getNews(60).catch(() => []),
+      // Measured once for the request, not per spike: the relationship is
+      // drawn from two years and does not change between rows.
+      aqiEffectByZone().catch(() => new Map()),
     ]);
+
+    // Air quality is attached only where a zone's own history shows orders
+    // responding to it. Everywhere else an unusual reading is just weather,
+    // and putting it beside a good day would invite a conclusion the data
+    // does not support.
+    const aqiByDate = new Map(
+      await Promise.all(
+        [...new Set(spikes.map((spike) => spike.date))].map(async (date) =>
+          [date, await aqiEvidenceFor(date, aqiEffects).catch(() => [])] as const,
+        ),
+      ),
+    );
 
     const byDate = new Map(rows.map((row) => [row.date, row]));
 
@@ -104,7 +120,8 @@ export async function GET(request: NextRequest) {
       const day = byDate.get(spike.date)!;
       const baseline = typicalDay(rows, spike);
 
-      return explainSpike(spike, {
+      const evidence = aqiByDate.get(spike.date) ?? [];
+      const explained = explainSpike(spike, {
         day,
         baseline,
         geoOnDay: geo.filter((row) => row.date === spike.date),
@@ -115,6 +132,27 @@ export async function GET(request: NextRequest) {
         ),
         news,
       });
+
+      return {
+        ...explained,
+        factors: [
+          ...explained.factors,
+          ...evidence.slice(0, 3).map((item) => ({
+            kind: "air-quality" as const,
+            label: `${item.zone} air was ${item.versusNormal.toFixed(1)}x its normal for the month`,
+            detail:
+              `PM2.5 averaged ${Math.round(item.pm25)} µg/m³${item.category ? ` (${item.category})` : ""}, against a ` +
+              `typical ${Math.round(item.pm25 / item.versusNormal)} for this time of year. ` +
+              `On days when this zone's air is worse than its monthly median, orders beat their own median ` +
+              `${item.effect ? `${item.effect.gapPoints.toFixed(0)} points more often` : "no more often"} than on cleaner days ` +
+              `(${item.effect?.observations ?? 0} days compared) — ${strengthOf(item.effect)}. ` +
+              "Shown because it coincided and because this zone has a measured response; not because it caused the movement.",
+            contribution: null,
+            share: null,
+            actionable: false,
+          })),
+        ],
+      };
     });
 
     return NextResponse.json(
