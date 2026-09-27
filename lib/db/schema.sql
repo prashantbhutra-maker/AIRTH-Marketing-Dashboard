@@ -352,6 +352,26 @@ ALTER TABLE news_items ADD CONSTRAINT news_items_pkey PRIMARY KEY (story_key);
 -- Superseded by the primary key above, which ON CONFLICT (story_key) now uses.
 DROP INDEX IF EXISTS news_items_story_key_uniq;
 
+-- Consecutive authentication failures per connector.
+--
+-- A circuit breaker, because the alternative has now happened: Shiprocket
+-- stopped accepting its password on 4 September and every path that wanted
+-- data kept asking — twenty-three nightly runs, twenty-six manual backfills,
+-- and a fresh login on every dashboard visit where the data was half an hour
+-- stale. Shiprocket blocks an account after a handful of failed logins, so the
+-- retries did not just fail; they kept the account locked and made the
+-- password look wrong when it was not.
+--
+-- Backing off is not enough on its own. The point is to stop entirely after a
+-- few failures and wait for a person, because nothing an automated retry can
+-- do will fix a credential.
+CREATE TABLE IF NOT EXISTS connector_auth_failures (
+  platform    text        PRIMARY KEY,
+  failures    integer     NOT NULL DEFAULT 0,
+  last_error  text,
+  last_at     timestamptz NOT NULL DEFAULT now()
+);
+
 -- Daily air quality per zone.
 --
 -- The demand driver behind an air purifier business, and the one external

@@ -59,6 +59,69 @@ async function tokenToStore(token: string, expiresAt: Date): Promise<void> {
 }
 
 /**
+ * How many consecutive failed logins before this connector stops trying.
+ *
+ * Three, because nothing an automated retry can do will fix a wrong password —
+ * and because Shiprocket blocks the account after a handful, so a fourth
+ * attempt does not just fail, it extends the block and makes a correct password
+ * look wrong.
+ */
+const MAX_AUTH_FAILURES = 3;
+
+/** Escalating wait before the breaker allows another attempt. */
+const COOLDOWN_MINUTES = [30, 120, 360, 1440];
+
+type AuthState = { failures: number; lastError: string | null; minutesSince: number };
+
+async function authState(): Promise<AuthState | null> {
+  const sql = getSql();
+  if (!sql) return null;
+  try {
+    const rows = await sql`
+      SELECT failures, last_error,
+             EXTRACT(EPOCH FROM (now() - last_at)) / 60 AS minutes_since
+      FROM connector_auth_failures WHERE platform = 'shiprocket'`;
+    if (!rows.length) return null;
+    const row = rows[0] as { failures: number; last_error: string | null; minutes_since: number };
+    return {
+      failures: Number(row.failures) || 0,
+      lastError: row.last_error,
+      minutesSince: Number(row.minutes_since) || 0,
+    };
+  } catch {
+    // A not-yet-migrated database must not stop a sync that would otherwise work.
+    return null;
+  }
+}
+
+async function recordAuthFailure(message: string): Promise<void> {
+  const sql = getSql();
+  if (!sql) return;
+  try {
+    await sql`
+      INSERT INTO connector_auth_failures (platform, failures, last_error, last_at)
+      VALUES ('shiprocket', 1, ${message.slice(0, 300)}, now())
+      ON CONFLICT (platform) DO UPDATE SET
+        failures = connector_auth_failures.failures + 1,
+        last_error = EXCLUDED.last_error,
+        last_at = now()`;
+  } catch {
+    // Nothing to do; the attempt already failed.
+  }
+}
+
+/** Called after a successful login. The credential works, so the count is void. */
+async function clearAuthFailures(): Promise<void> {
+  const sql = getSql();
+  if (!sql) return;
+  try {
+    await sql`DELETE FROM connector_auth_failures WHERE platform = 'shiprocket'`;
+  } catch {
+    // Harmless: the next success clears it.
+  }
+}
+
+/**
  * Returns a usable bearer token, logging in only when there is genuinely no
  * valid one to reuse.
  *
@@ -78,7 +141,29 @@ async function login(force = false): Promise<string> {
     }
   }
 
-  const body = await requestJson<{ token?: string; message?: string }>({
+  // The breaker, checked before the request rather than after it. Past the
+  // threshold no attempt is made at all — asking again is what keeps the
+  // account locked, and a locked account reports a correct password as wrong.
+  const state = await authState();
+  if (state && state.failures >= MAX_AUTH_FAILURES) {
+    const wait = COOLDOWN_MINUTES[
+      Math.min(state.failures - MAX_AUTH_FAILURES, COOLDOWN_MINUTES.length - 1)
+    ];
+    if (state.minutesSince < wait) {
+      const remaining = Math.ceil(wait - state.minutesSince);
+      throw new Error(
+        `Shiprocket sign-in is paused after ${state.failures} consecutive failures. ` +
+          `Not retrying for another ${remaining} minute${remaining === 1 ? "" : "s"}, because further ` +
+          "attempts extend the block rather than resolving it. " +
+          `Last error: ${state.lastError ?? "unknown"}. ` +
+          "Fix the credentials in Vercel, then run a commerce backfill from Maintenance to clear the pause.",
+      );
+    }
+  }
+
+  let body: { token?: string; message?: string };
+  try {
+    body = await requestJson<{ token?: string; message?: string }>({
     platform: "shiprocket",
     url: `${BASE}/auth/login`,
     method: "POST",
@@ -90,10 +175,16 @@ async function login(force = false): Promise<string> {
     // Never retry a login. A wrong password retried is what gets the account
     // blocked, and the block message reads like a credential problem.
     attempts: 1,
-  });
+    });
+  } catch (error) {
+    // A rejected login counts, whether it came back as 400, 401 or 403.
+    await recordAuthFailure(error instanceof Error ? error.message : "login request failed");
+    throw error;
+  }
 
   if (!body.token) {
     const message = body.message || "no token returned";
+    await recordAuthFailure(message);
     if (/blocked/i.test(message)) {
       throw new Error(
         `Shiprocket has temporarily blocked this account: ${message} ` +
@@ -108,6 +199,7 @@ async function login(force = false): Promise<string> {
   const expiresAt = new Date(Date.now() + 9 * 24 * 3600 * 1000);
   store.__airthShiprocketToken = { token: body.token, expiresAt: expiresAt.getTime() };
   await tokenToStore(body.token, expiresAt);
+  await clearAuthFailures();
   return body.token;
 }
 
