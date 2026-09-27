@@ -129,3 +129,48 @@ export async function latestSyncRuns(): Promise<SyncStatus[]> {
     ageHours: row.age_hours === null ? null : Number(row.age_hours),
   }));
 }
+
+/**
+ * When each source last actually delivered data.
+ *
+ * Credentials being present and well-formed is not the same as a connector
+ * working, and the difference is not academic: Shiprocket's password stopped
+ * being accepted on 4 September and the dashboard reported it as Connected for
+ * twenty-three days, because the key was still there and still looked like a
+ * key. Revenue quietly came from Shopify the whole time.
+ *
+ * Measured at the point data lands rather than from sync_runs, because a run
+ * that succeeds while one of its sources failed still writes a successful row.
+ * A table whose newest write is three weeks old is not open to interpretation.
+ *
+ * Fastrr is absent on purpose. It is webhook-driven, so silence means no
+ * checkouts, which on a quiet evening is the truth and not a fault.
+ */
+export type PlatformDelivery = { platform: string; lastAt: string | null; ageHours: number | null };
+
+export async function lastDeliveryByPlatform(): Promise<PlatformDelivery[]> {
+  const sql = getSql();
+  if (!sql) return [];
+  try {
+    const rows = await sql`
+      SELECT 'shiprocket' AS platform, MAX(synced_at) AS last_at FROM commerce_daily WHERE source = 'shiprocket'
+      UNION ALL SELECT 'shopify',      MAX(synced_at) FROM commerce_daily WHERE source = 'shopify'
+      UNION ALL SELECT 'ga4',          MAX(synced_at) FROM sessions_daily
+      UNION ALL SELECT 'meta',         MAX(synced_at) FROM platform_daily WHERE platform = 'meta'
+      UNION ALL SELECT 'google-ads',   MAX(synced_at) FROM platform_daily WHERE platform = 'google'
+    `;
+    const now = Date.now();
+    return rows.map((row) => {
+      const lastAt = row.last_at ? new Date(row.last_at as string) : null;
+      return {
+        platform: String(row.platform),
+        lastAt: lastAt ? lastAt.toISOString() : null,
+        ageHours: lastAt ? (now - lastAt.getTime()) / 3_600_000 : null,
+      };
+    });
+  } catch {
+    // Without this the screen simply falls back to reporting configuration,
+    // which is what it did before. Better than refusing to render.
+    return [];
+  }
+}

@@ -15,6 +15,7 @@
 import { NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { connectorHealth } from "@/lib/config/credentials";
+import { lastDeliveryByPlatform } from "@/lib/db/client";
 
 export const dynamic = "force-dynamic";
 
@@ -23,8 +24,30 @@ export async function GET() {
   if (denied) return denied;
 
   try {
+    // A source is only reporting if its data is arriving. Configuration alone
+    // said Shiprocket was Connected for the three weeks it was rejecting every
+    // login, which is worse than saying nothing.
+    const STALE_HOURS = 36;
+    const delivery = new Map((await lastDeliveryByPlatform()).map((row) => [row.platform, row]));
+
+    const connectors = connectorHealth().map((item) => {
+      const seen = delivery.get(item.platform);
+      const ageHours = seen?.ageHours ?? null;
+      return {
+        ...item,
+        // Whether this source's delivery is measured at all. Fastrr is not:
+        // it is webhook-driven, so silence means no checkouts, which on a quiet
+        // evening is the truth. Reporting that as "never delivered" would turn
+        // an ordinary night into an alarm.
+        tracked: delivery.has(item.platform),
+        ageHours,
+        // Configured, credentials well-formed, and nothing arriving anyway.
+        silent: item.connected && ageHours !== null && ageHours > STALE_HOURS,
+      };
+    });
+
     return NextResponse.json(
-      { ok: true, connectors: connectorHealth() },
+      { ok: true, connectors },
       { headers: { "Cache-Control": "private, no-store" } },
     );
   } catch (error) {

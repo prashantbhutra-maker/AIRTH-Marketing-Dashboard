@@ -198,6 +198,12 @@ export type ConnectorHealthView = {
   label: string;
   connected: boolean;
   unconfigured: boolean;
+  /** Whether delivery is measured for this source at all. */
+  tracked: boolean;
+  /** Hours since this source last delivered data. Null when it never has. */
+  ageHours: number | null;
+  /** Configured and well-formed, but nothing is arriving. */
+  silent: boolean;
 };
 
 /** The most recent run of one connector, scheduled or on demand. */

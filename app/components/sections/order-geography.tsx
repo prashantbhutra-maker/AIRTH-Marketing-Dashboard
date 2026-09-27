@@ -16,24 +16,39 @@ const EMPTY: Payload = { available: false, totals: { orders: 0, revenue: 0, aov:
 
 export function OrderGeography({ start, end }: { start: string; end: string }) {
   const [rank, setRank] = useState<OrderGeoRank>("orders");
-  const [data, setData] = useState<Payload>(EMPTY);
-  const [loading, setLoading] = useState(false);
   const [state, setState] = useState("");
   const [city, setCity] = useState("");
+
+  // The answer is stored with the question it answers. Loading is then derived
+  // rather than tracked, which removes a second setState and — more usefully —
+  // makes it impossible to show one date range's numbers under another's
+  // heading while a new request is in flight.
+  const requestKey = `${start}|${end}|${rank}`;
+  const [result, setResult] = useState<{ key: string; data: Payload }>({ key: "", data: EMPTY });
+  const answered = result.key === requestKey;
+  const data = answered ? result.data : EMPTY;
+  const loading = Boolean(start && end) && !answered;
 
   useEffect(() => {
     if (!start || !end) return;
     let cancelled = false;
-    setLoading(true);
     fetch(`/api/metrics/order-geography?${new URLSearchParams({ start, end, rank })}`, { cache: "no-store" })
       .then((response) => response.json())
-      .then((body) => { if (!cancelled) setData(body.available ? body : EMPTY); })
-      .catch(() => { if (!cancelled) setData(EMPTY); })
-      .finally(() => { if (!cancelled) setLoading(false); });
+      .then((body) => { if (!cancelled) setResult({ key: requestKey, data: body.available ? body : EMPTY }); })
+      .catch(() => { if (!cancelled) setResult({ key: requestKey, data: EMPTY }); });
     return () => { cancelled = true; };
-  }, [start, end, rank]);
+  }, [start, end, rank, requestKey]);
 
-  useEffect(() => { setState(""); setCity(""); }, [start, end]);
+  // Clearing the drill-down when the dates change, adjusted during render
+  // rather than in an effect: an effect would paint the old state's cities
+  // under the new range first, then blank them on a second pass.
+  const range = `${start}|${end}`;
+  const [seenRange, setSeenRange] = useState(range);
+  if (seenRange !== range) {
+    setSeenRange(range);
+    setState("");
+    setCity("");
+  }
   const cities = useMemo(() => data.cities.filter((item) => !state || item.state === state), [data.cities, state]);
   const pincodes = useMemo(() => data.pincodes.filter((item) => (!state || item.state === state) && (!city || item.city === city)), [data.pincodes, state, city]);
   const places = useMemo(() => ({ states: new Set(data.states.map(x => x.state).filter(Boolean)).size, cities: new Set(data.cities.map(x => `${x.state}|${x.city}`).filter(Boolean)).size, pincodes: new Set(data.pincodes.map(x => x.pincode).filter(Boolean)).size }), [data]);

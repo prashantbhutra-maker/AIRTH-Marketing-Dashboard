@@ -18,6 +18,14 @@ export type CommerceSyncResult = {
   shiprocketOrders: number;
   shopifyOrders: number;
   warnings: string[];
+  /**
+   * The designated source of truth did not answer.
+   *
+   * The sync still succeeds — Shopify keeps the dashboard populated, which is
+   * the right behaviour — but the run is degraded and must not be recorded as
+   * a clean success.
+   */
+  officialFailed: boolean;
 };
 
 /**
@@ -68,6 +76,14 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   if (shiprocketResult.status === "rejected") {
     warnings.push(`Shiprocket: ${shiprocketResult.reason}`);
   }
+  // Recorded apart from the warning list. Shiprocket is the designated source
+  // of truth for orders and revenue, so it failing is not the same kind of
+  // event as a secondary source hiccuping — the caller needs to be able to
+  // tell them apart, and until now it could not. Shiprocket's password stopped
+  // being accepted on 4 September, every nightly run went on reporting success
+  // because Shopify still answered, and the substitution ran for three weeks
+  // with nothing anywhere saying so.
+  const officialFailed = shiprocketResult.status === "rejected";
 
   const shopifyOrders = shopifyResult.status === "fulfilled" ? shopifyResult.value : [];
   if (shopifyResult.status === "rejected") {
@@ -281,6 +297,7 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
     shiprocketOrders: shiprocketOrders.length,
     shopifyOrders: shopifyOrders.length,
     warnings,
+    officialFailed,
   };
 }
 

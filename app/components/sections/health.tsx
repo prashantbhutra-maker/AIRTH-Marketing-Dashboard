@@ -14,8 +14,19 @@
 import type { ConnectorHealthView } from "@/lib/dashboard/types";
 import { Panel } from "../ui";
 
+/** "3 days ago", "7 hours ago" — enough to judge, not a timestamp to decode. */
+function lastSeen(ageHours: number | null): string {
+  if (ageHours === null) return "never delivered";
+  if (ageHours < 2) return "reporting";
+  if (ageHours < 48) return `last data ${Math.round(ageHours)} hours ago`;
+  return `last data ${Math.round(ageHours / 24)} days ago`;
+}
+
 export function Health({ connectors = [] }: { connectors?: ConnectorHealthView[] }) {
   const down = connectors.filter((item) => !item.connected).length;
+  // Counted apart from `down`: a silent source looks configured and is not
+  // working, which is the failure that hides.
+  const silent = connectors.filter((item) => item.silent).length;
 
   return <div className="page-stack">
     <Panel
@@ -23,21 +34,27 @@ export function Health({ connectors = [] }: { connectors?: ConnectorHealthView[]
       subtitle={
         connectors.length === 0
           ? "Checking"
-          : down === 0
-            ? "All sources are connected"
-            : `${down} of ${connectors.length} not connected`
+          : silent > 0
+            ? `${silent} configured but not delivering data`
+            : down === 0
+              ? "All sources are connected and reporting"
+              : `${down} of ${connectors.length} not connected`
       }
     >
       <div className="health-list">
         {connectors.map((item) => <div key={item.platform}>
-          <i className={item.connected ? "ok" : "bad"} />
-          <span><strong>{item.label}</strong></span>
-          <b>{item.connected ? "Connected" : item.unconfigured ? "Not set up" : "Not connected"}</b>
+          <i className={item.silent || !item.connected ? "bad" : "ok"} />
+          <span>
+            <strong>{item.label}</strong>
+            {item.connected && item.tracked && <small>{lastSeen(item.ageHours)}</small>}
+          </span>
+          <b>{item.silent ? "Not reporting" : item.connected ? "Connected" : item.unconfigured ? "Not set up" : "Not connected"}</b>
         </div>)}
       </div>
       <p className="footnote">
-        Keys are set in the Vercel dashboard under Settings → Environment Variables. Their names and values are
-        deliberately not shown here or sent to the browser.
+        A source reads as connected only while its data is still arriving — credentials that are present and
+        well-formed are not evidence that a connector works. Keys are set in the Vercel dashboard under
+        Settings → Environment Variables; their names and values are deliberately not shown here or sent to the browser.
       </p>
     </Panel>
   </div>;

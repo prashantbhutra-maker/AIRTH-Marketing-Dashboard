@@ -68,7 +68,16 @@ export async function GET(request: NextRequest) {
   const step = async (name: string, work: () => Promise<{ rowsWritten?: number } | unknown>) => {
     try {
       await recordSync(name, async () => {
-        const result = (await work()) as { rowsWritten?: number } | undefined;
+        const result = (await work()) as
+          { rowsWritten?: number; officialFailed?: boolean; warnings?: string[] } | undefined;
+
+        // Raised after the writes, so Shopify's rows are kept and the run is
+        // still marked failed. A sync whose source of truth did not answer has
+        // not succeeded, however much other data it collected — recording it
+        // as ok is how a three-week outage stayed invisible.
+        if (result?.officialFailed) {
+          throw new Error(result.warnings?.join("; ") || "the designated source of truth did not answer");
+        }
         return { result, rowsWritten: Number(result?.rowsWritten) || 0 };
       });
       outcome[name] = "ok";
