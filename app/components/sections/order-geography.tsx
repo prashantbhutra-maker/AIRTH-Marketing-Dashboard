@@ -63,7 +63,23 @@ export function OrderGeography({ start, end }: { start: string; end: string }) {
       <Metric label="Cancelled / RTO" value={`${data.totals.cancelled.toLocaleString("en-IN")} / ${data.totals.returned.toLocaleString("en-IN")}`} note="Excluded from successful revenue" />
     </div>
 
-    <Panel title="Best order locations" subtitle="Shiprocket official orders · click a state, then a city, to drill down to pincode">
+    <Panel
+      title="Best order locations"
+      subtitle="Shiprocket official orders · click a state, then a city, to drill down to pincode"
+    >
+      {/* Plain links rather than a fetch: the request carries the session
+          cookie, the browser handles the download, and nothing has to be held
+          in memory to hand a spreadsheet to someone. */}
+      <div className="export-row">
+        <span>Export</span>
+        <a className="ghost-button" href={`/api/metrics/order-geography/export?${new URLSearchParams({ start, end })}`}>
+          Summary CSV
+        </a>
+        <a className="ghost-button" href={`/api/metrics/order-geography/export?${new URLSearchParams({ start, end, granularity: "daily" })}`}>
+          Daily CSV
+        </a>
+        <small>One row per pincode for the selected range, or one row per pincode per day.</small>
+      </div>
       <div className="geo-toolbar"><span>Rank by</span>{(["orders", "revenue", "aov"] as OrderGeoRank[]).map((item) => <button key={item} className={rank === item ? "active" : ""} onClick={() => setRank(item)}>{item === "aov" ? "AOV" : item[0].toUpperCase() + item.slice(1)}</button>)}</div>
       <div className="three-col geo-drilldown">
         <GeoList title="States" rows={data.states} rank={rank} selected={state} onPick={(value) => { setState(value); setCity(""); }} label={(x) => x.state || "(unknown)"} />

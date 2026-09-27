@@ -543,3 +543,35 @@
 .geo-toolbar{display:flex;align-items:center;gap:8px;margin:0 0 18px}.geo-toolbar span{font-size:10px;text-transform:uppercase;letter-spacing:.8px;color:#777;margin-right:4px}.geo-toolbar button{border:1px solid var(--line-soft);background:transparent;color:#aaa;border-radius:8px;padding:8px 11px;cursor:pointer}.geo-toolbar button.active{background:var(--green);color:#07110d;border-color:var(--green)}
 .three-col{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.geo-drilldown{align-items:start}.geo-column{min-width:0}.geo-column h3{font-size:11px;text-transform:uppercase;letter-spacing:.7px;color:#777;margin:0 0 10px}.geo-column .rank-list button{width:100%;display:grid;grid-template-columns:26px minmax(0,1fr) auto;align-items:center;gap:8px;text-align:left;border:0;border-top:1px solid var(--line-soft);background:transparent;color:inherit;padding:12px 0;cursor:pointer}.geo-column .rank-list button.selected{background:rgba(68,255,166,.06)}.geo-column .rank-list button:disabled{cursor:default}.geo-column .rank-list button span{display:flex;flex-direction:column;min-width:0}.geo-column .rank-list button span small{color:#666;font-size:9px;margin-top:3px}.geo-column .rank-list button strong{color:var(--green);font-size:11px}
 @media(max-width:900px){.geo-drilldown{grid-template-columns:1fr!important}}
+
+/* Export links — a quiet row above the drill-down, not a call to action.
+   Most visits are for reading; the download matters to whoever is about to
+   brief a media buyer or size installation capacity. */
+.export-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 18px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.export-row > span {
+  font-size: 8px;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: #666;
+}
+
+.export-row a { text-decoration: none; }
+
+.export-row small {
+  font-size: 10px;
+  color: #6d6d6d;
+  flex: 1 1 24ch;
+}
+
+@media (max-width: 560px) {
+  .export-row small { flex-basis: 100%; }
+}
