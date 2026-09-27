@@ -87,6 +87,7 @@ export default function DashboardClient() {
       end: resolved.end,
       priorStart: resolved.priorStart,
       priorEnd: resolved.priorEnd,
+      comparison: resolved.comparison,
     }),
     [rows, resolved],
   );
@@ -115,6 +116,9 @@ export default function DashboardClient() {
   // these on every render would defeat its memo entirely.
   const current = useMemo(() => aggregate(range.rows), [range.rows]);
   const previous = useMemo(() => aggregate(range.priorRows), [range.priorRows]);
+  // With no earlier period, every metric would read against zero and report
+  // +100%. Screens are told so and withhold the change instead of inventing it.
+  const comparable = range.comparison !== "none";
   // Calendar span, not row count — the two differ whenever a day is missing.
   const rangeDays = Math.max(1, resolved.days);
 
@@ -157,7 +161,7 @@ export default function DashboardClient() {
       {status === "error" && <div className="notice error"><strong>Last refresh failed.</strong> {payload.error}</div>}
       {!range.rows.length && status !== "loading" && section !== "health" && section !== "maintenance"
         ? <Empty />
-        : <SectionView section={section} rows={range.rows} previousRows={range.priorRows} current={current} previous={previous} payload={payload} detail={detail} recommendations={recommendations} start={range.start} end={range.end} />}
+        : <SectionView section={section} rows={range.rows} previousRows={range.priorRows} current={current} previous={previous} payload={payload} detail={detail} recommendations={recommendations} start={range.start} end={range.end} comparable={comparable} />}
     </main>
   </div>;
 }
@@ -173,6 +177,7 @@ function SectionView({
   recommendations,
   start,
   end,
+  comparable,
 }: {
   section: Section;
   rows: Day[];
@@ -184,14 +189,15 @@ function SectionView({
   recommendations: ReturnType<typeof buildRecommendations>;
   start: string;
   end: string;
+  comparable: boolean;
 }) {
-  if (section === "dashboard") return <Overview rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
-  if (section === "spikes") return <SpikesScreen rows={rows} current={current} previous={previous} spikes={detail.spikes} spikesChecked={detail.spikesChecked} />;
-  if (section === "meta" || section === "google") return <AdsCenter type={section} rows={rows} previousRows={previousRows} campaigns={detail.campaigns.filter((campaign) => campaign.platform === section)} campaignsAvailable={detail.campaignsAvailable} searchTerms={detail.searchTerms} wastedTerms={detail.wastedTerms} wastedTermSpend={detail.wastedTermSpend} />;
-  if (section === "traffic") return <Traffic rows={rows} previous={previous} channels={detail.traffic} shifts={detail.trafficShifts} channelsAvailable={detail.trafficAvailable} />;
-  if (section === "cvr") return <Conversion rows={rows} current={current} previous={previous} cities={detail.cities} states={detail.states} geoAvailable={detail.geoAvailable} />;
+  if (section === "dashboard") return <Overview comparable={comparable} rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
+  if (section === "spikes") return <SpikesScreen comparable={comparable} rows={rows} current={current} previous={previous} spikes={detail.spikes} spikesChecked={detail.spikesChecked} />;
+  if (section === "meta" || section === "google") return <AdsCenter comparable={comparable} type={section} rows={rows} previousRows={previousRows} campaigns={detail.campaigns.filter((campaign) => campaign.platform === section)} campaignsAvailable={detail.campaignsAvailable} searchTerms={detail.searchTerms} wastedTerms={detail.wastedTerms} wastedTermSpend={detail.wastedTermSpend} />;
+  if (section === "traffic") return <Traffic comparable={comparable} rows={rows} previous={previous} channels={detail.traffic} shifts={detail.trafficShifts} channelsAvailable={detail.trafficAvailable} />;
+  if (section === "cvr") return <Conversion comparable={comparable} rows={rows} current={current} previous={previous} cities={detail.cities} states={detail.states} geoAvailable={detail.geoAvailable} />;
   if (section === "orderGeo") return <OrderGeography start={start} end={end} />;
-  if (section === "shiprocket") return <Shiprocket rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
+  if (section === "shiprocket") return <Shiprocket comparable={comparable} rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
   if (section === "ga4") return <GA4 realtime={payload.realtime?.ga4} rows={rows} days={detail.trafficDays} channels={detail.trafficChannels} trend={detail.trafficTrend} />;
   if (section === "maintenance") return <Maintenance />;
   if (section === "insights") return <Insights rows={rows} current={current} previous={previous} recommendations={recommendations} news={detail.news} />;

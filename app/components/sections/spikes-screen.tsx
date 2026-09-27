@@ -10,7 +10,7 @@
  * history, since an unusual day is only unusual relative to its own weekday.
  */
 
-import { aggregate, delta, money } from "@/lib/dashboard/analytics";
+import { aggregate, changeOf, money } from "@/lib/dashboard/analytics";
 import type { Day, SpikeExplanationView } from "@/lib/dashboard/types";
 import { LineChart } from "../charts";
 import { Metric, Panel, Unavailable } from "../ui";
@@ -22,12 +22,15 @@ export function SpikesScreen({
   rows,
   current,
   previous,
+  comparable,
   spikes,
   spikesChecked,
 }: {
   rows: Day[];
   current: Aggregate;
   previous: Aggregate;
+  /** False when the range has no earlier period, e.g. All Time. */
+  comparable: boolean;
   spikes: SpikeExplanationView[];
   spikesChecked: boolean;
 }) {
@@ -43,7 +46,7 @@ export function SpikesScreen({
 
   return <div className="page-stack">
     <div className="metric-grid">
-      <Metric label="Revenue" value={money(current.revenue)} change={delta(current.revenue, previous.revenue)} note={`${rows.length} days`} />
+      <Metric label="Revenue" value={money(current.revenue)} change={changeOf(current.revenue, previous.revenue, comparable)} note={`${rows.length} days`} />
       <Metric label="Best day" value={best ? money(best.revenue) : "—"} note={best ? best.date : "no data"} />
       <Metric label="Weakest day" value={worst ? money(worst.revenue) : "—"} note={worst ? worst.date : "no data"} />
       <Metric label="Unusual days" value={String(inRange.length)} note={outside > 0 ? `${outside} more outside this range` : "in this range"} />

@@ -21,7 +21,10 @@ export function RangeBar(props: {
   compareEnd: string;
   setCompareStart: (v: string) => void;
   setCompareEnd: (v: string) => void;
-  range: { start: string; end: string; priorStart?: string; priorEnd?: string };
+  range: {
+    start: string; end: string; priorStart?: string; priorEnd?: string;
+    comparison?: "preceding" | "same-period-last-year" | "none";
+  };
   /** Earliest and latest dates with data, used to bound the pickers. */
   bounds: AvailableRange;
 }) {
@@ -35,6 +38,17 @@ export function RangeBar(props: {
       <label>From<input type="date" min={props.bounds?.first} max={props.bounds?.last} value={props.compareStart} onChange={(e) => { props.setCompareStart(e.target.value); requestAnimationFrame(() => document.getElementById("compare-end")?.focus()); }} /></label>
       <label>To<input id="compare-end" type="date" min={props.compareStart || props.bounds?.first} max={props.bounds?.last} value={props.compareEnd} onChange={(e) => props.setCompareEnd(e.target.value)} /></label>
     </div>}
-    <p className="range-caption"><strong>{formatDate(props.range.start)} – {formatDate(props.range.end)}</strong><span>vs {formatDate(props.range.priorStart || "")} – {formatDate(props.range.priorEnd || "")}</span></p>
+    {/* Naming the comparison, not just its dates. "vs 5 Apr – 31 Dec 2025"
+        beside a calendar year is arithmetic nobody can check at a glance; "vs
+        same period last year" says what it is and makes a wrong one visible. */}
+    <p className="range-caption">
+      <strong>{formatDate(props.range.start)} – {formatDate(props.range.end)}</strong>
+      <span>
+        {props.range.comparison === "none"
+          ? "no earlier period to compare against"
+          : `vs ${formatDate(props.range.priorStart || "")} – ${formatDate(props.range.priorEnd || "")}` +
+            (props.range.comparison === "same-period-last-year" ? " · same period last year" : "")}
+      </span>
+    </p>
   </section>;
 }

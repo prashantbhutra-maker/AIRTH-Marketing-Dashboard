@@ -117,3 +117,69 @@ test(`[${ZONE}] a date label shows the date it was given`, () => {
   assert.equal(dateLabel("2026-01-01"), "1 Jan 2026");
   assert.equal(parseDate("2026-08-27").getDate(), 27);
 });
+
+// ---------------------------------------------------------------------------
+// What each preset compares against
+// ---------------------------------------------------------------------------
+
+const AVAILABLE = { first: "2024-08-01", last: "2026-09-28" };
+const resolve = (preset: Parameters<typeof resolveRange>[0]["preset"]) =>
+  resolveRange({ preset, available: AVAILABLE, today: "2026-09-28" });
+
+test(`[${ZONE}] a rolling window compares against the days before it`, () => {
+  for (const preset of ["7d", "14d", "30d", "90d"] as const) {
+    const r = resolve(preset);
+    assert.equal(r.comparison, "preceding", preset);
+    assert.equal(addDays(r.start, -1), r.priorEnd, `${preset} prior must abut the selection`);
+    assert.equal(daysBetween(r.priorStart, r.priorEnd), r.days, `${preset} windows must match in length`);
+  }
+});
+
+test(`[${ZONE}] a calendar window compares against the same period last year`, () => {
+  // The bug this pins: "This Year" against the 271 days before January measured
+  // a mostly off-season year against one holding the whole pollution season.
+  const year = resolve("year");
+  assert.equal(year.start, "2026-01-01");
+  assert.equal(year.end, "2026-09-28");
+  assert.equal(year.comparison, "same-period-last-year");
+  assert.equal(year.priorStart, "2025-01-01");
+  assert.equal(year.priorEnd, "2025-09-28");
+
+  const month = resolve("month");
+  assert.equal(month.start, "2026-09-01");
+  assert.equal(month.priorStart, "2025-09-01");
+  assert.equal(month.priorEnd, "2025-09-28");
+  assert.equal(month.comparison, "same-period-last-year");
+});
+
+test(`[${ZONE}] all time has nothing to compare against`, () => {
+  const all = resolve("all");
+  assert.equal(all.start, AVAILABLE.first);
+  assert.equal(all.end, AVAILABLE.last);
+  // Not a window before the first record: that reads every figure against zero
+  // and reports the business as up 100%.
+  assert.equal(all.comparison, "none");
+  assert.equal(all.priorStart, "");
+  assert.equal(all.priorEnd, "");
+});
+
+test(`[${ZONE}] today and yesterday are single days`, () => {
+  const today = resolve("today");
+  assert.equal(today.start, "2026-09-28");
+  assert.equal(today.end, "2026-09-28");
+  assert.equal(today.priorEnd, "2026-09-27");
+
+  const yesterday = resolve("yesterday");
+  assert.equal(yesterday.start, "2026-09-27");
+  assert.equal(yesterday.end, "2026-09-27");
+  assert.equal(yesterday.priorEnd, "2026-09-26");
+});
+
+test(`[${ZONE}] no preset reaches past the data or into the future`, () => {
+  for (const preset of ["today", "yesterday", "7d", "14d", "30d", "90d", "month", "year", "all"] as const) {
+    const r = resolve(preset);
+    assert.ok(r.end <= AVAILABLE.last, `${preset} ends after the data`);
+    assert.ok(r.start >= AVAILABLE.first, `${preset} starts before the data`);
+    assert.ok(r.start <= r.end, `${preset} is inverted`);
+  }
+});

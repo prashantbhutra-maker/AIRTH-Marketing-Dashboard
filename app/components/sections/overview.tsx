@@ -1,6 +1,6 @@
 /** Executive dashboard — the four headline numbers and what moved them. */
 
-import { aggregate, compact, delta, money } from "@/lib/dashboard/analytics";
+import { aggregate, compact, changeOf, money } from "@/lib/dashboard/analytics";
 import type { Day, Realtime } from "@/lib/dashboard/types";
 import { LineChart } from "../charts";
 import { ChannelPanel, DriverList, Metric, Panel } from "../ui";
@@ -11,19 +11,22 @@ export function Overview({
   rows,
   current,
   previous,
+  comparable,
   realtime,
 }: {
   rows: Day[];
   current: Aggregate;
   previous: Aggregate;
+  /** False when the range has no earlier period, e.g. All Time. */
+  comparable: boolean;
   realtime?: Realtime;
 }) {
   const metrics = [
-    { label: "Official revenue", value: money(current.revenue), change: delta(current.revenue, previous.revenue), note: "Shiprocket / commerce ledger" },
-    { label: "Official orders", value: compact(current.orders), change: delta(current.orders, previous.orders), note: `AOV ${money(current.aov)}` },
-    { label: "GA4 sessions", value: compact(current.sessions), change: delta(current.sessions, previous.sessions), note: `${current.cvr.toFixed(2)}% CVR` },
+    { label: "Official revenue", value: money(current.revenue), change: changeOf(current.revenue, previous.revenue, comparable), note: "Shiprocket / commerce ledger" },
+    { label: "Official orders", value: compact(current.orders), change: changeOf(current.orders, previous.orders, comparable), note: `AOV ${money(current.aov)}` },
+    { label: "GA4 sessions", value: compact(current.sessions), change: changeOf(current.sessions, previous.sessions, comparable), note: `${current.cvr.toFixed(2)}% CVR` },
     // Spend rising is not automatically good news, so this card inverts the tone.
-    { label: "Total ad spend", value: money(current.spend), change: delta(current.spend, previous.spend), note: `${current.roas.toFixed(2)}× blended ROAS`, invert: true },
+    { label: "Total ad spend", value: money(current.spend), change: changeOf(current.spend, previous.spend, comparable), note: `${current.roas.toFixed(2)}× blended ROAS`, invert: true },
   ];
 
   return <div className="page-stack">

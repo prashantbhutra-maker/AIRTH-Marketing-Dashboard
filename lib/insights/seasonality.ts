@@ -23,7 +23,7 @@
  * the calendar predicts, and the part that is actually yours.
  */
 
-import { addDays } from "@/lib/dashboard/range";
+import { addDays, shiftYears } from "@/lib/dashboard/range";
 import type { Day } from "@/lib/dashboard/types";
 
 /** Days either side of the anchor date used to measure the seasonal level. */
@@ -96,15 +96,6 @@ const weekdayOf = (isoDate: string): number => {
   const [y, m, d] = isoDate.split("-").map(Number);
   return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
 };
-
-/** Same calendar date, `years` earlier. 29 February falls back to the 28th. */
-export function shiftYears(isoDate: string, years: number): string {
-  const [y, m, d] = isoDate.split("-").map(Number);
-  const target = y - years;
-  const lastOfMonth = new Date(Date.UTC(target, m, 0)).getUTCDate();
-  const day = Math.min(d, lastOfMonth);
-  return `${target}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-}
 
 /** Revenue for every day within `radius` of `centre` that the data actually has. */
 function windowValues(byDate: Map<string, number>, centre: string, radius: number): number[] {

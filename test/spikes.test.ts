@@ -16,8 +16,8 @@ import { test } from "node:test";
 import { detectSpikes, explainSpike } from "../lib/insights/spikes.ts";
 import { compareTraffic } from "../lib/metrics/traffic.ts";
 import { canonicalCity, canonicalState } from "../lib/metrics/place.ts";
-import { seasonalBaseline, shiftYears } from "../lib/insights/seasonality.ts";
-import { addDays } from "../lib/dashboard/range.ts";
+import { seasonalBaseline } from "../lib/insights/seasonality.ts";
+import { addDays, shiftYears } from "../lib/dashboard/range.ts";
 import type { Day } from "../lib/dashboard/types.ts";
 
 const ZONE = process.env.TZ ?? "(unset)";

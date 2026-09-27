@@ -7,7 +7,7 @@
  * two are never mixed on this screen.
  */
 
-import { aggregate, delta, money } from "@/lib/dashboard/analytics";
+import { aggregate, changeOf, money } from "@/lib/dashboard/analytics";
 import type { Day, GeoSummary } from "@/lib/dashboard/types";
 import { LineChart } from "../charts";
 import { Metric, Panel, Unavailable } from "../ui";
@@ -19,6 +19,7 @@ export function Conversion({
   rows,
   current,
   previous,
+  comparable,
   cities,
   states,
   geoAvailable,
@@ -26,12 +27,14 @@ export function Conversion({
   rows: Day[];
   current: Aggregate;
   previous: Aggregate;
+  /** False when the range has no earlier period, e.g. All Time. */
+  comparable: boolean;
   cities: GeoSummary[];
   states: GeoSummary[];
   geoAvailable: boolean;
 }) {
   return <div className="page-stack">
-    <div className="metric-grid"><Metric label="Conversion rate" value={`${current.cvr.toFixed(2)}%`} change={delta(current.cvr, previous.cvr)} note={`${previous.cvr.toFixed(2)}% prior`} /><Metric label="Average order value" value={money(current.aov)} change={delta(current.aov, previous.aov)} note={`${money(previous.aov)} prior`} /></div>
+    <div className="metric-grid"><Metric label="Conversion rate" value={`${current.cvr.toFixed(2)}%`} change={changeOf(current.cvr, previous.cvr, comparable)} note={`${previous.cvr.toFixed(2)}% prior`} /><Metric label="Average order value" value={money(current.aov)} change={changeOf(current.aov, previous.aov, comparable)} note={`${money(previous.aov)} prior`} /></div>
     <div className="two-col"><Panel title="CVR trend"><LineChart rows={rows} series={[{ key: "cvr", label: "CVR %", color: "#ededed" }]} /></Panel><Panel title="AOV trend"><LineChart rows={rows} series={[{ key: "aov", label: "AOV", color: "#818cf8" }]} /></Panel></div>
     {geoAvailable
       ? <GeographyPanels cities={cities} states={states} />

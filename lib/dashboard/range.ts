@@ -42,6 +42,15 @@ export function addDays(isoDate: string, days: number): string {
   return date.toISOString().slice(0, 10);
 }
 
+/** Same calendar date, `years` earlier. 29 February falls back to the 28th. */
+export function shiftYears(isoDate: string, years: number): string {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const target = y - years;
+  const lastOfMonth = new Date(Date.UTC(target, m, 0)).getUTCDate();
+  const day = Math.min(d, lastOfMonth);
+  return `${target}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
 /** Inclusive calendar-day count between two ISO dates. */
 export function daysBetween(start: string, end: string): number {
   // Date.UTC takes a 0-indexed month, so the month must be decremented. Spreading
@@ -98,6 +107,16 @@ export type ResolvedRange = {
   days: number;
   /** Set when the request was adjusted, so the UI can explain itself. */
   notice: string | null;
+  /**
+   * What the comparison window represents, so the screen can say so.
+   *
+   * A rolling window compares against the days immediately before it, which is
+   * what "the last 7 days" implies. A calendar window must not: "This Year" set
+   * against the 271 days before January would have measured a mostly off-season
+   * year against one containing the whole pollution season, and reported the
+   * difference as performance.
+   */
+  comparison: "preceding" | "same-period-last-year" | "none";
 };
 
 export type RangeRequest = {
@@ -119,6 +138,7 @@ const EMPTY: ResolvedRange = {
   priorEnd: "",
   days: 0,
   notice: null,
+  comparison: "none",
 };
 
 /**
@@ -209,13 +229,31 @@ export function resolveRange(request: RangeRequest): ResolvedRange {
   const hasExplicit =
     isValidDate(request.compareStart ?? "") && isValidDate(request.compareEnd ?? "");
 
+  let comparison: ResolvedRange["comparison"];
+
   if (hasExplicit) {
     priorStart = request.compareStart!;
     priorEnd = request.compareEnd!;
     if (priorStart > priorEnd) [priorStart, priorEnd] = [priorEnd, priorStart];
+    comparison = "preceding";
+  } else if (preset === "all") {
+    // Everything ever recorded has nothing before it. Inventing a window there
+    // reads every figure against zero and reports the business as up 100%.
+    priorStart = "";
+    priorEnd = "";
+    comparison = "none";
+  } else if (preset === "month" || preset === "year") {
+    // The same calendar stretch a year earlier. For a business whose demand
+    // multiplies in winter, the months immediately before a calendar period are
+    // a different season, and comparing against them measures the calendar
+    // rather than the company.
+    priorStart = shiftYears(start, 1);
+    priorEnd = shiftYears(end, 1);
+    comparison = "same-period-last-year";
   } else {
     priorEnd = addDays(start, -1);
     priorStart = addDays(priorEnd, -(days - 1));
+    comparison = "preceding";
   }
 
   return {
@@ -225,6 +263,7 @@ export function resolveRange(request: RangeRequest): ResolvedRange {
     priorEnd,
     days,
     notice: notices.length ? notices.join(" ") : null,
+    comparison,
   };
 }
 

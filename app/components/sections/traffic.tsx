@@ -1,6 +1,6 @@
 /** Traffic Center — demand volume and its commercial quality. */
 
-import { aggregate, compact, delta, money } from "@/lib/dashboard/analytics";
+import { aggregate, compact, changeOf, money } from "@/lib/dashboard/analytics";
 import type { ChannelShift, Day, TrafficSummary } from "@/lib/dashboard/types";
 import { LineChart } from "../charts";
 import { Metric, Panel, Unavailable } from "../ui";
@@ -11,12 +11,15 @@ type Aggregate = ReturnType<typeof aggregate>;
 export function Traffic({
   rows,
   previous,
+  comparable,
   channels,
   shifts,
   channelsAvailable,
 }: {
   rows: Day[];
   previous: Aggregate;
+  /** False when the range has no earlier period, e.g. All Time. */
+  comparable: boolean;
   channels: TrafficSummary[];
   shifts: ChannelShift[];
   channelsAvailable: boolean;
@@ -26,7 +29,7 @@ export function Traffic({
   const previousRevenuePerSession = previous.sessions ? previous.revenue / previous.sessions : 0;
 
   return <div className="page-stack">
-    <div className="metric-grid"><Metric label="Sessions" value={compact(now.sessions)} change={delta(now.sessions, previous.sessions)} note="GA4" /><Metric label="Revenue / session" value={money(revenuePerSession)} change={delta(revenuePerSession, previousRevenuePerSession)} note="Commercial quality" /></div>
+    <div className="metric-grid"><Metric label="Sessions" value={compact(now.sessions)} change={changeOf(now.sessions, previous.sessions, comparable)} note="GA4" /><Metric label="Revenue / session" value={money(revenuePerSession)} change={changeOf(revenuePerSession, previousRevenuePerSession, comparable)} note="Commercial quality" /></div>
     <Panel title="Sessions trend" subtitle="GA4 sessions for the selected range"><LineChart rows={rows} series={[{ key: "sessions", label: "Sessions", color: "#ededed" }]} /></Panel>
     {shifts.length > 0 && <SessionShift shifts={shifts} />}
     {channelsAvailable

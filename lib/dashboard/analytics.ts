@@ -4,6 +4,16 @@ export const n = (value: unknown) => Number(value) || 0;
 export const money = (value: number) => value >= 10_000_000 ? `₹${(value / 10_000_000).toFixed(2)}Cr` : value >= 100_000 ? `₹${(value / 100_000).toFixed(2)}L` : value >= 1_000 ? `₹${(value / 1_000).toFixed(1)}K` : `₹${Math.round(value).toLocaleString("en-IN")}`;
 export const compact = (value: number) => Math.round(value).toLocaleString("en-IN");
 export const pct = (value: number, digits = 1) => `${value.toFixed(digits)}%`;
+/**
+ * The change to display, or nothing when there is no earlier period.
+ *
+ * "All Time" has nothing before it, so every metric would be measured against
+ * zero and reported as up 100%. Withholding the figure is the honest answer;
+ * Metric already treats an absent change as nothing to draw.
+ */
+export const changeOf = (current: number, previous: number, comparable: boolean): number | undefined =>
+  comparable ? delta(current, previous) : undefined;
+
 export const delta = (current: number, previous: number) => previous ? (current - previous) / Math.abs(previous) * 100 : current ? 100 : 0;
 export const parseDate = (value: string) => new Date(`${value}T00:00:00`);
 // Date arithmetic lives in lib/dashboard/range.ts, which is UTC-in/UTC-out and
