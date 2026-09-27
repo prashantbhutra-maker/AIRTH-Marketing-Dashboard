@@ -5,14 +5,17 @@ import { money } from "@/lib/dashboard/analytics";
 import type { OrderGeoRank, OrderGeoSummary } from "@/lib/metrics/order-geography";
 import { Metric, Panel, Unavailable } from "../ui";
 
+type Coverage = { first: string; last: string; days: number } | null;
+
 type Payload = {
   available: boolean;
+  coverage?: Coverage;
   totals: { orders: number; revenue: number; aov: number; cancelled: number; returned: number };
   states: OrderGeoSummary[];
   cities: OrderGeoSummary[];
   pincodes: OrderGeoSummary[];
 };
-const EMPTY: Payload = { available: false, totals: { orders: 0, revenue: 0, aov: 0, cancelled: 0, returned: 0 }, states: [], cities: [], pincodes: [] };
+const EMPTY: Payload = { available: false, coverage: null, totals: { orders: 0, revenue: 0, aov: 0, cancelled: 0, returned: 0 }, states: [], cities: [], pincodes: [] };
 
 export function OrderGeography({ start, end }: { start: string; end: string }) {
   const [rank, setRank] = useState<OrderGeoRank>("orders");
@@ -65,7 +68,7 @@ export function OrderGeography({ start, end }: { start: string; end: string }) {
 
     <Panel
       title="Best order locations"
-      subtitle="Shiprocket official orders · click a state, then a city, to drill down to pincode"
+      subtitle={coverageNote(data.coverage, start, end)}
     >
       {/* Plain links rather than a fetch: the request carries the session
           cookie, the browser handles the download, and nothing has to be held
@@ -94,6 +97,28 @@ export function OrderGeography({ start, end }: { start: string; end: string }) {
       </div>
     </Panel>
   </div>;
+}
+
+/**
+ * Says what the numbers below actually cover.
+ *
+ * Pincode history starts when Shiprocket was first synced, which is later than
+ * the ranges the date bar offers. Asking for six months over a month of stored
+ * data returns the month — correctly, and with every figure identical to the
+ * narrower range, which reads as a broken filter rather than a gap in history.
+ */
+function coverageNote(coverage: Coverage | undefined, start: string, end: string): string {
+  const base = "Shiprocket official orders · click a state, then a city, to drill down to pincode";
+  if (!coverage) return base;
+
+  const day = (iso: string) =>
+    new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short" }).format(new Date(`${iso}T00:00:00`));
+
+  // Only worth saying when the stored data is narrower than what was asked for.
+  const partial = coverage.first > start || coverage.last < end;
+  return partial
+    ? `${base} · showing ${day(coverage.first)}–${day(coverage.last)}, the only pincode history stored inside this range`
+    : base;
 }
 
 function GeoList({ title, rows, rank, selected = "", onPick, label }: { title: string; rows: OrderGeoSummary[]; rank: OrderGeoRank; selected?: string; onPick?: (value: string) => void; label: (row: OrderGeoSummary) => string }) {
