@@ -46,11 +46,26 @@ const DEFAULT_FEEDS = [
   "https://news.google.com/rss/search?q=GRAP+OR+%22stubble+burning%22+OR+%22pollution+curbs%22+delhi+NCR&hl=en-IN&gl=IN&ceid=IN:en",
   // Category and competitors
   "https://news.google.com/rss/search?q=%22air+purifier%22+OR+%22indoor+air+quality%22+india&hl=en-IN&gl=IN&ceid=IN:en",
+
+  // The brand itself. Nothing was watching for this, so a review, a viral
+  // complaint or a mention by a large publication would have passed unseen.
+  "https://news.google.com/rss/search?q=%22AIRTH%22+AND+%28purifier+OR+%22air+quality%22+OR+%22air+purification%22%29&hl=en-IN&gl=IN&ceid=IN:en",
+
+  // Competitors by name. One category query surfaced a single Xiaomi launch
+  // and nothing else in a year — brand launches are reported under the brand,
+  // not under the category.
+  "https://news.google.com/rss/search?q=%28%22air+purifier%22+OR+%22air+purifiers%22%29+AND+%28Dyson+OR+Philips+OR+Havells+OR+Blueair+OR+Coway%29&hl=en-IN&gl=IN&ceid=IN:en",
+  "https://news.google.com/rss/search?q=%28%22air+purifier%22+OR+%22air+purifiers%22%29+AND+%28Honeywell+OR+Atomberg+OR+%22Eureka+Forbes%22+OR+Qubo+OR+Sharp%29&hl=en-IN&gl=IN&ceid=IN:en",
+  "https://news.google.com/rss/search?q=%28%22air+purifier%22+OR+%22air+purifiers%22%29+AND+%28Xiaomi+OR+Mijia+OR+Realme+OR+boAt+OR+Amazon+OR+Flipkart%29+india&hl=en-IN&gl=IN&ceid=IN:en",
+
+  // The category as a business: who is entering, raising, discounting, and
+  // what the market is said to be worth.
+  "https://news.google.com/rss/search?q=%22air+purifier%22+AND+%28launch+OR+%22price+cut%22+OR+discount+OR+funding+OR+%22market+share%22+OR+sales%29+india&hl=en-IN&gl=IN&ceid=IN:en",
 ];
 
 const MAX_ITEMS_PER_FEED = 25;
 
-export type NewsTopic = "air-quality" | "health" | "policy" | "competitor" | "retail" | "other";
+export type NewsTopic = "brand" | "air-quality" | "health" | "policy" | "competitor" | "retail" | "other";
 
 /**
  * Below this, a story is not about this business.
@@ -118,6 +133,15 @@ function tag(block: string, name: string): string | null {
  * to edit one line here.
  */
 const SIGNALS: Array<{ topic: NewsTopic; weight: number; terms: RegExp }> = [
+  // The brand, weighted above everything else. A story about AIRTH is the one
+  // piece of news nobody should have to go looking for, whether it is a review,
+  // a listing, or a complaint being amplified.
+  //
+  // Bounded by word edges and paired with a category term, because "Airth" is
+  // also a village in Scotland and a surname; unbounded it would fill the feed
+  // with Scottish council notices.
+  { topic: "brand", weight: 100, terms: /\bairth\b/i },
+
   // Direct demand drivers — the strongest signal for this business.
   // Plurals are matched explicitly: `\bair purifier\b` does not match
   // "air purifiers", which silently dropped competitor launch coverage.
@@ -125,7 +149,9 @@ const SIGNALS: Array<{ topic: NewsTopic; weight: number; terms: RegExp }> = [
   { topic: "air-quality", weight: 35, terms: /\b(air[- ]purifiers?|air[- ]cleaners?|indoor air|hepa|air filtration|air filters?|clean air)\b/i },
 
   // Competitor and category moves. A rival launching or discounting in India
-  // changes the market this week, not eventually.
+  // changes the market this week, not eventually. The brand list is explicit
+  // rather than a generic "competitor" pattern: a named rival is a fact, and a
+  // guess at one is noise nobody can audit.
   { topic: "competitor", weight: 45, terms: /\b(dyson|xiaomi|mi\b|mijia|philips|havells|blueair|coway|honeywell|sharp|daikin|eureka forbes|atomberg|qubo)\b/i },
   { topic: "competitor", weight: 20, terms: /\b(launch(es|ed)?|unveil(s|ed)?|debuts?|price cut|discount|new range)\b/i },
 
@@ -143,7 +169,7 @@ const SIGNALS: Array<{ topic: NewsTopic; weight: number; terms: RegExp }> = [
   { topic: "retail", weight: 8, terms: /\b(d2c|e-?commerce|consumer durables?|appliance sales|festive sales|quick commerce)\b/i },
 ];
 
-function classify(text: string): { topic: NewsTopic; relevance: number } {
+export function classify(text: string): { topic: NewsTopic; relevance: number } {
   let relevance = 0;
   const hits = new Map<NewsTopic, number>();
 
@@ -154,6 +180,17 @@ function classify(text: string): { topic: NewsTopic; relevance: number } {
   }
 
   if (hits.size === 0) return { topic: "other", relevance: 0 };
+
+  // A mention of AIRTH is reported whatever else the story is about. It is the
+  // only topic where the subject alone decides.
+  if (hits.has("brand")) {
+    const categoryish = /\b(purifier|air quality|air purification|indoor air|pollution|hepa)\b/i;
+    if (categoryish.test(text)) return { topic: "brand", relevance: 100 };
+    // Without a category term it is probably the Scottish village.
+    hits.delete("brand");
+    relevance -= 100;
+    if (hits.size === 0) return { topic: "other", relevance: 0 };
+  }
 
   // A brand name alone is not category news — "Xiaomi launches a phone" should
   // not rank as competitor intelligence. Require an air-category term too.
