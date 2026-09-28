@@ -81,6 +81,25 @@ CREATE TABLE IF NOT EXISTS order_geo_daily (
   PRIMARY KEY (date, state, city, pincode)
 );
 
+-- Which commerce source a geography row came from.
+--
+-- Shiprocket's orders endpoint serves only its most recent 341 orders — about
+-- two months — so pincode history cannot reach further back through it however
+-- often a backfill runs. Shopify holds the same orders for two years and
+-- carries the pincode in shippingAddress.zip, a field of its own rather than
+-- something parsed out of an address.
+--
+-- Both are stored and the screen says which it is showing. The two disagree by
+-- roughly 2.5% over the window they share — Shopify counts orders Shiprocket
+-- never shipped — and a step that size appearing mid-chart with nothing to
+-- explain it is worse than the gap itself.
+ALTER TABLE order_geo_daily ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'shiprocket';
+
+ALTER TABLE order_geo_daily DROP CONSTRAINT IF EXISTS order_geo_daily_pkey;
+
+ALTER TABLE order_geo_daily ADD CONSTRAINT order_geo_daily_pkey
+  PRIMARY KEY (date, source, state, city, pincode);
+
 CREATE INDEX IF NOT EXISTS order_geo_daily_date_idx ON order_geo_daily (date DESC);
 CREATE INDEX IF NOT EXISTS order_geo_daily_state_city_idx ON order_geo_daily (state, city, date DESC);
 CREATE INDEX IF NOT EXISTS order_geo_daily_pincode_idx ON order_geo_daily (pincode, date DESC);

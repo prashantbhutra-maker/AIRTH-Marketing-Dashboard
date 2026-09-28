@@ -43,7 +43,11 @@ export async function GET(request: NextRequest) {
   try {
     const { start, end } = resolveRange(request.nextUrl.searchParams);
     const daily = request.nextUrl.searchParams.get("granularity") === "daily";
-    const rows = await orderGeography(start, end);
+    // Shopify unless asked otherwise: it is the only source with more than two
+    // months of pincode history.
+    const sourceParam = request.nextUrl.searchParams.get("source");
+    const source = sourceParam === "shiprocket" ? "shiprocket" : "shopify";
+    const rows = await orderGeography(start, end, source);
 
     const lines: string[] = [];
 

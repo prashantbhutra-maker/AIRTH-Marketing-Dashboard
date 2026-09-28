@@ -214,8 +214,21 @@ export async function news(limit: number): Promise<NewsItem[]> {
   }));
 }
 
-/** Shiprocket-only State -> City -> Pincode order geography. */
-export async function orderGeography(start: string, end: string): Promise<OrderGeoRow[]> {
+/**
+ * State -> City -> Pincode order geography, from one commerce source.
+ *
+ * Shopify by default: Shiprocket's endpoint serves only its most recent 341
+ * orders, so it cannot reach the seasons worth studying, while Shopify holds
+ * the same orders for two years. The two disagree by around 2.5% over the
+ * window they share, so a range is answered from one source throughout rather
+ * than stitched — a seam mid-chart with nothing explaining it is worse than
+ * the shorter history.
+ */
+export async function orderGeography(
+  start: string,
+  end: string,
+  source: "shopify" | "shiprocket" = "shopify",
+): Promise<OrderGeoRow[]> {
   const sql = getSql();
   if (!sql) return [];
   const rows = await sql`
@@ -223,6 +236,7 @@ export async function orderGeography(start: string, end: string): Promise<OrderG
            cancelled, cancelled_revenue, returned, returned_revenue
     FROM order_geo_daily
     WHERE date BETWEEN ${start}::date AND ${end}::date
+      AND source = ${source}
     ORDER BY date ASC
   `;
   return rows.map((row) => ({

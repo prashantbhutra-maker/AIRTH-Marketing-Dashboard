@@ -575,3 +575,27 @@
 @media (max-width: 560px) {
   .export-row small { flex-basis: 100%; }
 }
+
+/* Which commerce source the geography came from. Quiet, but always present —
+   the two disagree by about 2.5%, and anyone reconciling against the revenue
+   screens needs to know which they are reading. */
+.source-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10px;
+  color: var(--muted);
+  background: var(--line-soft);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 5px 12px 5px 10px;
+  margin: 0 0 18px;
+}
+
+.source-tag i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green);
+  flex: none;
+}

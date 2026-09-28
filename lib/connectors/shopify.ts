@@ -29,7 +29,7 @@ type ShopifyOrder = {
   displayFinancialStatus: string | null;
   currentTotalPriceSet?: Money;
   totalRefundedSet?: Money;
-  shippingAddress?: { country?: string; province?: string; city?: string } | null;
+  shippingAddress?: { country?: string; province?: string; city?: string; zip?: string } | null;
   customAttributes?: Array<{ key?: string; value?: string }> | null;
   customerJourneySummary?: {
     ready?: boolean;
@@ -62,7 +62,7 @@ query AIRTHOrders($cursor: String, $search: String!) {
       displayFinancialStatus
       currentTotalPriceSet { shopMoney { amount currencyCode } }
       totalRefundedSet { shopMoney { amount currencyCode } }
-      shippingAddress { country province city }
+      shippingAddress { country province city zip }
       customAttributes { key value }
       customerJourneySummary {
         ready
@@ -264,6 +264,11 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
         country: order.shippingAddress?.country ?? "",
         state: order.shippingAddress?.province ?? "",
         city: order.shippingAddress?.city ?? "",
+        // Shopify's own field on the order, not parsed from a free-text
+        // address — and present on every order checked. Shiprocket's API only
+        // serves the most recent 341 orders, so this is the only route to
+        // pincode geography older than a couple of months.
+        pincode: String(order.shippingAddress?.zip ?? "").trim(),
         source: utm.source.trim().toLowerCase(),
         medium: utm.medium.trim().toLowerCase(),
         campaign: utm.campaign.trim(),

@@ -10,12 +10,13 @@ type Coverage = { first: string; last: string; days: number } | null;
 type Payload = {
   available: boolean;
   coverage?: Coverage;
+  source?: "shopify" | "shiprocket";
   totals: { orders: number; revenue: number; aov: number; cancelled: number; returned: number };
   states: OrderGeoSummary[];
   cities: OrderGeoSummary[];
   pincodes: OrderGeoSummary[];
 };
-const EMPTY: Payload = { available: false, coverage: null, totals: { orders: 0, revenue: 0, aov: 0, cancelled: 0, returned: 0 }, states: [], cities: [], pincodes: [] };
+const EMPTY: Payload = { available: false, coverage: null, source: "shopify", totals: { orders: 0, revenue: 0, aov: 0, cancelled: 0, returned: 0 }, states: [], cities: [], pincodes: [] };
 
 export function OrderGeography({ start, end }: { start: string; end: string }) {
   const [rank, setRank] = useState<OrderGeoRank>("orders");
@@ -70,6 +71,15 @@ export function OrderGeography({ start, end }: { start: string; end: string }) {
       title="Best order locations"
       subtitle={coverageNote(data.coverage, start, end)}
     >
+      {/* Named, because the two sources disagree by about 2.5%: Shopify counts
+          orders Shiprocket never shipped. Anyone reconciling these against the
+          revenue screens needs to know which they are looking at. */}
+      <div className="source-tag">
+        <i />
+        {data.source === "shiprocket"
+          ? "Shiprocket · official orders, roughly the last two months"
+          : "Shopify · shipping-address pincodes, two years of history"}
+      </div>
       {/* Plain links rather than a fetch: the request carries the session
           cookie, the browser handles the download, and nothing has to be held
           in memory to hand a spreadsheet to someone. */}

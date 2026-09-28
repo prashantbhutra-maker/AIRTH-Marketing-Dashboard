@@ -13,7 +13,11 @@ export async function GET(request: NextRequest) {
     const { start, end } = resolveRange(request.nextUrl.searchParams);
     const rankParam = request.nextUrl.searchParams.get("rank");
     const rank: OrderGeoRank = rankParam === "revenue" || rankParam === "aov" ? rankParam : "orders";
-    const rows = await orderGeography(start, end);
+    // Shopify unless asked otherwise: it is the only source with more than two
+    // months of pincode history.
+    const sourceParam = request.nextUrl.searchParams.get("source");
+    const source = sourceParam === "shiprocket" ? "shiprocket" : "shopify";
+    const rows = await orderGeography(start, end, source);
     const totals = rows.reduce((acc, row) => ({
       orders: acc.orders + row.orders, revenue: acc.revenue + row.revenue,
       cancelled: acc.cancelled + row.cancelled, returned: acc.returned + row.returned,
@@ -29,7 +33,7 @@ export async function GET(request: NextRequest) {
       : null;
 
     return NextResponse.json({
-      ok: true, range: { start, end }, rank, coverage, available: rows.length > 0,
+      ok: true, range: { start, end }, rank, coverage, source, available: rows.length > 0,
       totals: { ...totals, aov: totals.orders ? totals.revenue / totals.orders : 0 },
       states: summariseOrderGeo(rows, "state", rank),
       cities: summariseOrderGeo(rows, "city", rank),

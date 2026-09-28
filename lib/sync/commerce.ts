@@ -211,16 +211,30 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   // Separate from geo_daily: this powers the State -> City -> Pincode explorer
   // and deliberately keeps cancelled/RTO demand visible without mixing it into
   // official net sales. No customer name, phone, email, or street address is stored.
-  if (shiprocketOrders.length > 0) {
+  // Written for both sources, tagged, because they reach back different
+  // distances. Shiprocket's endpoint serves only its most recent 341 orders,
+  // about two months, so it cannot supply the seasons worth studying; Shopify
+  // holds the same orders for two years with the pincode in a field of its own.
+  const writeOrderGeography = async (
+    source: "shiprocket" | "shopify",
+    orders: Array<{
+      date: string; state: string; city: string; pincode?: string;
+      revenue: number; cancelled: boolean; returned?: boolean;
+    }>,
+  ) => {
+    if (orders.length === 0) return 0;
+
     const byOrderPlace = new Map<string, {
       date: string; state: string; city: string; pincode: string;
       orders: number; revenue: number; cancelled: number; cancelledRevenue: number;
       returned: number; returnedRevenue: number;
     }>();
 
-    for (const order of shiprocketOrders) {
+    for (const order of orders) {
       const state = canonicalState(order.state);
       const city = canonicalCity(order.city);
+      // Digits only: Shopify returns "400 002" and "400002-" in the wild, and
+      // those would otherwise become separate pincodes from the same address.
       const pincode = String(order.pincode ?? "").replace(/\D/g, "").slice(0, 6);
       const placeKey = `${order.date}|${state}|${city}|${pincode}`;
       const entry = byOrderPlace.get(placeKey) ?? {
@@ -242,19 +256,22 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
       byOrderPlace.set(placeKey, entry);
     }
 
-    rowsWritten += await upsert(sql, {
+    return upsert(sql, {
       table: "order_geo_daily",
       columns: [
-        "date", "state", "city", "pincode", "orders", "revenue",
+        "date", "source", "state", "city", "pincode", "orders", "revenue",
         "cancelled", "cancelled_revenue", "returned", "returned_revenue",
       ],
-      conflict: ["date", "state", "city", "pincode"],
+      conflict: ["date", "source", "state", "city", "pincode"],
       rows: [...byOrderPlace.values()].map((entry) => [
-        entry.date, entry.state, entry.city, entry.pincode, entry.orders, entry.revenue,
+        entry.date, source, entry.state, entry.city, entry.pincode, entry.orders, entry.revenue,
         entry.cancelled, entry.cancelledRevenue, entry.returned, entry.returnedRevenue,
       ]),
     });
-  }
+  };
+
+  rowsWritten += await writeOrderGeography("shiprocket", shiprocketOrders);
+  rowsWritten += await writeOrderGeography("shopify", shopifyOrders);
 
   // ------------------------------------------------------- traffic orders
   // Same pattern: orders and revenue by source/medium here, sessions from GA4.
