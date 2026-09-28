@@ -16,6 +16,7 @@ import { test } from "node:test";
 import { detectSpikes, explainSpike } from "../lib/insights/spikes.ts";
 import { compareTraffic } from "../lib/metrics/traffic.ts";
 import { canonicalCity, canonicalState } from "../lib/metrics/place.ts";
+import { summariseOrderGeo } from "../lib/metrics/order-geography.ts";
 import { seasonalBaseline } from "../lib/insights/seasonality.ts";
 import { addDays, shiftYears } from "../lib/dashboard/range.ts";
 import type { Day } from "../lib/dashboard/types.ts";
@@ -242,4 +243,41 @@ test(`[${ZONE}] unknown cities pass through, tidied but not invented`, () => {
   assert.equal(canonicalCity(""), "");
   assert.equal(canonicalCity(null), "");
   assert.equal(canonicalCity(undefined), "");
+});
+
+// ---------------------------------------------------------------------------
+// One pincode, one row
+// ---------------------------------------------------------------------------
+
+test(`[${ZONE}] a pincode is grouped by itself, not by the name beside it`, () => {
+  // Shopify's city field is customer-typed: 201301 arrives as Noida, Greater
+  // Noida West, Gautam Buddha Nagar and "Noda". Keyed on the name too, the
+  // largest place in the business falls off the top of the table.
+  const at = (city: string, orders: number, revenue: number) => ({
+    date: "2026-09-01", state: "Uttar Pradesh", city, pincode: "201301",
+    orders, revenue, cancelled: 0, cancelledRevenue: 0, returned: 0, returnedRevenue: 0,
+  });
+
+  const summary = summariseOrderGeo(
+    [at("Noida", 88, 88_000), at("Gautam Buddha Nagar", 133, 133_000), at("Noda", 6, 6_000)],
+    "pincode",
+  );
+
+  assert.equal(summary.length, 1, "three spellings are one pincode");
+  assert.equal(summary[0].orders, 227);
+  assert.equal(summary[0].revenue, 227_000);
+  // The label shown is whichever spelling most of the orders used.
+  assert.equal(summary[0].city, "Gautam Buddha Nagar");
+  assert.equal(summary[0].share, 100);
+});
+
+test(`[${ZONE}] cities and states still group by name`, () => {
+  const row = (city: string, pincode: string, orders: number) => ({
+    date: "2026-09-01", state: "Haryana", city, pincode,
+    orders, revenue: orders * 1000, cancelled: 0, cancelledRevenue: 0, returned: 0, returnedRevenue: 0,
+  });
+  // One city spanning two pincodes stays one city.
+  const cities = summariseOrderGeo([row("Gurugram", "122001", 10), row("Gurugram", "122002", 5)], "city");
+  assert.equal(cities.length, 1);
+  assert.equal(cities[0].orders, 15);
 });
