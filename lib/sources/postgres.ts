@@ -18,6 +18,8 @@ import type {
   TrafficRow,
 } from "@/lib/dashboard/types";
 import type { OrderGeoRow } from "@/lib/metrics/order-geography";
+import type { FunnelDay } from "@/lib/metrics/checkout-funnel";
+import { REPORTING_TIME_ZONE } from "@/lib/metrics/range";
 
 const num = (value: unknown) => Number(value) || 0;
 
@@ -245,4 +247,63 @@ export async function orderGeography(
     cancelled: num(row.cancelled), cancelledRevenue: num(row.cancelled_revenue),
     returned: num(row.returned), returnedRevenue: num(row.returned_revenue),
   }));
+}
+
+/**
+ * Checkout funnel counts per calendar day, grouped in the reporting timezone.
+ *
+ * `checkout_events` is bucketed by minute in UTC, so the day boundary has to be
+ * applied explicitly. Grouping on the raw timestamp would file everything from
+ * 00:00–05:29 IST under the previous day — five and a half hours of every
+ * morning's carts landing on yesterday's row.
+ *
+ * The wide `bucket` bounds are a pre-filter so `checkout_events_bucket_idx` can
+ * be used: wrapping the column in AT TIME ZONE makes the predicate
+ * unindexable, which means a full scan on every page load. The bounds are
+ * deliberately a day loose either side, and the exact IST predicate that
+ * follows does the real trimming.
+ *
+ * Also returns the window actually covered, because the webhook has only been
+ * live since it was wired up: asking for a year and receiving three weeks is
+ * correct, and indistinguishable from a broken filter without it.
+ */
+export async function checkoutFunnel(
+  start: string,
+  end: string,
+): Promise<{ rows: FunnelDay[]; coverage: { first: string; last: string } | null }> {
+  const sql = getSql();
+  if (!sql) return { rows: [], coverage: null };
+
+  const rows = await sql`
+    SELECT to_char((bucket AT TIME ZONE ${REPORTING_TIME_ZONE})::date, 'YYYY-MM-DD') AS day,
+           SUM(CASE WHEN stage = 'cart_initiated'    THEN count ELSE 0 END)::int AS carts,
+           SUM(CASE WHEN stage = 'phone_received'    THEN count ELSE 0 END)::int AS phone,
+           SUM(CASE WHEN stage = 'payment_initiated' THEN count ELSE 0 END)::int AS payment,
+           SUM(CASE WHEN stage = 'order_placed'      THEN count ELSE 0 END)::int AS orders,
+           SUM(CASE WHEN stage = 'abandoned'         THEN count ELSE 0 END)::int AS abandoned,
+           SUM(CASE WHEN stage = 'other'             THEN count ELSE 0 END)::int AS other
+    FROM checkout_events
+    WHERE bucket >= ${start}::date - interval '1 day'
+      AND bucket <  ${end}::date + interval '2 days'
+      AND (bucket AT TIME ZONE ${REPORTING_TIME_ZONE})::date
+            BETWEEN ${start}::date AND ${end}::date
+    GROUP BY 1
+    ORDER BY 1 ASC
+  `;
+
+  // The extent of stored history, independent of what was asked for.
+  const span = await sql`
+    SELECT to_char(MIN((bucket AT TIME ZONE ${REPORTING_TIME_ZONE})::date), 'YYYY-MM-DD') AS first,
+           to_char(MAX((bucket AT TIME ZONE ${REPORTING_TIME_ZONE})::date), 'YYYY-MM-DD') AS last
+    FROM checkout_events
+  `;
+
+  return {
+    rows: rows.map((row) => ({
+      date: String(row.day),
+      carts: num(row.carts), phone: num(row.phone), payment: num(row.payment),
+      orders: num(row.orders), abandoned: num(row.abandoned), other: num(row.other),
+    })),
+    coverage: span[0]?.first ? { first: String(span[0].first), last: String(span[0].last) } : null,
+  };
 }

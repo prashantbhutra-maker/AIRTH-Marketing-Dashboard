@@ -78,6 +78,8 @@ const NEEDS: Record<Section, Array<keyof typeof LOADERS>> = {
   traffic: ["traffic"],
   cvr: ["geo"],
   orderGeo: [],
+  // Reads its own route, so it needs no slice of the shared payload.
+  checkout: [],
   shiprocket: [],
   ga4: ["traffic"],
   insights: ["campaigns", "geo", "traffic", "news", "spikes"],
