@@ -91,7 +91,13 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   // being accepted on 4 September, every nightly run went on reporting success
   // because Shopify still answered, and the substitution ran for three weeks
   // with nothing anywhere saying so.
-  const officialFailed = shiprocketResult.status === "rejected";
+  //
+  // Shopify is the designated source of orders and revenue. It is the only
+  // system that can see the sales channel, so it is the only one that can tell
+  // an online sale from a showroom one — which makes it the only one whose
+  // revenue figure is correct. Shiprocket remains for returns and RTO, which
+  // Shopify does not track.
+  const officialFailed = shopifyResult.status === "rejected";
 
   const shopifyAll = shopifyResult.status === "fulfilled" ? shopifyResult.value : [];
   if (shopifyResult.status === "rejected") {
@@ -193,11 +199,18 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
 
   // ------------------------------------------------- shopify validation
   if (shopifyOrders.length > 0) {
-    const byDate = new Map<string, { orders: number; revenue: number; cancelled: number }>();
+    const byDate = new Map<string, {
+      orders: number; revenue: number; cancelled: number; cancelledRevenue: number;
+    }>();
     for (const order of shopifyOrders) {
-      const entry = byDate.get(order.date) ?? { orders: 0, revenue: 0, cancelled: 0 };
+      const entry = byDate.get(order.date) ?? { orders: 0, revenue: 0, cancelled: 0, cancelledRevenue: 0 };
       if (order.cancelled) {
         entry.cancelled += 1;
+        // What the cancellation cost, taken from the total as placed. Shopify
+        // zeroes currentTotalPriceSet on cancellation, so using that would
+        // report every cancelled order as worth nothing — which is how this
+        // figure came to be Shiprocket's alone.
+        entry.cancelledRevenue += order.originalRevenue;
       } else {
         entry.orders += 1;
         entry.revenue += order.revenue - order.refunded;
@@ -218,9 +231,7 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
         entry.orders,
         entry.revenue,
         entry.cancelled,
-        // Shopify zeroes a cancelled order's total, so it knows one happened
-        // and not what it was worth. The amount comes from Shiprocket.
-        0,
+        entry.cancelledRevenue,
         0,
         0,
       ]),
@@ -231,7 +242,9 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   // Orders and revenue by city. Sessions are filled in separately by the GA4
   // sync, which is why this updates only the order columns and leaves sessions
   // untouched on rows that already exist.
-  const geoSource = shiprocketOrders.length > 0 ? shiprocketOrders : shopifyOrders;
+  // Shopify first, matching revenue's provenance. It also reaches much further
+  // back: Shiprocket's orders endpoint serves only the most recent few hundred.
+  const geoSource = shopifyOrders.length > 0 ? shopifyOrders : shiprocketOrders;
   if (geoSource.length > 0) {
     const byPlace = new Map<string, { date: string; state: string; city: string; orders: number; revenue: number }>();
     for (const order of geoSource) {

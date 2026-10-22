@@ -25,7 +25,7 @@ export function Sidebar({ active, onSelect, open, onClose }: { active: Section; 
   return <aside className={`sidebar ${open ? "open" : ""}`}>
     <div className="sidebar-brand"><Brand /><button onClick={onClose} aria-label="Close navigation">×</button></div>
     <nav>{items.map(([id, label, icon]) => <button key={id} className={active === id ? "active" : ""} onClick={() => { onSelect(id); onClose(); }}><i>{icon}</i><span>{label}</span>{id === "ga4" && <b>LIVE</b>}</button>)}</nav>
-    <div className="sidebar-note"><span>DATA POLICY</span><strong>Shiprocket is official</strong><p>Shopify validates sales. GA4 measures sessions. Ad platforms measure spend and attributed performance.</p></div>
+    <div className="sidebar-note"><span>DATA POLICY</span><strong>Shopify is official</strong><p>Online sales only — orders from the internal admin tool are excluded. Shiprocket tracks returns and RTO. GA4 measures sessions. Ad platforms measure spend.</p></div>
     <div className="sidebar-footer"><span>V2</span><p><strong>AIRTH Intelligence</strong><small>Private workspace</small></p></div>
   </aside>;
 }

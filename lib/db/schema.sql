@@ -196,23 +196,31 @@ DROP VIEW IF EXISTS daily_rollup;
 CREATE VIEW daily_rollup AS
 SELECT
   d.date,
-  -- Shiprocket is the official source, but it is preferred rather than
-  -- required. When it has no row for a date, Shopify stands in: a Shiprocket
-  -- outage should degrade the number's provenance, not report zero revenue on
-  -- a day that plainly had sales. revenue_source says which was used.
-  COALESCE(sr.orders,  sh.orders,  0)   AS orders,
-  COALESCE(sr.revenue, sh.revenue, 0)   AS revenue,
+  -- Shopify is the official source of orders and revenue, preferred rather
+  -- than required: when it has no row for a date Shiprocket stands in, so an
+  -- outage degrades the number's provenance instead of reporting zero revenue
+  -- on a day that plainly had sales. revenue_source says which was used.
+  --
+  -- Shopify rather than Shiprocket because it is the only system that can see
+  -- the sales channel. An internal admin tool writes offline sales into
+  -- Shopify, and those orders reach Shiprocket carrying the integration's
+  -- name rather than the channel's — so Shiprocket cannot tell a showroom
+  -- sale from a website one, and its revenue figure includes both.
+  COALESCE(sh.orders,  sr.orders,  0)   AS orders,
+  COALESCE(sh.revenue, sr.revenue, 0)   AS revenue,
   CASE
-    WHEN sr.date IS NOT NULL THEN 'shiprocket'
     WHEN sh.date IS NOT NULL THEN 'shopify'
+    WHEN sr.date IS NOT NULL THEN 'shiprocket'
     ELSE 'none'
   END                                   AS revenue_source,
-  -- Cancellations follow revenue's provenance. The count exists on both sides,
-  -- but only Shiprocket knows what a cancelled order was worth: Shopify zeroes
-  -- a cancelled order's total, so it can report that one happened and not its
-  -- value. Taking the amount from Shopify would silently report zero.
-  COALESCE(sr.cancelled, sh.cancelled, 0)                      AS cancelled,
-  COALESCE(sr.cancelled_revenue, 0)                            AS cancelled_revenue,
+  -- Cancellations follow revenue's provenance. Shopify now supplies the value
+  -- as well as the count: it zeroes a cancelled order's current total, so the
+  -- amount is taken from the total as placed. Previously only Shiprocket knew
+  -- what a cancellation was worth.
+  COALESCE(sh.cancelled, sr.cancelled, 0)                      AS cancelled,
+  COALESCE(sh.cancelled_revenue, sr.cancelled_revenue, 0)      AS cancelled_revenue,
+  -- Returns and RTO stay with Shiprocket, which is the only system that sees
+  -- what happened to a parcel after it shipped.
   COALESCE(sr.returned, 0)                                     AS returned,
   COALESCE(sr.returned_revenue, 0)                             AS returned_revenue,
   COALESCE(s.sessions, 0)                                      AS sessions,

@@ -34,6 +34,7 @@ type ShopifyOrder = {
     channelDefinition?: { channelName?: string | null; handle?: string | null } | null;
   } | null;
   currentTotalPriceSet?: Money;
+  totalPriceSet?: Money;
   totalRefundedSet?: Money;
   shippingAddress?: { country?: string; province?: string; city?: string; zip?: string } | null;
   customAttributes?: Array<{ key?: string; value?: string }> | null;
@@ -73,6 +74,10 @@ query AIRTHOrders($cursor: String, $search: String!) {
       app { name }
       channelInformation { channelDefinition { channelName handle } }
       currentTotalPriceSet { shopMoney { amount currencyCode } }
+      // The total as placed. currentTotalPriceSet is zeroed when an order is
+      // cancelled, so without this Shopify can say a cancellation happened and
+      // not what it was worth.
+      totalPriceSet { shopMoney { amount currencyCode } }
       totalRefundedSet { shopMoney { amount currencyCode } }
       shippingAddress { country province city zip }
       customAttributes { key value }
@@ -230,6 +235,13 @@ export type NormalisedOrder = {
    */
   offline: boolean;
   revenue: number;
+  /**
+   * The total as placed, before cancellation zeroed it.
+   *
+   * Carried separately so a cancelled order can report what was lost. Using
+   * `revenue` for that would report every cancellation as worth nothing.
+   */
+  originalRevenue: number;
   cancelled: boolean;
   refunded: number;
   country: string;
@@ -292,6 +304,7 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
           order.channelInformation?.channelDefinition?.handle,
         ),
         revenue: amount(order.currentTotalPriceSet),
+        originalRevenue: amount(order.totalPriceSet) || amount(order.currentTotalPriceSet),
         cancelled: Boolean(order.cancelledAt),
         refunded: amount(order.totalRefundedSet),
         country: order.shippingAddress?.country ?? "",

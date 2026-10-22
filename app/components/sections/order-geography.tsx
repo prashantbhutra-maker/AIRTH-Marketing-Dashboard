@@ -63,7 +63,7 @@ export function OrderGeography({ start, end }: { start: string; end: string }) {
     <div className="metric-grid">
       <Metric label="Successful orders" value={data.totals.orders.toLocaleString("en-IN")} note={`${places.states} states · ${places.cities} cities`} />
       <Metric label="Revenue" value={money(data.totals.revenue)} note={`AOV ${money(data.totals.aov)}`} />
-      <Metric label="Pincodes" value={places.pincodes.toLocaleString("en-IN")} note="Shiprocket delivery geography" />
+      <Metric label="Pincodes" value={places.pincodes.toLocaleString("en-IN")} note="Shopify shipping addresses" />
       <Metric label="Cancelled / RTO" value={`${data.totals.cancelled.toLocaleString("en-IN")} / ${data.totals.returned.toLocaleString("en-IN")}`} note="Excluded from successful revenue" />
     </div>
 
@@ -118,7 +118,7 @@ export function OrderGeography({ start, end }: { start: string; end: string }) {
  * narrower range, which reads as a broken filter rather than a gap in history.
  */
 function coverageNote(coverage: Coverage | undefined, start: string, end: string): string {
-  const base = "Shiprocket official orders · click a state, then a city, to drill down to pincode";
+  const base = "Online orders · click a state, then a city, to drill down to pincode";
   if (!coverage) return base;
 
   const day = (iso: string) =>

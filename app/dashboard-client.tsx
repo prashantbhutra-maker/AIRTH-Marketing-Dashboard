@@ -237,7 +237,7 @@ function SectionView({
   end: string;
   comparable: boolean;
 }) {
-  if (section === "dashboard") return <Overview comparable={comparable} rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
+  if (section === "dashboard") return <Overview comparable={comparable} rows={rows} previousRows={previousRows} current={current} previous={previous} realtime={payload.realtime} />;
   if (section === "spikes") return <SpikesScreen comparable={comparable} rows={rows} current={current} previous={previous} spikes={detail.spikes} spikesChecked={detail.spikesChecked} />;
   if (section === "meta" || section === "google") return <AdsCenter comparable={comparable} type={section} rows={rows} previousRows={previousRows} campaigns={detail.campaigns.filter((campaign) => campaign.platform === section)} campaignsAvailable={detail.campaignsAvailable} searchTerms={detail.searchTerms} wastedTerms={detail.wastedTerms} wastedTermSpend={detail.wastedTermSpend} />;
   if (section === "traffic") return <Traffic comparable={comparable} rows={rows} previous={previous} channels={detail.traffic} shifts={detail.trafficShifts} channelsAvailable={detail.trafficAvailable} />;

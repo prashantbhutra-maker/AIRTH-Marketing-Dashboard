@@ -52,11 +52,12 @@ export function Shiprocket({
  * of August's gross. A number that large should be looked at, not merely
  * subtracted.
  *
- * The value comes from Shiprocket alone. Shopify sets a cancelled order's
- * current total to zero, so it can report that a cancellation happened and not
- * what it was worth.
+ * The value now comes from Shopify, which is the source of orders and revenue.
+ * Shopify zeroes a cancelled order's *current* total, which is why this figure
+ * used to be Shiprocket's alone — the amount is taken from the total as
+ * placed instead, so a cancellation reports what was actually lost.
  */
-function Cancellations({ rows }: { rows: Day[] }) {
+export function Cancellations({ rows }: { rows: Day[] }) {
   const days = rows
     .filter((row) => (row.cancelled ?? 0) > 0)
     .sort((a, b) => b.date.localeCompare(a.date));
