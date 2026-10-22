@@ -44,6 +44,14 @@ export function attributionFromOrders(orders: shopify.NormalisedOrder[]): Verifi
 
   for (const order of orders) {
     if (order.cancelled) continue;
+    // Offline sales never saw an ad, so they cannot be credited to one.
+    //
+    // Filtered here rather than at the call site because fetchAttribution
+    // reaches Shopify directly for the ads sync and does not pass through the
+    // commerce path where the other exclusions happen. A showroom sale to a
+    // customer who once clicked an ad still carries that UTM, and would have
+    // been counted as verified revenue against Meta.
+    if (order.offline) continue;
     const net = order.revenue - order.refunded;
     for (const platform of ["meta", "google"] as const) {
       // Campaign is passed for Meta's fallback: incomplete Meta UTMs still
