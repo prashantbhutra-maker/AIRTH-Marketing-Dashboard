@@ -138,9 +138,15 @@ export default function DashboardClient() {
   // these on every render would defeat its memo entirely.
   const current = useMemo(() => aggregate(range.rows), [range.rows]);
   const previous = useMemo(() => aggregate(range.priorRows), [range.priorRows]);
-  // With no earlier period, every metric would read against zero and report
-  // +100%. Screens are told so and withhold the change instead of inventing it.
-  const comparable = range.comparison !== "none";
+  // With no earlier period — or one the data does not cover — every metric
+  // reads against zero and reports +100%. Screens are told so and withhold the
+  // change instead of inventing it.
+  //
+  // The second half of that test was missing. "90D" computes a prior window
+  // ninety days before the selection whether or not anything is stored there,
+  // and on a short history every tile read "100.0%" and "₹0 prior" for a
+  // business that had been trading the whole time.
+  const comparable = range.comparison !== "none" && resolved.comparisonComplete;
   // Calendar span, not row count — the two differ whenever a day is missing.
   const rangeDays = Math.max(1, resolved.days);
 
@@ -186,6 +192,12 @@ export default function DashboardClient() {
       {wideningHistory
         ? <div className="notice"><strong>Loading more history.</strong> This range reaches further back than what is loaded; the figures will fill in.</div>
         : resolved.notice && <div className="notice"><strong>Date range adjusted.</strong> {resolved.notice}</div>}
+      {/* Said once, here, rather than left for each tile to imply with a
+          confident percentage against a period that was never recorded. */}
+      {!wideningHistory && dataSection && range.comparison !== "none" && !resolved.comparisonComplete
+        && <div className="notice"><strong>No comparison shown.</strong> {resolved.priorStart
+          ? `Nothing is stored for ${resolved.priorStart} to ${resolved.priorEnd}, so changes against it would be measured from zero.`
+          : "There is no earlier period to measure against."}</div>}
       {status === "error" && <div className="notice error"><strong>Last refresh failed.</strong> {payload.error}</div>}
       {/* Three states, not two. "Still fetching" and "fetched, and there is
           nothing" look identical to the reader but mean opposite things. */}

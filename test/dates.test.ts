@@ -242,3 +242,70 @@ test(`[${ZONE}] All Time requires only what exists`, () => {
   assert.equal(resolved.requiredStart, "2024-03-05");
   assert.equal(resolved.comparison, "none");
 });
+
+test(`[${ZONE}] a comparison reaching before the data is not sound`, () => {
+  // The failure behind every "100.0%" and "₹0 prior" on the live screen: 90D
+  // computes a prior window ninety days earlier whether or not anything is
+  // stored there, and the totals then divide by nothing.
+  const available = { first: "2026-06-24", last: "2026-10-22" };
+  const resolved = resolveRange({ preset: "90d", available, today: "2026-10-22" });
+  assert.equal(resolved.priorStart, "2026-04-26", "the window is still computed");
+  assert.ok(resolved.priorStart < available.first, "and it reaches before the data");
+  assert.equal(resolved.comparisonComplete, false, "so it must not be presented as a change");
+});
+
+test(`[${ZONE}] a fully covered comparison is sound`, () => {
+  const available = { first: "2024-10-01", last: "2026-10-22" };
+  for (const preset of ["today", "yesterday", "7d", "14d", "30d", "90d", "month", "year"] as const) {
+    const resolved = resolveRange({ preset, available, today: "2026-10-22" });
+    assert.equal(resolved.comparisonComplete, true, `${preset} should be comparable on two years of data`);
+  }
+});
+
+test(`[${ZONE}] All Time is never comparable, however much data exists`, () => {
+  // Everything ever recorded has nothing before it. This was the only case the
+  // old check caught, and it stays caught.
+  const resolved = resolveRange({ preset: "all", available: { first: "2024-10-01", last: "2026-10-22" }, today: "2026-10-22" });
+  assert.equal(resolved.comparison, "none");
+  assert.equal(resolved.comparisonComplete, false);
+});
+
+test(`[${ZONE}] a partly covered comparison is rejected, not scaled`, () => {
+  // Half a prior window is worse than none: it looks precise while
+  // understating the earlier period by however much is missing.
+  const available = { first: "2026-09-10", last: "2026-10-22" };
+  const resolved = resolveRange({ preset: "30d", available, today: "2026-10-22" });
+  assert.equal(resolved.priorStart, "2026-08-24");
+  assert.ok(resolved.priorStart < available.first && resolved.priorEnd > available.first,
+    "the window straddles the start of the data");
+  assert.equal(resolved.comparisonComplete, false);
+});
+
+test(`[${ZONE}] every preset keeps its promised length on ample data`, () => {
+  // A sweep, so a change to one preset cannot quietly alter another.
+  const available = { first: "2024-10-01", last: "2026-10-22" };
+  const span = (a: string, b: string) => {
+    const [y1, m1, d1] = a.split("-").map(Number);
+    const [y2, m2, d2] = b.split("-").map(Number);
+    return Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / 86_400_000) + 1;
+  };
+  for (const [preset, length] of [["today", 1], ["yesterday", 1], ["7d", 7], ["14d", 14], ["30d", 30], ["90d", 90]] as const) {
+    const r = resolveRange({ preset, available, today: "2026-10-22" });
+    assert.equal(span(r.start, r.end), length, `${preset} selection`);
+    assert.equal(span(r.priorStart, r.priorEnd), length, `${preset} comparison must match its selection`);
+    assert.equal(r.notice, null, `${preset} should need no adjustment`);
+  }
+});
+
+test(`[${ZONE}] calendar presets compare against the same calendar stretch`, () => {
+  const available = { first: "2024-10-01", last: "2026-10-22" };
+  const month = resolveRange({ preset: "month", available, today: "2026-10-22" });
+  assert.deepEqual([month.start, month.end], ["2026-10-01", "2026-10-22"]);
+  assert.deepEqual([month.priorStart, month.priorEnd], ["2025-10-01", "2025-10-22"]);
+
+  const year = resolveRange({ preset: "year", available, today: "2026-10-22" });
+  assert.deepEqual([year.start, year.end], ["2026-01-01", "2026-10-22"]);
+  assert.deepEqual([year.priorStart, year.priorEnd], ["2025-01-01", "2025-10-22"]);
+  // Not the 295 days immediately before January, which are a different season.
+  assert.equal(year.comparison, "same-period-last-year");
+});

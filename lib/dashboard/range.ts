@@ -118,6 +118,16 @@ export type ResolvedRange = {
    */
   requiredStart: string;
   /**
+   * Whether the comparison window is actually covered by the data.
+   *
+   * A comparison period can be computed for any selection; that is arithmetic.
+   * Whether rows exist for it is a separate question, and the answer was never
+   * asked. When the prior window reaches back before the stored history every
+   * metric divides by an absent total, and the screen reports +100% growth and
+   * "₹0 prior" for a business that was trading normally.
+   */
+  comparisonComplete: boolean;
+  /**
    * What the comparison window represents, so the screen can say so.
    *
    * A rolling window compares against the days immediately before it, which is
@@ -149,6 +159,7 @@ const EMPTY: ResolvedRange = {
   days: 0,
   notice: null,
   requiredStart: "",
+  comparisonComplete: false,
   comparison: "none",
 };
 
@@ -290,6 +301,12 @@ export function resolveRange(request: RangeRequest): ResolvedRange {
     requiredStart = addDays(desiredStart, -desiredDays);
   }
 
+  // Sound only when the whole prior window sits inside the data. A partially
+  // covered comparison is worse than none: it looks precise and understates
+  // the earlier period by however much is missing.
+  const comparisonComplete =
+    comparison !== "none" && Boolean(priorStart) && priorStart >= dataStart && priorEnd <= dataEnd;
+
   return {
     start,
     end,
@@ -298,6 +315,7 @@ export function resolveRange(request: RangeRequest): ResolvedRange {
     days,
     notice: notices.length ? notices.join(" ") : null,
     requiredStart,
+    comparisonComplete,
     comparison,
   };
 }
