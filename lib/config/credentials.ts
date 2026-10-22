@@ -20,8 +20,7 @@ export type Platform =
   | "fastrr"
   | "news"
   | "database"
-  | "app"
-  | "legacy";
+  | "app";
 
 export type CredentialSpec = {
   /** Environment variable name. This is the string you set in Vercel. */
@@ -345,30 +344,7 @@ export const CREDENTIALS: CredentialSpec[] = [
     rotateAfterDays: null,
     source:
       "Comma-separated RSS/Atom URLs. Leave unset to use the built-in India retail and D2C feed list.",
-  },
-
-  // ------------------------------------------------------------- legacy
-  {
-    key: "AIRTH_API_URL",
-    platform: "legacy",
-    label: "Apps Script web app URL",
-    required: false,
-    secret: false,
-    validate: matches(/^https:\/\/script\.google\.com\//, "Expected a script.google.com URL."),
-    rotateAfterDays: null,
-    source:
-      "Apps Script → Deploy → Manage deployments → Web app URL. Retire once every platform is migrated.",
-  },
-  {
-    key: "AIRTH_API_TOKEN",
-    platform: "legacy",
-    label: "Apps Script API token",
-    required: false,
-    secret: true,
-    validate: nonEmpty("Token"),
-    rotateAfterDays: 90,
-    source: "Apps Script → run createAIRTHAppApiToken(). Running it again invalidates the old token.",
-  },
+  }
 ];
 
 const BY_KEY = new Map(CREDENTIALS.map((spec) => [spec.key, spec]));

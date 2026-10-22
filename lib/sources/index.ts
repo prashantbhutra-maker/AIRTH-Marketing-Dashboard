@@ -1,16 +1,21 @@
 /**
  * Where dashboard data comes from.
  *
- * The migration off Apps Script cannot be a single cutover — five platforms move
- * at different speeds, and the team needs a working dashboard the whole time.
- * So reads go through this layer, which prefers Postgres for any dataset that
- * has been migrated and silently falls back to the Apps Script endpoint for
- * anything that has not.
+ * Postgres. That is the whole answer, and it is deliberate.
  *
- * Practically: port one connector, run its cron, and that dataset starts being
- * served from Postgres on the next request. Nothing else changes, and no
- * deployment is needed to flip it. If a migration turns out to be wrong, empty
- * the table and reads fall back to Apps Script again.
+ * This layer used to prefer Postgres and fall back to the Apps Script web app
+ * for anything not yet migrated, which was the right shape while five
+ * platforms were being ported one at a time. Every connector now writes to
+ * Postgres, so the fallback had stopped being a safety net and become a
+ * liability: a second system to keep alive, two more credentials to rotate,
+ * and — because it fired whenever a table was merely empty — a network round
+ * trip on precisely the path that was already failing.
+ *
+ * Removing it also removes a way to be wrong. A fallback masks a broken
+ * database read as a slow one, and reports the second source's emptiness as
+ * though it were the first's. Now a failed read throws, the route turns it
+ * into an error the screen can show, and an empty result means exactly one
+ * thing: nothing has been synced for that range.
  */
 
 import type {
@@ -24,9 +29,8 @@ import type {
 } from "@/lib/dashboard/types";
 import { databaseConfigured } from "@/lib/db/client";
 import * as postgres from "./postgres";
-import * as appsScript from "./apps-script";
 
-export type SourceName = "postgres" | "apps-script" | "none";
+export type SourceName = "postgres" | "none";
 
 export type Sourced<T> = {
   value: T;
@@ -35,43 +39,35 @@ export type Sourced<T> = {
 };
 
 /**
- * Tries Postgres, falls back to Apps Script, and treats "migrated but empty" as
- * a miss rather than an answer — otherwise a table created before its first sync
- * would report zero revenue instead of deferring to the source that still has it.
+ * Fails loudly when there is no database.
+ *
+ * Without a second source this is not a degraded mode, it is a broken
+ * install — and an empty dashboard would misreport it as a quiet week.
  */
-async function preferPostgres<T>(
-  fromPostgres: () => Promise<T>,
-  fromAppsScript: () => Promise<T>,
-  isEmpty: (value: T) => boolean,
-): Promise<Sourced<T>> {
-  if (databaseConfigured()) {
-    try {
-      const value = await fromPostgres();
-      if (!isEmpty(value)) return { value, from: "postgres" };
-    } catch (error) {
-      // A broken database must not blank the dashboard while Apps Script still works.
-      console.error("[sources] Postgres read failed, falling back to Apps Script:", error);
-    }
+function requireDatabase(): void {
+  if (!databaseConfigured()) {
+    throw new Error(
+      "DATABASE_URL is not configured. Every dataset is read from Postgres; there is no fallback source.",
+    );
   }
+}
 
-  try {
-    const value = await fromAppsScript();
-    return { value, from: isEmpty(value) ? "none" : "apps-script" };
-  } catch (error) {
-    console.error("[sources] Apps Script read failed:", error);
-    throw error;
-  }
+/**
+ * Tags a result with where it came from.
+ *
+ * "none" means the query succeeded and returned nothing, which is different
+ * from a failure — failures throw from here and are rendered as errors.
+ */
+function sourced<T>(value: T, isEmpty: (value: T) => boolean): Sourced<T> {
+  return { value, from: isEmpty(value) ? "none" : "postgres" };
 }
 
 const emptyArray = (value: unknown[]) => value.length === 0;
 
 /** Daily rollup — the series every chart and metric card is built from. */
 export async function getDaily(days: number): Promise<Sourced<Day[]>> {
-  return preferPostgres(
-    () => postgres.daily(days),
-    () => appsScript.daily(days),
-    emptyArray,
-  );
+  requireDatabase();
+  return sourced(await postgres.daily(days), emptyArray);
 }
 
 /**
@@ -81,25 +77,21 @@ export async function getDaily(days: number): Promise<Sourced<Day[]>> {
  * years of history every ten seconds.
  */
 export async function getRealtime(): Promise<Sourced<Realtime | undefined>> {
-  return preferPostgres(
-    () => postgres.realtime(),
-    () => appsScript.realtime(),
-    (value) => value === undefined,
-  );
+  requireDatabase();
+  return sourced(await postgres.realtime(), (value) => value === undefined);
 }
 
 export async function getSourceStatus(): Promise<Sourced<SourceStatus[]>> {
-  return preferPostgres(
-    () => postgres.sourceStatus(),
-    () => appsScript.sourceStatus(),
-    emptyArray,
-  );
+  requireDatabase();
+  return sourced(await postgres.sourceStatus(), emptyArray);
 }
 
 /**
- * The datasets below exist only in Postgres. The Apps Script API never exposed
- * them, so there is nothing to fall back to — an empty array means "not migrated
- * yet", and the UI says so rather than inventing a ranking.
+ * The datasets below return an empty array rather than throwing.
+ *
+ * They each drive one panel, and a missing panel should not take the whole
+ * screen down — unlike the daily series above, which every chart is built
+ * from and whose absence has to be reported.
  */
 
 export async function getGeo(start: string, end: string): Promise<GeoRow[]> {

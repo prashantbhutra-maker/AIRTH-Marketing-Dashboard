@@ -232,13 +232,12 @@ each connector last succeeded and what the error was if it did not.
 
 ## Step 5 — Retire the Apps Scripts
 
-Only when every platform has been verified against the old numbers for a few days.
+Done. The fallback was removed once every connector wrote to Postgres.
 
-1. Remove `AIRTH_API_URL` and `AIRTH_API_TOKEN` from Vercel.
-2. Confirm the dashboard still renders — Data health should show every connector
-   served from `postgres`.
-3. Delete `lib/sources/apps-script.ts` and its branch in `lib/sources/index.ts`.
-4. Turn off the Apps Script triggers.
+Nothing in the app reads the Apps Script web app any more, and
+`AIRTH_API_URL` / `AIRTH_API_TOKEN` are no longer credentials this project
+knows about. Delete them from Vercel if they are still set, and turn off the
+Apps Script triggers.
 
 Keep the scripts themselves. They are the reference for every API quirk that was
 already solved, and they cost nothing to leave sitting in Drive.

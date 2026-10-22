@@ -60,8 +60,8 @@ lib/
     google-auth.ts        Shared OAuth for the two Google APIs
   sync/                   Connector output -> database. Orchestration only.
     commerce.ts  ads.ts  analytics.ts  window.ts
-  sources/                Where reads come from (see "Migration" below)
-    index.ts  postgres.ts  apps-script.ts
+  sources/                Where reads come from. Postgres, and only Postgres.
+    index.ts  postgres.ts
   metrics/                Pure functions. No I/O, trivially testable.
     range.ts  geo.ts  campaigns.ts  traffic.ts
   insights/engine.ts      Metrics -> recommendations

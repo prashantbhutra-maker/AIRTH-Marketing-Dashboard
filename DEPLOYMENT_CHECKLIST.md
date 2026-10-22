@@ -11,8 +11,8 @@
 
 ## Required Vercel environment variables
 
-- `AIRTH_API_URL` — deployed Apps Script URL ending in `/exec`
-- `AIRTH_API_TOKEN` — current private Apps Script API token
+- `DATABASE_URL` — Postgres connection string. Every dataset is read from it,
+  and there is no fallback source, so the dashboard cannot start without it.
 - `DASHBOARD_PASSWORD` — dashboard user password
 - `SESSION_SECRET` — long random signing secret
 

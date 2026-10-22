@@ -13,7 +13,6 @@
 
 import { NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
-import { getRealtime } from "@/lib/sources";
 import { databaseConfigured } from "@/lib/db/client";
 import { syncRealtime } from "@/lib/sync/analytics";
 import * as postgres from "@/lib/sources/postgres";
@@ -89,14 +88,16 @@ export async function GET() {
       );
     }
 
-    // No database configured yet — the legacy path.
-    const realtime = await getRealtime();
+    // No database. There is no second source to try, and the live panel is a
+    // side feature — so this reports "nothing live" rather than taking the
+    // screen down. The daily route is the one that raises the alarm, because
+    // every chart depends on it.
     return NextResponse.json(
       {
         ok: true,
         generatedAt: new Date().toISOString(),
-        realtime: realtime.value ?? { ga4: { available: false }, fastrr: { available: false } },
-        servedFrom: realtime.from,
+        realtime: { ga4: { available: false }, fastrr: { available: false } },
+        servedFrom: "none",
       },
       { headers: { "Cache-Control": "private, no-store" } },
     );
