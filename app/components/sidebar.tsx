@@ -4,7 +4,7 @@ import type { Section } from "@/lib/dashboard/types";
 const items = [
   ["dashboard", "Overview", "▦"], ["spikes", "Why / Spikes", "⚡"], ["meta", "Meta Ads Center", "◎"], ["google", "Google Ads Center", "G"],
   ["traffic", "Traffic Center", "↗"], ["cvr", "CVR & Geography", "⌁"], ["orderGeo", "Order Geography", "⌖"], ["air", "Air Quality", "≋"],
-  ["checkout", "Checkout Funnel", "▽"], ["news", "News", "✧"], ["shiprocket", "Shiprocket", "◇"],
+  ["checkout", "Checkout Funnel", "▽"], ["news", "News", "✧"], ["outlook", "Outlook & YoY", "◈"], ["shiprocket", "Shiprocket", "◇"],
   ["ga4", "GA4 Realtime", "◉"], ["insights", "Insights", "✦"], ["health", "Data health", "⊙"], ["maintenance", "Maintenance", "⚒"],
 ] as const satisfies ReadonlyArray<readonly [Section, string, string]>;
 

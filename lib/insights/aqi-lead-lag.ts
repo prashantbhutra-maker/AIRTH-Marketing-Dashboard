@@ -59,14 +59,6 @@ const MIN_OBSERVATIONS = 40;
 /** A zone needs real order volume before any of this means anything. */
 const MIN_TOTAL_ORDERS = 60;
 
-/**
- * Base bar before the lag search is paid for.
- *
- * 1.96 is the conventional two-sided five percent. The correction below raises
- * what a reported result must clear.
- */
-const BASE_Z = 1.96;
-
 /** Air at or above this is worth responding to; below it nobody notices. */
 const MIN_PM25 = 60;
 
@@ -92,6 +84,8 @@ function addDays(iso: string, delta: number): string {
  * That is the right direction to err when the output is a budget decision.
  */
 export function thresholdFor(lagsSearched: number): number {
+  // One lag gives back the conventional two-sided five percent, 1.96. Each
+  // additional lag searched raises the bar a reported result must clear.
   // Normal quantile for a two-sided test at 0.05 / lags, by bisection. Cheap,
   // exact enough, and avoids importing a statistics package for one number.
   const target = 0.05 / Math.max(1, lagsSearched);

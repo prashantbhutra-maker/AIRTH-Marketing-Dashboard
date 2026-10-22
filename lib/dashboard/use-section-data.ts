@@ -84,6 +84,8 @@ const NEEDS: Record<Section, Array<keyof typeof LOADERS>> = {
   air: [],
   // Reads its own route, and ignores the date bar entirely.
   news: [],
+  // Reads its own route; the forecast needs more history than the shared payload holds.
+  outlook: [],
   shiprocket: [],
   ga4: ["traffic"],
   insights: ["campaigns", "geo", "traffic", "news", "spikes"],
