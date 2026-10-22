@@ -13,6 +13,7 @@
 
 import type { ConnectorHealthView } from "@/lib/dashboard/types";
 import { Panel } from "../ui";
+import { excludedChannels } from "@/lib/metrics/sales-channel";
 
 /** "3 days ago", "7 hours ago" — enough to judge, not a timestamp to decode. */
 function lastSeen(ageHours: number | null): string {
@@ -55,6 +56,16 @@ export function Health({ connectors = [] }: { connectors?: ConnectorHealthView[]
         A source reads as connected only while its data is still arriving — credentials that are present and
         well-formed are not evidence that a connector works. Keys are set in the Vercel dashboard under
         Settings → Environment Variables; their names and values are deliberately not shown here or sent to the browser.
+      </p>
+      {/* Stated rather than left for somebody to discover. An unexplained gap
+          between Shopify's own total and this one is how a dashboard loses
+          the benefit of the doubt. */}
+      <p className="footnote">
+        <strong>Excluded from every revenue figure:</strong> orders whose sales channel is{" "}
+        {excludedChannels().map((name) => name.replace(/\b\w/g, (c) => c.toUpperCase())).join(", ")}.
+        These are offline sales written into Shopify by the internal admin tool — they never saw an ad,
+        a session or a checkout, so counting them as online revenue would inflate the total and distort
+        AOV, conversion rate and ROAS. Totals here will therefore sit below Shopify&rsquo;s own, by design.
       </p>
     </Panel>
   </div>;

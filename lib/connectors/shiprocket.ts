@@ -11,6 +11,7 @@
 
 import { requestJson, ConnectorError } from "@/lib/http/client";
 import { readCredential, requireCredential } from "@/lib/config/credentials";
+import { isOfflineChannel } from "@/lib/metrics/sales-channel";
 import { REPORTING_TIME_ZONE } from "@/lib/metrics/range";
 import { getSql } from "@/lib/db/client";
 
@@ -206,6 +207,13 @@ async function login(force = false): Promise<string> {
 type ShiprocketOrder = {
   id?: number | string;
   channel_order_id?: string;
+  /**
+   * The storefront or tool the order came from. Shiprocket has used several
+   * spellings across account vintages, so all are read and any match excludes.
+   */
+  channel_name?: string;
+  channel?: string;
+  sales_channel?: string;
   created_at?: string;
   status?: string;
   total?: number | string;
@@ -344,6 +352,12 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
       // for orders created directly in Shiprocket rather than via the store.
       const key = String(order.id ?? order.channel_order_id ?? "");
       if (!key) continue;
+
+      // Offline sales routed through the internal admin tool. Excluded for the
+      // same reason as in the Shopify connector: they never saw an ad, a
+      // session or a checkout, and counting them as online revenue inflates
+      // the total while wrecking AOV and conversion rate.
+      if (isOfflineChannel(order.channel_name, order.channel, order.sales_channel)) continue;
 
       collected.set(key, {
         date,

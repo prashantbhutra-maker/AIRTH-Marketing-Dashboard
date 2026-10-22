@@ -14,6 +14,7 @@
 import { requestJson } from "@/lib/http/client";
 import { readCredential, requireCredential } from "@/lib/config/credentials";
 import { REPORTING_TIME_ZONE, shiftDays } from "@/lib/metrics/range";
+import { isOfflineChannel } from "@/lib/metrics/sales-channel";
 
 const API_VERSION = "2025-07";
 const PAGE_SIZE = 250;
@@ -27,6 +28,11 @@ type ShopifyOrder = {
   cancelledAt: string | null;
   test: boolean;
   displayFinancialStatus: string | null;
+  sourceName?: string | null;
+  app?: { name?: string | null } | null;
+  channelInformation?: {
+    channelDefinition?: { channelName?: string | null; handle?: string | null } | null;
+  } | null;
   currentTotalPriceSet?: Money;
   totalRefundedSet?: Money;
   shippingAddress?: { country?: string; province?: string; city?: string; zip?: string } | null;
@@ -60,6 +66,12 @@ query AIRTHOrders($cursor: String, $search: String!) {
       cancelledAt
       test
       displayFinancialStatus
+      // Three places an order's origin can be recorded, because which one
+      // carries the label depends on how the integration was built. Any match
+      // excludes; see lib/metrics/sales-channel.
+      sourceName
+      app { name }
+      channelInformation { channelDefinition { channelName handle } }
       currentTotalPriceSet { shopMoney { amount currencyCode } }
       totalRefundedSet { shopMoney { amount currencyCode } }
       shippingAddress { country province city zip }
@@ -244,6 +256,15 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
 
   return orders
     .filter((order) => !order.test)
+    // Offline sales written into Shopify by the internal admin tool. Dropped
+    // here rather than filtered on read, so they never reach the database and
+    // cannot leak into a metric nobody thought to filter.
+    .filter((order) => !isOfflineChannel(
+      order.sourceName,
+      order.app?.name,
+      order.channelInformation?.channelDefinition?.channelName,
+      order.channelInformation?.channelDefinition?.handle,
+    ))
     .map((order) => {
       // Order attributes first: with a headless checkout they are the only
       // populated source. The journey path stays as a fallback for any order
