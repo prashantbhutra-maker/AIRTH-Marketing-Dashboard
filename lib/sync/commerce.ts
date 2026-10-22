@@ -71,7 +71,7 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
     shopify.configured() ? shopify.fetchOrders(startDate, endDate) : Promise.resolve([]),
   ]);
 
-  const shiprocketOrders =
+  const shiprocketAll =
     shiprocketResult.status === "fulfilled" ? shiprocketResult.value : [];
   if (shiprocketResult.status === "rejected") {
     warnings.push(`Shiprocket: ${shiprocketResult.reason}`);
@@ -85,9 +85,54 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   // with nothing anywhere saying so.
   const officialFailed = shiprocketResult.status === "rejected";
 
-  const shopifyOrders = shopifyResult.status === "fulfilled" ? shopifyResult.value : [];
+  const shopifyAll = shopifyResult.status === "fulfilled" ? shopifyResult.value : [];
   if (shopifyResult.status === "rejected") {
     warnings.push(`Shopify: ${shopifyResult.reason}`);
+  }
+
+  // ------------------------------------------- offline sales, removed once
+  //
+  // An internal admin tool writes offline sales into Shopify. Shopify is the
+  // only system that knows: Shiprocket receives the same orders through the
+  // integration and records the integration's name, not Shopify's sub-channel,
+  // so by itself it cannot tell a showroom sale from a website one.
+  //
+  // Done here rather than inside the connectors so both fetches stay parallel
+  // and one rule governs both sources — a filter in each would drift, and the
+  // two would quietly disagree about the day's revenue.
+  const offlineOrders = shopifyAll.filter((order) => order.offline);
+  const shopifyOrders = shopifyAll.filter((order) => !order.offline);
+
+  // Both the display name and its digits, because Shiprocket's channel_order_id
+  // format varies with the integration's vintage.
+  const excludedIds = new Set<string>();
+  for (const order of offlineOrders) {
+    if (order.name) {
+      excludedIds.add(order.name);
+      const digits = order.name.replace(/\D/g, "");
+      if (digits) excludedIds.add(digits);
+    }
+    if (order.orderId) excludedIds.add(order.orderId);
+  }
+
+  const shiprocketOrders = excludedIds.size
+    ? shiprocketAll.filter((order) => {
+        const id = String(order.orderId ?? "").trim();
+        if (!id) return true;
+        if (excludedIds.has(id)) return false;
+        const digits = id.replace(/\D/g, "");
+        return !(digits && excludedIds.has(digits));
+      })
+    : shiprocketAll;
+
+  if (offlineOrders.length) {
+    // Recorded, not silent. A revenue total that dropped with no explanation
+    // is indistinguishable from a broken sync.
+    warnings.push(
+      `Excluded ${offlineOrders.length} offline order${offlineOrders.length === 1 ? "" : "s"} ` +
+      `worth ₹${Math.round(offlineOrders.reduce((sum, o) => sum + o.revenue, 0)).toLocaleString("en-IN")} ` +
+      `from the internal admin tool.`,
+    );
   }
 
   // ---------------------------------------------------- official commerce

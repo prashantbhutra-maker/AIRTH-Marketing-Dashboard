@@ -80,3 +80,21 @@ test(`[${ZONE}] the excluded list is reportable, not hidden`, () => {
   assert.ok(names.length >= 1);
   assert.ok(names.some((name) => name.includes("airth admin dashboard")));
 });
+
+test(`[${ZONE}] order ids match across the two systems' formats`, () => {
+  // Shopify shows "#17592"; Shiprocket stores "17592", the full name, or its
+  // own numeric id depending on when the integration was set up. The digits
+  // are the only thing both agree on, and an order number is unique within a
+  // store so comparing them cannot match across orders.
+  const excluded = new Set(["#17592", "17592"]);
+  const matches = (id: string) => {
+    if (excluded.has(id)) return true;
+    const digits = id.replace(/\D/g, "");
+    return digits.length > 0 && excluded.has(digits);
+  };
+  assert.equal(matches("#17592"), true, "Shopify's own form");
+  assert.equal(matches("17592"), true, "bare digits");
+  assert.equal(matches("AIRTH-17592"), true, "a prefixed variant");
+  assert.equal(matches("17593"), false, "the next order must not be caught");
+  assert.equal(matches(""), false, "a blank id excludes nothing");
+});

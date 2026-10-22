@@ -227,6 +227,20 @@ type ShiprocketOrder = {
 
 type OrdersResponse = { data?: ShiprocketOrder[]; meta?: { pagination?: { total_pages?: number } } };
 
+/**
+ * Whether an order id matches one of the excluded ones.
+ *
+ * The two systems do not agree on format: Shopify's display name is "#17592"
+ * while Shiprocket may store "17592", the full name, or its own numeric id.
+ * Comparing the digits covers every pairing without matching across orders,
+ * because an order number is unique within the store.
+ */
+function matchesExcluded(orderId: string, excluded: ReadonlySet<string>): boolean {
+  if (excluded.has(orderId)) return true;
+  const digits = orderId.replace(/\D/g, "");
+  return digits.length > 0 && excluded.has(digits);
+}
+
 /** Runs a request, re-authenticating once if the cached token has been revoked. */
 async function authorised<T>(work: (token: string) => Promise<T>): Promise<T> {
   try {
@@ -314,7 +328,19 @@ export type NormalisedShiprocketOrder = {
  * What actually works, and what the Apps Script connector did: page from the
  * newest order backwards and stop once a page is entirely older than the range.
  */
-export async function fetchOrders(startDate: string, endDate: string): Promise<NormalisedShiprocketOrder[]> {
+export async function fetchOrders(
+  startDate: string,
+  endDate: string,
+  /**
+   * Order identifiers Shopify has flagged as offline.
+   *
+   * Shiprocket receives these orders from Shopify and records the integration
+   * name, not Shopify's sub-channel, so it cannot tell them apart by itself.
+   * Matched loosely — Shiprocket stores "#17592", "17592" or the numeric id
+   * depending on the integration's vintage — so every form is compared.
+   */
+  excludeOrderIds: ReadonlySet<string> = new Set(),
+): Promise<NormalisedShiprocketOrder[]> {
   // Keyed by order id, not appended blindly.
   //
   // Shiprocket pages by offset (?page=1, page=2 …), so an order placed while
@@ -353,10 +379,16 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
       const key = String(order.id ?? order.channel_order_id ?? "");
       if (!key) continue;
 
-      // Offline sales routed through the internal admin tool. Excluded for the
-      // same reason as in the Shopify connector: they never saw an ad, a
-      // session or a checkout, and counting them as online revenue inflates
-      // the total while wrecking AOV and conversion rate.
+      // Offline sales routed through the internal admin tool, excluded two ways
+      // because neither alone is reliable.
+      //
+      // First: anything Shopify flagged. This is the one that actually works,
+      // since Shopify is where the channel is recorded.
+      const channelOrderId = String(order.channel_order_id ?? "").trim();
+      if (channelOrderId && matchesExcluded(channelOrderId, excludeOrderIds)) continue;
+
+      // Second: Shiprocket's own channel fields, in case an account does carry
+      // the label. Costs nothing and catches orders that never reached Shopify.
       if (isOfflineChannel(order.channel_name, order.channel, order.sales_channel)) continue;
 
       collected.set(key, {

@@ -215,6 +215,20 @@ function utmFromAttributes(
 export type NormalisedOrder = {
   date: string;
   orderId: string;
+  /**
+   * The order's display name, "#17592". Shiprocket records this as its
+   * channel_order_id, so it is the only reliable key between the two systems.
+   */
+  name: string;
+  /**
+   * An offline sale written into Shopify by the internal admin tool.
+   *
+   * Flagged rather than dropped here. Shiprocket receives these orders from
+   * Shopify and records the *integration* name, not Shopify's sub-channel, so
+   * it has no way to recognise them on its own — the sync passes these
+   * identifiers across.
+   */
+  offline: boolean;
   revenue: number;
   cancelled: boolean;
   refunded: number;
@@ -256,15 +270,6 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
 
   return orders
     .filter((order) => !order.test)
-    // Offline sales written into Shopify by the internal admin tool. Dropped
-    // here rather than filtered on read, so they never reach the database and
-    // cannot leak into a metric nobody thought to filter.
-    .filter((order) => !isOfflineChannel(
-      order.sourceName,
-      order.app?.name,
-      order.channelInformation?.channelDefinition?.channelName,
-      order.channelInformation?.channelDefinition?.handle,
-    ))
     .map((order) => {
       // Order attributes first: with a headless checkout they are the only
       // populated source. The journey path stays as a fallback for any order
@@ -279,6 +284,13 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
       return {
         date: reportingDate(order.createdAt),
         orderId: order.id,
+        name: String(order.name ?? ""),
+        offline: isOfflineChannel(
+          order.sourceName,
+          order.app?.name,
+          order.channelInformation?.channelDefinition?.channelName,
+          order.channelInformation?.channelDefinition?.handle,
+        ),
         revenue: amount(order.currentTotalPriceSet),
         cancelled: Boolean(order.cancelledAt),
         refunded: amount(order.totalRefundedSet),
