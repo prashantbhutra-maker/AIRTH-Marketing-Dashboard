@@ -108,6 +108,16 @@ export type ResolvedRange = {
   /** Set when the request was adjusted, so the UI can explain itself. */
   notice: string | null;
   /**
+   * The earliest date this selection and its comparison would need, before any
+   * clamping — including the prior-year window a calendar preset implies.
+   *
+   * Deliberately *not* clamped to the loaded data. The client widens its
+   * history from this, and a clamped value would feed back into itself: the
+   * window could only ever ask for what it already had, which is how "This
+   * Year" pinned itself to the loaded 120 days and reported June as January.
+   */
+  requiredStart: string;
+  /**
    * What the comparison window represents, so the screen can say so.
    *
    * A rolling window compares against the days immediately before it, which is
@@ -138,6 +148,7 @@ const EMPTY: ResolvedRange = {
   priorEnd: "",
   days: 0,
   notice: null,
+  requiredStart: "",
   comparison: "none",
 };
 
@@ -204,6 +215,11 @@ export function resolveRange(request: RangeRequest): ResolvedRange {
     start = addDays(end, -(spec.days - 1));
   }
 
+  // Captured before the clamp below rewrites them. What the selection asked
+  // for has to survive, or the client can never discover it needs more.
+  const desiredStart = start;
+  const desiredEnd = end;
+
   // Clamp into what exists, explaining any adjustment.
   if (end > dataEnd) {
     end = dataEnd;
@@ -256,6 +272,24 @@ export function resolveRange(request: RangeRequest): ResolvedRange {
     comparison = "preceding";
   }
 
+  // What this selection would need if the history were long enough.
+  //
+  // Built from the desired window, never the clamped one, and it accounts for
+  // the comparison period: "This Year" against the same period last year
+  // reaches back to January of the previous year, which is nearly two years of
+  // rows even though the selection itself is ten months.
+  let requiredStart: string;
+  if (preset === "all") {
+    requiredStart = dataStart;
+  } else if (hasExplicit) {
+    requiredStart = priorStart < desiredStart ? priorStart : desiredStart;
+  } else if (preset === "month" || preset === "year") {
+    requiredStart = shiftYears(desiredStart, 1);
+  } else {
+    const desiredDays = daysBetween(desiredStart, desiredEnd);
+    requiredStart = addDays(desiredStart, -desiredDays);
+  }
+
   return {
     start,
     end,
@@ -263,6 +297,7 @@ export function resolveRange(request: RangeRequest): ResolvedRange {
     priorEnd,
     days,
     notice: notices.length ? notices.join(" ") : null,
+    requiredStart,
     comparison,
   };
 }

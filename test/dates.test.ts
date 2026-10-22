@@ -183,3 +183,62 @@ test(`[${ZONE}] no preset reaches past the data or into the future`, () => {
     assert.ok(r.start <= r.end, `${preset} is inverted`);
   }
 });
+
+test(`[${ZONE}] This Year asks for history back to last January`, () => {
+  // The bug this exists to prevent: only 120 days were loaded, so "This Year"
+  // clamped to 24 Jun 2026, announced "Data begins 2026-06-24", and reported
+  // four months as a year. requiredStart must describe what the selection
+  // needs, never what happens to be loaded.
+  const available = { first: "2026-06-24", last: "2026-10-22" };
+  const resolved = resolveRange({ preset: "year", available, today: "2026-10-22" });
+
+  assert.equal(resolved.requiredStart, "2025-01-01",
+    "This Year against the same period last year reaches back to the previous January");
+  assert.ok(resolved.requiredStart < available.first,
+    "which is further back than the loaded window, so the client must widen");
+});
+
+test(`[${ZONE}] requiredStart ignores the clamp entirely`, () => {
+  // Clamped values must never feed the widening: the window could then only
+  // ask for what it already had, and would never grow.
+  const narrow = resolveRange({ preset: "year", available: { first: "2026-06-24", last: "2026-10-22" }, today: "2026-10-22" });
+  const wide = resolveRange({ preset: "year", available: { first: "2024-01-01", last: "2026-10-22" }, today: "2026-10-22" });
+  assert.equal(narrow.requiredStart, wide.requiredStart,
+    "the same preset needs the same history however much is currently loaded");
+});
+
+test(`[${ZONE}] a rolling preset asks for its own length again, for the comparison`, () => {
+  const available = { first: "2020-01-01", last: "2026-10-22" };
+  const resolved = resolveRange({ preset: "30d", available, today: "2026-10-22" });
+  // 30 days selected, 30 before it to compare against.
+  assert.equal(resolved.requiredStart, "2026-08-24");
+  assert.ok(resolved.requiredStart <= resolved.priorStart);
+});
+
+test(`[${ZONE}] This Month reaches back to the same month last year`, () => {
+  const available = { first: "2020-01-01", last: "2026-10-22" };
+  const resolved = resolveRange({ preset: "month", available, today: "2026-10-22" });
+  assert.equal(resolved.start, "2026-10-01");
+  assert.equal(resolved.requiredStart, "2025-10-01");
+});
+
+test(`[${ZONE}] an explicit comparison window is included in what is required`, () => {
+  const available = { first: "2020-01-01", last: "2026-10-22" };
+  const resolved = resolveRange({
+    preset: "custom",
+    customStart: "2026-09-01", customEnd: "2026-09-30",
+    compareStart: "2024-09-01", compareEnd: "2024-09-30",
+    available, today: "2026-10-22",
+  });
+  assert.equal(resolved.requiredStart, "2024-09-01",
+    "the comparison reaches further back than the selection and decides");
+});
+
+test(`[${ZONE}] All Time requires only what exists`, () => {
+  // Everything ever recorded has nothing before it, so there is nothing more
+  // to fetch — asking for more would loop forever against a fixed start.
+  const available = { first: "2024-03-05", last: "2026-10-22" };
+  const resolved = resolveRange({ preset: "all", available, today: "2026-10-22" });
+  assert.equal(resolved.requiredStart, "2024-03-05");
+  assert.equal(resolved.comparison, "none");
+});

@@ -98,13 +98,29 @@ export default function DashboardClient() {
     [rows, resolved],
   );
 
-  // A custom range reaching further back than the loaded history widens it once,
+  // A selection reaching further back than the loaded history widens it once,
   // rather than every screen paying for two years of rows it will never show.
-  // In an effect, not during render — ensureHistoryFrom sets state.
-  const earliestNeeded = preset === "all" ? (payload.availableRange?.from || compareStart || start) : (compareStart || start);
+  //
+  // Driven by resolved.requiredStart, not by the custom date inputs. Those are
+  // empty for every preset, so the widening only ever fired for custom ranges
+  // — which meant "This Year" silently showed whatever happened to be loaded
+  // and announced the clamp as though the data stopped there.
+  // In an effect, not during render: ensureHistoryFrom sets state.
+  const earliestNeeded = preset === "all"
+    ? (payload.availableRange?.from || resolved.requiredStart)
+    : resolved.requiredStart;
   useEffect(() => {
     if (earliestNeeded) ensureHistoryFrom(earliestNeeded);
   }, [earliestNeeded, ensureHistoryFrom]);
+
+  // True while a wider window has been asked for but has not arrived.
+  //
+  // The clamp notice is accurate at that instant and still wrong to show: the
+  // data does not begin in June, it has not finished loading. Saying so sends
+  // the reader looking for missing history that is on its way.
+  const wideningHistory = Boolean(
+    historyLoaded && available && earliestNeeded && earliestNeeded < available.first,
+  );
 
   // Say how old the numbers are once they are genuinely behind. Presenting
   // yesterday's figures as today's is the failure mode worth guarding against.
@@ -167,7 +183,9 @@ export default function DashboardClient() {
           changes. Showing the selector there implies the answer depends on it. */}
       {dataSection && <RangeBar preset={preset} setPreset={setPreset} start={start} end={end} setStart={setStart} setEnd={setEnd} compareStart={compareStart} compareEnd={compareEnd} setCompareStart={setCompareStart} setCompareEnd={setCompareEnd} range={range} bounds={available} />}
       {staleNotice && <div className="notice warn"><strong>Data is {staleNotice}.</strong> {payload.freshness?.lastError ? `Last sync failed: ${payload.freshness.lastError}` : "A refresh runs automatically; press ↻ to force one now."}</div>}
-      {resolved.notice && <div className="notice"><strong>Date range adjusted.</strong> {resolved.notice}</div>}
+      {wideningHistory
+        ? <div className="notice"><strong>Loading more history.</strong> This range reaches further back than what is loaded; the figures will fill in.</div>
+        : resolved.notice && <div className="notice"><strong>Date range adjusted.</strong> {resolved.notice}</div>}
       {status === "error" && <div className="notice error"><strong>Last refresh failed.</strong> {payload.error}</div>}
       {/* Three states, not two. "Still fetching" and "fetched, and there is
           nothing" look identical to the reader but mean opposite things. */}
