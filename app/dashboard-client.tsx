@@ -26,6 +26,7 @@ import { Conversion } from "./components/sections/conversion";
 import { Shiprocket } from "./components/sections/shiprocket";
 import { OrderGeography } from "./components/sections/order-geography";
 import { CheckoutFunnel } from "./components/sections/checkout-funnel";
+import { AirQuality } from "./components/sections/air-quality";
 import { GA4 } from "./components/sections/ga4";
 import { Insights } from "./components/sections/insights";
 import { SpikesScreen } from "./components/sections/spikes-screen";
@@ -41,6 +42,7 @@ const TITLES: Record<Section, string> = {
   cvr: "Conversion Center",
   orderGeo: "Order Geography",
   checkout: "Checkout Funnel",
+  air: "Air Quality",
   shiprocket: "Shiprocket & checkout",
   ga4: "GA4 Intelligence",
   insights: "Insights & actions",
@@ -208,6 +210,7 @@ function SectionView({
   if (section === "cvr") return <Conversion comparable={comparable} rows={rows} current={current} previous={previous} cities={detail.cities} states={detail.states} geoAvailable={detail.geoAvailable} />;
   if (section === "orderGeo") return <OrderGeography start={start} end={end} />;
   if (section === "checkout") return <CheckoutFunnel start={start} end={end} />;
+  if (section === "air") return <AirQuality start={start} end={end} />;
   if (section === "shiprocket") return <Shiprocket comparable={comparable} rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
   if (section === "ga4") return <GA4 realtime={payload.realtime?.ga4} rows={rows} days={detail.trafficDays} channels={detail.trafficChannels} trend={detail.trafficTrend} />;
   if (section === "maintenance") return <Maintenance />;

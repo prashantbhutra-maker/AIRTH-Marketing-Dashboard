@@ -19,6 +19,7 @@ import type {
 } from "@/lib/dashboard/types";
 import type { OrderGeoRow } from "@/lib/metrics/order-geography";
 import type { FunnelDay } from "@/lib/metrics/checkout-funnel";
+import type { AirQualityRow } from "@/lib/metrics/air-quality";
 import { REPORTING_TIME_ZONE } from "@/lib/metrics/range";
 
 const num = (value: unknown) => Number(value) || 0;
@@ -306,4 +307,96 @@ export async function checkoutFunnel(
     })),
     coverage: span[0]?.first ? { first: String(span[0].first), last: String(span[0].last) } : null,
   };
+}
+
+/**
+ * Stored air-quality readings for a range, plus how far the history reaches.
+ *
+ * Coverage is returned for the same reason the order-geography read returns
+ * it: readings begin when the backfill was first run, so asking for two years
+ * and receiving eight months is correct and otherwise indistinguishable from
+ * a broken filter.
+ */
+export async function airQuality(
+  start: string,
+  end: string,
+): Promise<{ rows: AirQualityRow[]; coverage: { first: string; last: string; days: number } | null }> {
+  const sql = getSql();
+  if (!sql) return { rows: [], coverage: null };
+
+  const rows = await sql`
+    SELECT to_char(date, 'YYYY-MM-DD') AS day, zone, state,
+           pm25_mean, pm25_peak, pm10_mean, category
+    FROM air_quality_daily
+    WHERE date BETWEEN ${start}::date AND ${end}::date
+    ORDER BY date ASC, zone ASC
+  `;
+
+  const span = await sql`
+    SELECT to_char(MIN(date), 'YYYY-MM-DD') AS first,
+           to_char(MAX(date), 'YYYY-MM-DD') AS last,
+           COUNT(DISTINCT date)::int AS days
+    FROM air_quality_daily
+  `;
+
+  return {
+    rows: rows.map((row) => ({
+      date: String(row.day),
+      zone: String(row.zone ?? ""),
+      state: String(row.state ?? ""),
+      pm25Mean: row.pm25_mean === null ? null : num(row.pm25_mean),
+      pm25Peak: row.pm25_peak === null ? null : num(row.pm25_peak),
+      pm10Mean: row.pm10_mean === null ? null : num(row.pm10_mean),
+      category: row.category === null ? null : String(row.category),
+    })),
+    coverage: span[0]?.first
+      ? { first: String(span[0].first), last: String(span[0].last), days: Number(span[0].days) }
+      : null,
+  };
+}
+
+/**
+ * Orders per zone per day, for setting sales beside the air that week.
+ *
+ * Joined on the zone's city list rather than on state: an order from Gurugram
+ * belongs to the Gurugram–Noida–Faridabad reading, not to Haryana at large,
+ * and a Delhi NCR zone spans three states by design.
+ */
+export async function ordersByZone(
+  start: string,
+  end: string,
+  zoneCities: Array<{ zone: string; cities: string[] }>,
+): Promise<Array<{ date: string; zone: string; orders: number; revenue: number }>> {
+  const sql = getSql();
+  if (!sql || !zoneCities.length) return [];
+
+  // One flat lookup table, built in TypeScript and passed as two arrays. A
+  // query assembled by string concatenation per zone would be both slower and
+  // an injection surface for data that ultimately comes from customers.
+  const cityNames: string[] = [];
+  const zoneNames: string[] = [];
+  for (const entry of zoneCities) {
+    for (const city of entry.cities) {
+      cityNames.push(city.toLowerCase());
+      zoneNames.push(entry.zone);
+    }
+  }
+
+  const rows = await sql`
+    SELECT to_char(o.date, 'YYYY-MM-DD') AS day, m.zone,
+           SUM(o.orders)::int AS orders, SUM(o.revenue)::float AS revenue
+    FROM order_geo_daily o
+    JOIN unnest(${cityNames}::text[], ${zoneNames}::text[]) AS m(city, zone)
+      ON lower(o.city) = m.city
+    WHERE o.date BETWEEN ${start}::date AND ${end}::date
+    GROUP BY 1, 2
+    ORDER BY 1 ASC
+  `;
+
+  return rows.map((row) => ({
+    date: String(row.day),
+    zone: String(row.zone),
+    orders: num(row.orders),
+    revenue: num(row.revenue),
+  }));
 }

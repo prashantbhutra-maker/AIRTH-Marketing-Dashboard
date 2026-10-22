@@ -599,3 +599,20 @@
   background: var(--green);
   flex: none;
 }
+
+/* ---------------------------------------------------------------- air quality
+ *
+ * CPCB publishes its own colour language for these bands and people already
+ * read it on every pollution app and news bulletin. Inventing a second one
+ * would mean a reader has to learn which "red" this screen means.
+ *
+ * Severe and Very Poor share the existing red token rather than introducing a
+ * deeper one: the distinction that matters at a glance is "bad enough to act
+ * on", and the band name is printed beside the colour anyway.
+ */
+.aqi-good { color: var(--green); }
+.aqi-satisfactory { color: var(--green); opacity: 0.75; }
+.aqi-moderate { color: var(--amber); }
+.aqi-poor { color: var(--amber); font-weight: 600; }
+.aqi-very-poor { color: var(--red); }
+.aqi-severe { color: var(--red); font-weight: 600; }

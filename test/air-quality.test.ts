@@ -1,0 +1,157 @@
+/**
+ * Air quality summarisation.
+ *
+ * These numbers sit next to sales figures and are meant to explain them, so
+ * the failure that matters is a plausible wrong one: a zone with no readings
+ * appearing to have clean air, a single bad day promoting a clean city to the
+ * top of a media-planning table, or a missing day silently averaged away.
+ */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  isUnhealthy,
+  overallAir,
+  summariseZones,
+  zoneSeries,
+  type AirQualityRow,
+} from "../lib/metrics/air-quality.ts";
+import { AIR_ZONES, categoryForPm25, zoneForCity } from "../lib/metrics/air-zones.ts";
+
+const ZONE = process.env.TZ ?? "(unset)";
+
+const mk = (
+  date: string, zone: string, pm25: number | null, peak: number | null = null, state = "X",
+): AirQualityRow => ({
+  date, zone, state,
+  pm25Mean: pm25,
+  pm25Peak: peak ?? (pm25 === null ? null : pm25 * 1.3),
+  pm10Mean: null,
+  category: categoryForPm25(pm25),
+});
+
+test(`[${ZONE}] zones rank on the range mean, not the latest day`, () => {
+  // A clean city having one bad day must not top a table someone uses to
+  // decide where to spend media money.
+  const rows = [
+    mk("2026-01-01", "Delhi", 180), mk("2026-01-02", "Delhi", 200), mk("2026-01-03", "Delhi", 160),
+    mk("2026-01-01", "Kochi", 20), mk("2026-01-02", "Kochi", 22), mk("2026-01-03", "Kochi", 240),
+  ];
+  const zones = summariseZones(rows);
+  assert.equal(zones[0].zone, "Delhi", "Delhi averages far worse and must rank first");
+  assert.equal(zones[1].zone, "Kochi");
+  assert.equal(zones[1].worstDay?.pm25, 240, "the bad day is still reported");
+  assert.equal(zones[1].worstDay?.date, "2026-01-03");
+});
+
+test(`[${ZONE}] a zone with no usable readings sorts last, not cleanest`, () => {
+  // null must never be read as zero. A broken connector would otherwise make
+  // a city look like the cleanest air in India.
+  const zones = summariseZones([
+    mk("2026-01-01", "Broken", null), mk("2026-01-02", "Broken", null),
+    mk("2026-01-01", "Kochi", 20),
+  ]);
+  assert.equal(zones.at(-1)?.zone, "Broken");
+  assert.equal(zones.at(-1)?.pm25Mean, null);
+  assert.equal(overallAir(zones).cleanest?.zone, "Kochi", "cleanest must be a measured zone");
+});
+
+test(`[${ZONE}] nulls are skipped rather than counted as zero`, () => {
+  const [zone] = summariseZones([
+    mk("2026-01-01", "Delhi", 100), mk("2026-01-02", "Delhi", null), mk("2026-01-03", "Delhi", 200),
+  ]);
+  assert.equal(zone.pm25Mean, 150, "mean of 100 and 200, not of 100, 0 and 200");
+  assert.equal(zone.days, 3, "the missing day is still a day in the range");
+});
+
+test(`[${ZONE}] CPCB bands and the unhealthy threshold agree`, () => {
+  assert.equal(categoryForPm25(30), "Good");
+  assert.equal(categoryForPm25(60), "Satisfactory");
+  assert.equal(categoryForPm25(90), "Moderate");
+  assert.equal(categoryForPm25(120), "Poor");
+  assert.equal(categoryForPm25(250), "Very Poor");
+  assert.equal(categoryForPm25(251), "Severe");
+  // Poor is where CPCB says most people notice discomfort.
+  assert.equal(isUnhealthy("Moderate"), false);
+  assert.equal(isUnhealthy("Poor"), true);
+  assert.equal(isUnhealthy("Severe"), true);
+  assert.equal(isUnhealthy(null), false);
+});
+
+test(`[${ZONE}] unhealthy days are counted against days with a reading`, () => {
+  const [zone] = summariseZones([
+    mk("2026-01-01", "Delhi", 200), // Very Poor
+    mk("2026-01-02", "Delhi", 95),  // Poor
+    mk("2026-01-03", "Delhi", 40),  // Satisfactory
+    mk("2026-01-04", "Delhi", null),
+  ]);
+  assert.equal(zone.unhealthyDays, 2);
+  assert.equal(zone.days, 4);
+  assert.equal(zone.byCategory["Very Poor"], 1);
+  assert.equal(zone.byCategory["Poor"], 1);
+});
+
+test(`[${ZONE}] the latest reading is the newest date, not the last row`, () => {
+  // Rows arrive ordered, but a summary that trusted arrival order would show
+  // a stale day as "now" the moment a backfill wrote out of sequence.
+  const [zone] = summariseZones([
+    mk("2026-01-03", "Delhi", 300), mk("2026-01-01", "Delhi", 100), mk("2026-01-02", "Delhi", 200),
+  ]);
+  assert.equal(zone.latest?.date, "2026-01-03");
+  assert.equal(zone.latest?.pm25, 300);
+  assert.equal(zone.latest?.category, "Severe");
+});
+
+test(`[${ZONE}] peak is the highest hourly peak, not the highest mean`, () => {
+  const [zone] = summariseZones([mk("2026-01-01", "Delhi", 100, 400), mk("2026-01-02", "Delhi", 300, 310)]);
+  assert.equal(zone.peak, 400);
+  assert.equal(zone.worstDay?.pm25, 300, "worst day is still measured on the mean");
+});
+
+test(`[${ZONE}] overall counts zones averaging Poor or worse`, () => {
+  const zones = summariseZones([
+    mk("2026-01-01", "Delhi", 200), mk("2026-01-01", "Ghaziabad", 130),
+    mk("2026-01-01", "Pune", 70), mk("2026-01-01", "Kochi", 20),
+  ]);
+  const overall = overallAir(zones);
+  assert.equal(overall.zones, 4);
+  assert.equal(overall.unhealthyZones, 2, "Delhi and Ghaziabad are above 90");
+  assert.equal(overall.worst?.zone, "Delhi");
+  assert.equal(overall.cleanest?.zone, "Kochi");
+});
+
+test(`[${ZONE}] a zone series is ordered by date and keeps its gaps visible`, () => {
+  const series = zoneSeries([
+    mk("2026-01-03", "Delhi", 300), mk("2026-01-01", "Delhi", 100),
+    mk("2026-01-02", "Mumbai", 50),
+  ], "Delhi");
+  assert.deepEqual(series.map((row) => row.date), ["2026-01-01", "2026-01-03"]);
+  assert.equal(series.length, 2, "Mumbai must not leak into Delhi's series");
+});
+
+test(`[${ZONE}] the four added zones resolve from their order cities`, () => {
+  // Added because orders arrive from these states. If the city mapping is
+  // wrong the readings are collected and then never matched to a sale.
+  for (const [city, expected] of [
+    ["Ludhiana", "Ludhiana"], ["Amritsar", "Ludhiana"],
+    ["Bhubaneswar", "Bhubaneswar"], ["Guwahati", "Guwahati"],
+    ["Panaji", "Panaji"], ["Margao", "Panaji"],
+  ] as const) {
+    assert.equal(zoneForCity(city)?.zone, expected, `${city} should map to ${expected}`);
+  }
+});
+
+test(`[${ZONE}] every zone has usable coordinates and a non-empty city list`, () => {
+  for (const zone of AIR_ZONES) {
+    assert.ok(zone.cities.length > 0, `${zone.zone} has no cities and can never match an order`);
+    assert.ok(zone.latitude > 6 && zone.latitude < 38, `${zone.zone} latitude is outside India`);
+    assert.ok(zone.longitude > 68 && zone.longitude < 98, `${zone.zone} longitude is outside India`);
+  }
+});
+
+test(`[${ZONE}] no two zones share a name`, () => {
+  // The name is the primary key in air_quality_daily, so a duplicate would
+  // silently overwrite one zone's readings with another's.
+  const names = AIR_ZONES.map((zone) => zone.zone);
+  assert.equal(new Set(names).size, names.length);
+});

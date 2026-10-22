@@ -85,6 +85,15 @@ export const AIR_ZONES: AirZone[] = [
   { zone: "Bhopal", state: "Madhya Pradesh", latitude: 23.26, longitude: 77.41, cities: ["Bhopal"] },
   { zone: "Indore", state: "Madhya Pradesh", latitude: 22.72, longitude: 75.86, cities: ["Indore"] },
   { zone: "Nagpur", state: "Maharashtra", latitude: 21.15, longitude: 79.09, cities: ["Nagpur"] },
+
+  // Added because orders arrive from these states and no zone covered them.
+  // Coverage follows where the business sells, not where the map has gaps —
+  // every extra zone is another chance for the spike tracker to find an
+  // air-quality story that is really just noise.
+  { zone: "Ludhiana", state: "Punjab", latitude: 30.90, longitude: 75.86, cities: ["Ludhiana", "Amritsar", "Jalandhar", "Patiala"] },
+  { zone: "Bhubaneswar", state: "Odisha", latitude: 20.30, longitude: 85.82, cities: ["Bhubaneswar", "Cuttack"] },
+  { zone: "Guwahati", state: "Assam", latitude: 26.14, longitude: 91.74, cities: ["Guwahati", "Dispur"] },
+  { zone: "Panaji", state: "Goa", latitude: 15.49, longitude: 73.83, cities: ["Panaji", "Panjim", "Margao", "Vasco Da Gama", "Mapusa"] },
   { zone: "Patna", state: "Bihar", latitude: 25.59, longitude: 85.14, cities: ["Patna"] },
 ];
 
