@@ -8,7 +8,7 @@
 
 import { requireSql } from "@/lib/db/client";
 import { upsert } from "@/lib/db/upsert";
-import { fetchNews, MIN_RELEVANCE } from "@/lib/connectors/news";
+import { fetchNews, isIndian, MIN_RELEVANCE } from "@/lib/connectors/news";
 
 export type NewsSyncResult = {
   items: number;
@@ -70,6 +70,21 @@ export async function syncNews(): Promise<NewsSyncResult> {
   // drinks IPO — sitting above the air quality stories that matter. Cleaned
   // here rather than by hand so the fix travels with the deploy.
   await sql`DELETE FROM news_items WHERE relevance < ${MIN_RELEVANCE}`;
+
+  // Retire stories about other markets, kept before the India gate existed.
+  //
+  // Evaluated in TypeScript rather than as a SQL regex so there is one
+  // implementation of the rule: a second copy in SQL would drift from the one
+  // the crawler applies, and the screen would disagree with the ingest.
+  // The table is small — roughly 600 rows a year — so reading it back costs
+  // nothing next to the seventeen feeds just fetched.
+  const stored = await sql`SELECT url, title, summary, source FROM news_items`;
+  const foreign = stored
+    .filter((row) => !isIndian(String(row.title ?? ""), String(row.summary ?? ""), String(row.source ?? "")))
+    .map((row) => String(row.url));
+  if (foreign.length) {
+    await sql`DELETE FROM news_items WHERE url = ANY(${foreign})`;
+  }
 
   // Kept for years, not a quarter.
   //

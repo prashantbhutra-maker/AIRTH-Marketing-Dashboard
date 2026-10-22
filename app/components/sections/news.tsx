@@ -26,7 +26,9 @@ const LABELS: Record<string, string> = {
   retail: "Category",
 };
 
-const ORDER = ["all", "air-quality", "competitor", "policy", "brand", "health", "retail"];
+// Brand and retail stories still arrive and still show under All; they have
+// no tab of their own because neither had enough in a week to be worth one.
+const ORDER = ["all", "air-quality", "competitor", "policy", "health"];
 
 const WINDOWS: Array<{ days: number; label: string }> = [
   { days: 2, label: "48 hours" },

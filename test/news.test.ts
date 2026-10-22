@@ -9,7 +9,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { classify } from "../lib/connectors/news.ts";
+import { classify, isIndian } from "../lib/connectors/news.ts";
 
 const ZONE = process.env.TZ ?? "(unset)";
 
@@ -104,4 +104,53 @@ test(`[${ZONE}] a court order about pollution still reads as policy, not health`
     classify("Supreme Court pulls up states over pollution harming children's lungs").topic,
     "policy",
   );
+});
+
+test(`[${ZONE}] stories about other markets are dropped`, () => {
+  // Every one of these reached the live screen. The feeds ask Google for the
+  // India edition, which returns stories Indian readers might read — not
+  // stories about India.
+  for (const [title, source] of [
+    ["SHARP Purefit Plasmacluster ($744): Air purifier designed to tackle haze", "Home & Decor Singapore"],
+    ["Singapore Air Quality Alert: Transboundary Haze", "IQAir"],
+    ["Indonesia Wildfires Turn Skies Orange as Toxic Haze Triggers Regional Pollution Crisis", "Firstpost"],
+    ["Oxygen Tanks, Air Purifier Sales Up By 600% In Southeast Asia Amid Indonesia Wildfires Haze", "NDTV"],
+    ["This Air Purifier Is So Effective, Even Guests Recognize the Difference in Air Quality When They Visit", "Real Simple"],
+    ["Yes, the Best Air Purifiers Do Make a Difference in Your Home's Air Quality", "Popular Mechanics"],
+  ] as const) {
+    assert.equal(isIndian(title, "", source), false, `should be dropped: ${title.slice(0, 60)}`);
+  }
+});
+
+test(`[${ZONE}] an Indian outlet reporting abroad is still not Indian news`, () => {
+  // The trap in the list above: Firstpost and NDTV are Indian newsrooms. The
+  // subject decides, not the masthead — a purifier brand in Delhi cannot act
+  // on an Indonesian wildfire.
+  assert.equal(isIndian("Indonesia wildfires choke Southeast Asia", "", "Firstpost"), false);
+  // Unless the story reaches India, in which case it matters again.
+  assert.equal(isIndian("Indonesia haze drifts towards India, Delhi AQI worsens", "", "Firstpost"), true);
+});
+
+test(`[${ZONE}] Indian stories survive the gate`, () => {
+  for (const [title, source] of [
+    ["Air Pollution Alert: Mumbai Struggles With Unhealthy AQI; Delhi Air Quality Turns Severe", "NDTV Profit"],
+    ["Statsguru: Don't blame stubble burning alone for poor air quality", "Business Standard"],
+    ["Air pollution stunts lung growth, harms children's learning: Swaminathan", "Awaz The Voice"],
+    ["CAQM orders Stage III curbs", "The Hindu"],
+    ["Air purifier market to touch 2,000 crore by 2027", "Mint"],
+  ] as const) {
+    assert.equal(isIndian(title, "", source), true, `should be kept: ${title.slice(0, 60)}`);
+  }
+});
+
+test(`[${ZONE}] an Indian institution places a story with no city in it`, () => {
+  // A CAQM directive or an NGT order names no city and is unmistakably Indian.
+  assert.equal(isIndian("NGT seeks response on rising particulate levels", "", "Unknown Outlet"), true);
+  assert.equal(isIndian("GRAP Stage IV invoked as levels cross 450", "", "Unknown Outlet"), true);
+});
+
+test(`[${ZONE}] geography-free stories need an Indian outlet to survive`, () => {
+  // No country, no institution, no currency: the outlet is the only evidence.
+  assert.equal(isIndian("How often should you change a HEPA filter?", "", "Real Simple"), false);
+  assert.equal(isIndian("How often should you change a HEPA filter?", "", "Hindustan Times"), true);
 });

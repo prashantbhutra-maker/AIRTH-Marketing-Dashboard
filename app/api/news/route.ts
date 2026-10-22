@@ -22,8 +22,15 @@ export const dynamic = "force-dynamic";
 /** The crawl can outlive a read; the read does not wait for it either way. */
 export const maxDuration = 60;
 
-/** Topics offered as sections, in the order the screen shows them. */
-const TOPICS = ["air-quality", "competitor", "policy", "health", "brand", "retail"];
+/**
+ * Topics offered as sections, in the order the screen shows them.
+ *
+ * Brand and retail are classified and stored, and appear under All — they
+ * simply do not get a tab. A tab that reads "AIRTH 0" most weeks is a
+ * standing invitation to check something that is almost never there, and an
+ * empty section looks like a broken filter rather than a quiet week.
+ */
+const TOPICS = ["air-quality", "competitor", "policy", "health"];
 
 export async function GET(request: NextRequest) {
   const denied = await requireSession();

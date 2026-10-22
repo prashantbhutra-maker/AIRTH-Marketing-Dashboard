@@ -87,6 +87,49 @@ export type NewsTopic = "brand" | "air-quality" | "health" | "policy" | "competi
  */
 export const MIN_RELEVANCE = 10;
 
+/**
+ * Places that mean the story is not about this market.
+ *
+ * The feeds already ask Google for the India edition, which is not the same as
+ * asking for Indian stories: a Singapore haze alert and an American magazine's
+ * air purifier roundup both match "air quality" and both arrived.
+ */
+const FOREIGN = /\b(singapore|indonesia|malaysia|thailand|vietnam|philippines|cambodia|myanmar|burma|china|chinese|beijing|shanghai|hong kong|taiwan|japan|japanese|tokyo|korea|seoul|pakistan|bangladesh|nepal|sri lanka|afghanistan|iran|iraq|saudi|qatar|dubai|u\.?a\.?e\.?|emirates|united states|u\.?s\.?a\.?|america|american|canada|mexico|brazil|u\.?k\.?|britain|british|london|england|ireland|france|paris|germany|berlin|italy|spain|netherlands|poland|russia|moscow|ukraine|turkey|egypt|nigeria|kenya|south africa|australia|australian|sydney|melbourne|new zealand|europe|european|southeast asia|middle east)\b/i;
+
+/**
+ * Evidence the story is about India.
+ *
+ * Deliberately broader than the state list: a CAQM directive names no city, a
+ * figure in crore names no state, and both are unmistakably Indian.
+ */
+const INDIAN_PLACE = /\b(india|indian|bharat|delhi|ncr|new delhi|mumbai|bombay|bengaluru|bangalore|chennai|kolkata|calcutta|hyderabad|pune|ahmedabad|surat|jaipur|lucknow|kanpur|nagpur|indore|bhopal|patna|chandigarh|ludhiana|amritsar|guwahati|bhubaneswar|kochi|coimbatore|visakhapatnam|vadodara|thane|noida|gurugram|gurgaon|ghaziabad|faridabad|punjab|haryana|rajasthan|gujarat|maharashtra|karnataka|kerala|telangana|odisha|assam|bihar|jharkhand|chhattisgarh|uttarakhand|himachal|goa|manipur|meghalaya|tripura|nagaland|mizoram|sikkim|arunachal|uttar pradesh|madhya pradesh|tamil nadu|andhra pradesh|west bengal|jammu|kashmir|puducherry)\b/i;
+
+/** Indian institutions and units, which place a story with no city in it. */
+const INDIAN_CONTEXT = /\b(caqm|cpcb|moefcc|ngt|national green tribunal|pollution control board|grap|graded response|stubble burning|parali|odd[- ]even|niti aayog|lok sabha|rajya sabha|crore|lakh|rupees?|₹|imd|india meteorological|swachh|ncap)\b/i;
+
+/** Indian outlets, so domestic coverage that names no place is still kept. */
+const INDIAN_SOURCE = /\b(ndtv|times of india|hindustan times|business standard|economic times|the hindu|indian express|news18|india today|mint|livemint|moneycontrol|firstpost|scroll|theprint|the print|deccan|telegraph india|zee|aaj tak|abp|republic|wion|dna india|outlook india|financial express|the week|frontline|awaz|tribune india|amar ujala|dainik|jagran)\b/i;
+
+/**
+ * Whether a story belongs to this market.
+ *
+ * Order matters. A foreign place named without any Indian one disqualifies the
+ * story whatever outlet carried it — Firstpost reporting Indonesian wildfires
+ * is Indian journalism about somewhere else, and an air purifier brand in
+ * Delhi cannot act on it.
+ *
+ * With no geography at all the story is dropped unless an Indian outlet ran
+ * it. An American magazine's "best air purifiers" roundup names no country and
+ * is not about this market; a Mint piece that names none almost certainly is.
+ */
+export function isIndian(title: string, summary: string, source: string): boolean {
+  const text = `${title} ${summary}`;
+  const indian = INDIAN_PLACE.test(text) || INDIAN_CONTEXT.test(text);
+  if (FOREIGN.test(text) && !indian) return false;
+  if (indian) return true;
+  return INDIAN_SOURCE.test(source);
+}
+
 export type NewsRecord = {
   url: string;
   title: string;
@@ -335,6 +378,9 @@ export async function fetchNews(): Promise<{ records: NewsRecord[]; failures: st
       // Anything the classifier could not connect to this business is dropped
       // rather than stored and sorted below the useful stories.
       if (record.relevance < MIN_RELEVANCE) continue;
+      // Not this market. Dropped at ingest rather than filtered on read, so
+      // the table holds only stories someone here could act on.
+      if (!isIndian(record.title, record.summary, record.source)) continue;
       // The same story appears across feeds; the URL is the natural key.
       if (seen.has(record.url)) continue;
       seen.add(record.url);
