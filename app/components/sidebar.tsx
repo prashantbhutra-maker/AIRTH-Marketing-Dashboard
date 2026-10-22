@@ -1,11 +1,25 @@
 import Brand from "./brand";
 import type { Section } from "@/lib/dashboard/types";
 
-const items: Array<[Section, string, string]> = [
+const items = [
   ["dashboard", "Overview", "▦"], ["spikes", "Why / Spikes", "⚡"], ["meta", "Meta Ads Center", "◎"], ["google", "Google Ads Center", "G"],
-  ["traffic", "Traffic Center", "↗"], ["cvr", "CVR & Geography", "⌁"], ["orderGeo", "Order Geography", "⌖"], ["shiprocket", "Shiprocket", "◇"],
+  ["traffic", "Traffic Center", "↗"], ["cvr", "CVR & Geography", "⌁"], ["orderGeo", "Order Geography", "⌖"], ["air", "Air Quality", "≋"],
+  ["checkout", "Checkout Funnel", "▽"], ["shiprocket", "Shiprocket", "◇"],
   ["ga4", "GA4 Realtime", "◉"], ["insights", "Insights", "✦"], ["health", "Data health", "⊙"], ["maintenance", "Maintenance", "⚒"],
-];
+] as const satisfies ReadonlyArray<readonly [Section, string, string]>;
+
+/**
+ * A section missing from the list above is a compile error.
+ *
+ * This list is the only route to a screen, and it used to be a plain array —
+ * so adding a Section updated the title map and the data-loading map, which
+ * are Record<Section, …> and therefore checked, while the nav silently kept
+ * its old twelve entries. Two finished screens shipped with no way to reach
+ * them. Nothing failed; they were simply invisible.
+ */
+type Unreachable = Exclude<Section, (typeof items)[number][0]>;
+const _everySectionIsReachable: Unreachable extends never ? true : Unreachable = true;
+void _everySectionIsReachable;
 
 export function Sidebar({ active, onSelect, open, onClose }: { active: Section; onSelect: (section: Section) => void; open: boolean; onClose: () => void }) {
   return <aside className={`sidebar ${open ? "open" : ""}`}>
