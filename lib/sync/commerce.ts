@@ -167,6 +167,31 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
     );
   }
 
+  // The included side, reported for the same reason as the excluded one.
+  //
+  // Without this, an order wrongly counted is invisible: the total is simply
+  // higher than it should be and nothing says which channel supplied it. That
+  // is exactly how "web" from sourceName came to count five offline orders as
+  // Online Store on a day Shopify itself recorded none there.
+  if (shopifyOrders.length) {
+    const byChannel = new Map<string, { orders: number; revenue: number }>();
+    for (const order of shopifyOrders) {
+      const entry = byChannel.get(order.channel) ?? { orders: 0, revenue: 0 };
+      entry.orders += 1;
+      entry.revenue += order.revenue;
+      byChannel.set(order.channel, entry);
+    }
+    warnings.push(
+      `Counted as online revenue — ` +
+      [...byChannel.entries()]
+        .sort((a, b) => b[1].revenue - a[1].revenue)
+        .map(([channel, totals]) =>
+          `${channel}: ${totals.orders} order${totals.orders === 1 ? "" : "s"}, ` +
+          `₹${Math.round(totals.revenue).toLocaleString("en-IN")}`)
+        .join("; ") + ".",
+    );
+  }
+
   // ---------------------------------------------------- official commerce
   if (shiprocketOrders.length > 0) {
     const byDate = new Map<string, {

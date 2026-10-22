@@ -290,12 +290,12 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
       // that does come through Shopify's own checkout.
       // Only two channels count as online revenue; everything else — POS,
       // marketplaces, the support inbox, the internal admin tool — is excluded.
-      const channel = classifyOrderChannel(
-        order.channelInformation?.channelDefinition?.channelName,
-        order.channelInformation?.channelDefinition?.handle,
-        order.app?.name,
-        order.sourceName,
-      );
+      const channel = classifyOrderChannel({
+        channelName: order.channelInformation?.channelDefinition?.channelName,
+        handle: order.channelInformation?.channelDefinition?.handle,
+        appName: order.app?.name,
+        sourceName: order.sourceName,
+      });
 
       const fromAttributes = utmFromAttributes(order.customAttributes);
       const fromJourney = order.customerJourneySummary?.lastVisit?.utmParameters ?? null;

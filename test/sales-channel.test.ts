@@ -17,8 +17,8 @@ import { classifyOrderChannel, includedChannels } from "../lib/metrics/sales-cha
 const ZONE = process.env.TZ ?? "(unset)";
 
 test(`[${ZONE}] the two online channels are counted`, () => {
-  assert.equal(classifyOrderChannel("Online Store").included, true);
-  assert.equal(classifyOrderChannel("fastrr checkout").included, true);
+  assert.equal(classifyOrderChannel({ channelName: "Online Store" }).included, true);
+  assert.equal(classifyOrderChannel({ channelName: "fastrr checkout" }).included, true);
 });
 
 test(`[${ZONE}] every other channel in this store is excluded`, () => {
@@ -33,44 +33,44 @@ test(`[${ZONE}] every other channel in this store is excluded`, () => {
     "Other",
     "AIRTH ADMIN DASHBOARD",
   ]) {
-    assert.equal(classifyOrderChannel(channel).included, false, channel);
+    assert.equal(classifyOrderChannel({ channelName: channel }).included, false, channel);
   }
 });
 
 test(`[${ZONE}] sourceName's legacy spelling for the storefront is counted`, () => {
   // "web" is what sourceName carries for a storefront order, and is the most
   // reliably populated of the three fields on older orders.
-  assert.equal(classifyOrderChannel("web").included, true);
-  assert.equal(classifyOrderChannel("online_store").included, true);
+  assert.equal(classifyOrderChannel({ sourceName: "web" }).included, true);
+  assert.equal(classifyOrderChannel({ channelName: "online_store" }).included, true);
 });
 
 test(`[${ZONE}] matching is exact, not substring`, () => {
   // A substring rule on "web" would count a channel called "Webhooks", and on
   // "online store" would count "Online Store Preview". Both would quietly
   // re-admit revenue somebody decided to exclude.
-  assert.equal(classifyOrderChannel("Webhooks").included, false);
-  assert.equal(classifyOrderChannel("web store sync").included, false);
-  assert.equal(classifyOrderChannel("fastrr checkout backup").included, false);
+  assert.equal(classifyOrderChannel({ channelName: "Webhooks" }).included, false);
+  assert.equal(classifyOrderChannel({ channelName: "web store sync" }).included, false);
+  assert.equal(classifyOrderChannel({ channelName: "fastrr checkout backup" }).included, false);
 });
 
 test(`[${ZONE}] casing and punctuation do not matter`, () => {
   for (const value of ["ONLINE STORE", "online-store", "Online  Store", "Fastrr Checkout", "FASTRR_CHECKOUT"]) {
-    assert.equal(classifyOrderChannel(value).included, true, value);
+    assert.equal(classifyOrderChannel({ channelName: value }).included, true, value);
   }
 });
 
 test(`[${ZONE}] any one of the three fields is enough`, () => {
   // Shopify reports the origin in channelName, app.name and sourceName, and
   // they disagree about which is populated.
-  assert.equal(classifyOrderChannel(null, undefined, "fastrr checkout").included, true);
-  assert.equal(classifyOrderChannel(undefined, "Online Store", null).included, true);
+  assert.equal(classifyOrderChannel({ appName: "fastrr checkout" }).included, true);
+  assert.equal(classifyOrderChannel({ handle: "Online Store" }).included, true);
 });
 
 test(`[${ZONE}] an unrecognised channel is reported by name, not just dropped`, () => {
   // The whole safety net. If a field stops being populated, revenue falls and
   // the sync warning has to say which channel name it did not recognise —
   // otherwise it reads as a quiet month.
-  const verdict = classifyOrderChannel("Shopify POS (Warehouse - Budhela)");
+  const verdict = classifyOrderChannel({ channelName: "Shopify POS (Warehouse - Budhela)" });
   assert.equal(verdict.included, false);
   assert.equal(verdict.label, "Shopify POS (Warehouse - Budhela)", "the label must survive for the warning");
 });
@@ -78,16 +78,16 @@ test(`[${ZONE}] an unrecognised channel is reported by name, not just dropped`, 
 test(`[${ZONE}] an order with no channel at all is identifiable`, () => {
   // Excluded, because an allowlist must be — but labelled distinctly, so a
   // missing field can be told apart from a genuinely offline channel.
-  const verdict = classifyOrderChannel();
+  const verdict = classifyOrderChannel({});
   assert.equal(verdict.included, false);
   assert.equal(verdict.label, "(none reported)");
-  assert.equal(classifyOrderChannel(null, undefined, "").label, "(none reported)");
+  assert.equal(classifyOrderChannel({ channelName: null, sourceName: "" }).label, "(none reported)");
 });
 
 test(`[${ZONE}] the first populated field is the one reported`, () => {
   // So the warning names something a person can match against Shopify's own
   // channel list, rather than a legacy source value.
-  assert.equal(classifyOrderChannel("Shopify POS", "pos").label, "Shopify POS");
+  assert.equal(classifyOrderChannel({ channelName: "Shopify POS", sourceName: "pos" }).label, "Shopify POS");
 });
 
 test(`[${ZONE}] the counted channels are reportable, not hidden`, () => {
@@ -111,4 +111,31 @@ test(`[${ZONE}] order ids match across the two systems' formats`, () => {
   assert.equal(matches("AIRTH-17592"), true, "a prefixed variant");
   assert.equal(matches("17593"), false, "the next order must not be caught");
   assert.equal(matches(""), false, "a blank id excludes nothing");
+});
+
+test(`[${ZONE}] an explicit channel is never overridden by sourceName`, () => {
+  // The bug this exists to prevent. An order created through the Admin API
+  // carries sourceName "web" whatever channel it belongs to, so treating that
+  // as equal evidence counted five offline orders worth ₹1.75 lakh as Online
+  // Store on a day Shopify itself recorded none there.
+  const verdict = classifyOrderChannel({
+    channelName: "AIRTH ADMIN DASHBOARD",
+    sourceName: "web",
+  });
+  assert.equal(verdict.included, false, "the explicit channel decides");
+  assert.equal(verdict.label, "AIRTH ADMIN DASHBOARD");
+});
+
+test(`[${ZONE}] sourceName still rescues an order with no channel at all`, () => {
+  // Older orders may predate channelInformation. Discarding them would delete
+  // real revenue, so weak evidence is better than none — but only then.
+  const verdict = classifyOrderChannel({ sourceName: "web" });
+  assert.equal(verdict.included, true);
+  assert.match(verdict.label, /from sourceName/, "and the screen says it was a fallback");
+});
+
+test(`[${ZONE}] an unmatched explicit channel is not rescued by sourceName`, () => {
+  const verdict = classifyOrderChannel({ channelName: "Headless", sourceName: "web" });
+  assert.equal(verdict.included, false);
+  assert.equal(verdict.label, "Headless");
 });

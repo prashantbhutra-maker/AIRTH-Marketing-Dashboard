@@ -36,12 +36,19 @@
  * "web"), in `app.name` (the app that created it), and in the publication
  * channel. They do not agree, so each allowed channel lists every spelling.
  */
-const ALLOWED: Array<{ label: string; aliases: string[] }> = [
+const ALLOWED: Array<{ label: string; aliases: string[]; weakAliases?: string[] }> = [
   {
     label: "Online Store",
-    // "web" is what sourceName carries for a storefront order, and is by far
-    // the most commonly populated of the three fields on historical orders.
-    aliases: ["online store", "web", "online_store", "shopify online store"],
+    aliases: ["online store", "online_store", "shopify online store"],
+    /**
+     * `sourceName` carries "web" for a storefront order — and for anything
+     * else written through the Admin API, including the internal admin tool.
+     * So it is accepted only when no explicit channel was reported at all.
+     *
+     * Treating it as equal to the others counted five offline orders worth
+     * ₹1.75 lakh as Online Store on a day Shopify itself recorded zero.
+     */
+    weakAliases: ["web"],
   },
   {
     label: "fastrr checkout",
@@ -50,13 +57,13 @@ const ALLOWED: Array<{ label: string; aliases: string[] }> = [
 ];
 
 /** Extra channels from the environment, comma-separated, for additions without a deploy. */
-function configured(): Array<{ label: string; aliases: string[] }> {
+function configured(): Array<{ label: string; aliases: string[]; weakAliases: string[] }> {
   const raw = process.env.INCLUDED_SALES_CHANNELS ?? "";
   return raw
     .split(",")
     .map((value) => value.trim())
     .filter(Boolean)
-    .map((label) => ({ label, aliases: [normalise(label)] }));
+    .map((label) => ({ label, aliases: [normalise(label)], weakAliases: [] as string[] }));
 }
 
 /** Case, punctuation and repeated spaces all vary between the fields Shopify returns. */
@@ -88,17 +95,30 @@ export type ChannelVerdict = {
  * because the three fields describe the same order and only one needs to be
  * populated.
  */
-export function classifyOrderChannel(...candidates: Array<string | null | undefined>): ChannelVerdict {
+export function classifyOrderChannel(fields: {
+  /** The publication channel, which is what Shopify's own channel list shows. */
+  channelName?: string | null;
+  handle?: string | null;
+  /** The app that created the order. */
+  appName?: string | null;
+  /**
+   * The legacy source value. Weak evidence: "web" covers the storefront and
+   * everything else written through the Admin API, so it is only consulted
+   * when no explicit channel was reported.
+   */
+  sourceName?: string | null;
+}): ChannelVerdict {
   const allowed = [...ALLOWED, ...configured()];
-  const seen: string[] = [];
 
-  for (const candidate of candidates) {
+  // Explicit channel identifiers, in the order Shopify's own list would show.
+  const explicit = [fields.channelName, fields.handle, fields.appName]
+    .map((value) => String(value ?? "").trim())
+    .filter(Boolean);
+
+  for (const candidate of explicit) {
     const value = normalise(candidate);
-    if (!value) continue;
-    seen.push(String(candidate).trim());
     for (const channel of allowed) {
-      // Exact match on a normalised alias rather than substring: "Shopify
-      // Product data to Google Document" contains neither, but a careless
+      // Exact match on a normalised alias rather than substring: a careless
       // substring rule on "web" would match a channel called "Webhooks".
       if (channel.aliases.some((alias) => value === normalise(alias))) {
         return { included: true, label: channel.label };
@@ -106,7 +126,26 @@ export function classifyOrderChannel(...candidates: Array<string | null | undefi
     }
   }
 
-  return { included: false, label: seen[0] ?? "(none reported)" };
+  // An explicit channel was reported and matched nothing: that is an answer,
+  // and sourceName must not override it.
+  if (explicit.length) {
+    return { included: false, label: explicit[0] };
+  }
+
+  // Nothing explicit. Fall back to the weak evidence rather than discarding an
+  // order that may predate the channel field.
+  const source = normalise(fields.sourceName);
+  if (source) {
+    for (const channel of allowed) {
+      const weak = [...channel.aliases, ...(channel.weakAliases ?? [])];
+      if (weak.some((alias) => source === normalise(alias))) {
+        return { included: true, label: `${channel.label} (from sourceName)` };
+      }
+    }
+    return { included: false, label: String(fields.sourceName).trim() };
+  }
+
+  return { included: false, label: "(none reported)" };
 }
 
 /** The channels being counted, for the health screen to state rather than imply. */
