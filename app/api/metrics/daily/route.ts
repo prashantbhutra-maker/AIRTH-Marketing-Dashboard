@@ -28,15 +28,29 @@ export async function GET(request: NextRequest) {
     const requested = Number(request.nextUrl.searchParams.get("days") || DEFAULT_DAYS);
     const days = Math.min(MAX_DAYS, Math.max(MIN_DAYS, Number.isFinite(requested) ? requested : DEFAULT_DAYS));
 
+    // Phase timings, surfaced as Server-Timing so the browser's network panel
+    // attributes a slow load to the phase that caused it. Diagnosing this by
+    // reading the code produced a confident wrong answer; a number per phase
+    // does not.
+    const timings: string[] = [];
+    const timed = async <T,>(name: string, work: () => Promise<T>): Promise<T> => {
+      const began = performance.now();
+      try {
+        return await work();
+      } finally {
+        timings.push(`${name};dur=${Math.round(performance.now() - began)}`);
+      }
+    };
+
     // Hobby allows two daily crons, which cannot keep a sales dashboard current.
     // A read that finds the data behind triggers a short sync and waits briefly;
     // deduplicated and time-boxed, so it costs one slow request rather than many.
-    await ensureFresh();
+    await timed("fresh", ensureFresh);
 
     const [daily, status, health] = await Promise.all([
-      getDaily(days),
-      getSourceStatus(),
-      syncHealth().catch(() => []),
+      timed("daily", () => getDaily(days)),
+      timed("status", () => getSourceStatus()),
+      timed("health", () => syncHealth().catch(() => [])),
     ]);
 
     // Tell the browser how old the data is. Showing yesterday's numbers as if
@@ -71,6 +85,8 @@ export async function GET(request: NextRequest) {
         headers: {
           // Private: this is per-user authorised data and must never land in a shared CDN cache.
           "Cache-Control": "private, max-age=60, stale-while-revalidate=300",
+          // Durations only — no identifiers, no upstream error text.
+          "Server-Timing": timings.join(", "),
         },
       },
     );

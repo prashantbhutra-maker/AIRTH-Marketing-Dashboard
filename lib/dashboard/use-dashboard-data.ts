@@ -23,7 +23,20 @@ import type { Day, Payload, Realtime, SourceStatus } from "./types";
 // Kept at 10s to match the interval the Live panel states on screen.
 // At ~2KB a poll this is cheap; the old cost was the 234KB payload, not the cadence.
 const REALTIME_POLL_MS = 10_000;
-const INITIAL_DAYS = 400;
+/**
+ * Days fetched on mount.
+ *
+ * 120, not 400. The payload is the daily_rollup view, which joins commerce,
+ * platform and sessions on every read, and the default preset is 7D — so the
+ * first paint was waiting on three and a half times more history than any
+ * opening screen displays.
+ *
+ * Safe because widening is already handled: picking This Year or a custom
+ * range that predates this triggers one wider refetch through
+ * ensureHistoryFrom. 120 covers every preset up to 90D, and their comparison
+ * periods, without a second request.
+ */
+const INITIAL_DAYS = 120;
 const MAX_DAYS = 3650;
 
 export type ConnectionStatus = "loading" | "live" | "error";
