@@ -72,6 +72,20 @@ export function Unavailable({ title, text }: { title: string; text: string }) {
   return <div className="unavailable"><span>DATA CONTRACT</span><div><h3>{title}</h3><p>{text}</p></div></div>;
 }
 
+/**
+ * Shown while the daily history is still in flight.
+ *
+ * Deliberately distinct from Empty(). The realtime poll resolves in about a
+ * second while the history request can take far longer, and both used to drive
+ * one shared status — so the fast one reported "live", which un-gated the empty
+ * state and made the dashboard announce "No rows in this range" about data it
+ * had not fetched yet. That reads as a date-range problem, and sends you
+ * looking for a bug in the filter rather than waiting four more seconds.
+ */
+export function Loading() {
+  return <div className="empty"><b>Loading…</b><p>Fetching the daily history.</p></div>;
+}
+
 export function Empty() {
   return <div className="empty"><b>No rows in this range</b><p>Choose a date range that overlaps the available source data.</p></div>;
 }

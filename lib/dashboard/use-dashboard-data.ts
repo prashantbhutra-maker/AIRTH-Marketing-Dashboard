@@ -36,6 +36,14 @@ export type DashboardData = {
   refresh: () => void;
   /** Widens the loaded history if `date` predates it. Safe to call repeatedly. */
   ensureHistoryFrom: (date: string) => void;
+  /**
+   * Whether the history request has resolved at least once, either way.
+   *
+   * Separate from `status`, which the realtime poll also sets. Realtime
+   * answers in about a second; history can take far longer, and callers need
+   * to tell "no rows" from "not here yet".
+   */
+  historyLoaded: boolean;
 };
 
 const EMPTY: Payload = { ok: false, daily: [], sourceStatus: [] };
@@ -64,6 +72,7 @@ function redirectIfSignedOut(response: Response): boolean {
 export function useDashboardData(): DashboardData {
   const [payload, setPayload] = useState<Payload>(EMPTY);
   const [status, setStatus] = useState<ConnectionStatus>("loading");
+  const [historyLoaded, setHistoryLoaded] = useState(false);
   const [updated, setUpdated] = useState<Date>();
   const [days, setDays] = useState(INITIAL_DAYS);
 
@@ -98,6 +107,10 @@ export function useDashboardData(): DashboardData {
         ...previous,
         error: error instanceof Error ? error.message : "Unable to load history",
       }));
+    } finally {
+      // Set on both paths: a failed history request is still an answer, and
+      // leaving this false would spin forever instead of showing the error.
+      setHistoryLoaded(true);
     }
   }, []);
 
@@ -155,5 +168,5 @@ export function useDashboardData(): DashboardData {
     setDays((current) => (wanted > current ? Math.min(MAX_DAYS, wanted) : current));
   }, []);
 
-  return { payload, status, updated, refresh, ensureHistoryFrom };
+  return { payload, status, updated, refresh, ensureHistoryFrom, historyLoaded };
 }

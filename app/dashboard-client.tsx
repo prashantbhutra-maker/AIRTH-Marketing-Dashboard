@@ -18,7 +18,7 @@ import { useSectionData } from "@/lib/dashboard/use-section-data";
 import { buildRecommendations } from "@/lib/insights/engine";
 import { Sidebar } from "./components/sidebar";
 import { RangeBar } from "./components/range-bar";
-import { Empty } from "./components/ui";
+import { Empty, Loading } from "./components/ui";
 import { Overview } from "./components/sections/overview";
 import { AdsCenter } from "./components/sections/ads-center";
 import { Traffic } from "./components/sections/traffic";
@@ -49,7 +49,7 @@ const TITLES: Record<Section, string> = {
 };
 
 export default function DashboardClient() {
-  const { payload, status, updated, refresh, ensureHistoryFrom } = useDashboardData();
+  const { payload, status, updated, refresh, ensureHistoryFrom, historyLoaded } = useDashboardData();
   const [section, setSection] = useState<Section>("dashboard");
   const [mobileMenu, setMobileMenu] = useState(false);
   const [preset, setPreset] = useState<Preset>("7d");
@@ -141,6 +141,10 @@ export default function DashboardClient() {
     [section, current, previous, detail.campaigns, detail.cities, detail.traffic, rangeDays],
   );
 
+  // The screens built from the daily series, as opposed to the two that
+  // report on connections and therefore ignore the date range entirely.
+  const dataSection = section !== "health" && section !== "maintenance";
+
   return <div className="workspace-shell">
     <Sidebar active={section} onSelect={(next) => { setSection(next); setMobileMenu(false); }} open={mobileMenu} onClose={() => setMobileMenu(false)} />
     <main className="workspace-main">
@@ -157,11 +161,15 @@ export default function DashboardClient() {
 
       {/* Data health answers "is this connected right now", which no date range
           changes. Showing the selector there implies the answer depends on it. */}
-      {section !== "health" && section !== "maintenance" && <RangeBar preset={preset} setPreset={setPreset} start={start} end={end} setStart={setStart} setEnd={setEnd} compareStart={compareStart} compareEnd={compareEnd} setCompareStart={setCompareStart} setCompareEnd={setCompareEnd} range={range} bounds={available} />}
+      {dataSection && <RangeBar preset={preset} setPreset={setPreset} start={start} end={end} setStart={setStart} setEnd={setEnd} compareStart={compareStart} compareEnd={compareEnd} setCompareStart={setCompareStart} setCompareEnd={setCompareEnd} range={range} bounds={available} />}
       {staleNotice && <div className="notice warn"><strong>Data is {staleNotice}.</strong> {payload.freshness?.lastError ? `Last sync failed: ${payload.freshness.lastError}` : "A refresh runs automatically; press ↻ to force one now."}</div>}
       {resolved.notice && <div className="notice"><strong>Date range adjusted.</strong> {resolved.notice}</div>}
       {status === "error" && <div className="notice error"><strong>Last refresh failed.</strong> {payload.error}</div>}
-      {!range.rows.length && status !== "loading" && section !== "health" && section !== "maintenance"
+      {/* Three states, not two. "Still fetching" and "fetched, and there is
+          nothing" look identical to the reader but mean opposite things. */}
+      {dataSection && !historyLoaded
+        ? <Loading />
+        : dataSection && !range.rows.length
         ? <Empty />
         : <SectionView section={section} rows={range.rows} previousRows={range.priorRows} current={current} previous={previous} payload={payload} detail={detail} recommendations={recommendations} start={range.start} end={range.end} comparable={comparable} />}
     </main>
