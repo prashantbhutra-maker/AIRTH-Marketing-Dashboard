@@ -48,20 +48,17 @@ jobs:
             "$DASHBOARD_URL/api/cron/news") || true
 
           echo "HTTP $code"
-          # Counts only. The body carries headlines, not secrets, but there is
-          # no reason to print a feed into a public build log.
+
+          # jq rather than an inline Python block. The first version embedded a
+          # multi-line script at column zero inside a `run: |` indented to ten,
+          # which ends the YAML block scalar — the workflow was rejected as
+          # invalid before a single step ran. Every line here stays inside the
+          # block, and jq is preinstalled on GitHub's ubuntu runners.
           if [ -s /tmp/response.json ]; then
-            python3 -c "
-import json, sys
-try:
-    d = json.load(open('/tmp/response.json'))
-except Exception:
-    print('response was not JSON'); sys.exit(0)
-print('items', d.get('items'), '| written', d.get('rowsWritten'), '| placed', d.get('placed'))
-print('by topic:', d.get('byTopic'))
-f = d.get('failures') or []
-if f: print('feed failures:', len(f))
-"
+            jq -r '"items \(.items // "?") | written \(.rowsWritten // "?") | placed \(.placed // "?")"' /tmp/response.json 2>/dev/null || head -c 300 /tmp/response.json
+            jq -r '.byTopic // {} | to_entries | map("\(.key)=\(.value)") | join(", ")' /tmp/response.json 2>/dev/null || true
+            jq -r 'if (.failures // [] | length) > 0 then "feed failures: \(.failures | length)" else "no feed failures" end' /tmp/response.json 2>/dev/null || true
+            jq -r 'if .error then "error: \(.error)" else empty end' /tmp/response.json 2>/dev/null || true
           fi
 
           [ "$code" = "200" ] || exit 1
