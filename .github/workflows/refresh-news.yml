@@ -1,0 +1,67 @@
+# Crawls the news feeds every five hours.
+#
+# Vercel's Hobby plan allows two cron jobs and only triggers them once a day,
+# and both are already spoken for. GitHub Actions has no such limit and the
+# repository is already here, so the schedule lives with the code rather than
+# in a third-party cron service nobody would remember signing up for.
+#
+# Two secrets are needed, in Settings -> Secrets and variables -> Actions:
+#   DASHBOARD_URL  https://airth-marketing-dashboard.vercel.app
+#   CRON_SECRET    the same value Vercel holds
+#
+# Without them the job exits early and says so rather than failing nightly
+# with a red cross nobody can act on.
+
+name: Refresh news
+
+on:
+  schedule:
+    # Every five hours. Times are UTC; GitHub makes no promise about the exact
+    # minute under load, which is fine for a crawl.
+    - cron: "0 */5 * * *"
+  # So it can be run by hand after changing a feed.
+  workflow_dispatch:
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger the crawl
+        env:
+          DASHBOARD_URL: ${{ secrets.DASHBOARD_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$DASHBOARD_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "DASHBOARD_URL or CRON_SECRET is not set — skipping."
+            echo "Add both under Settings -> Secrets and variables -> Actions."
+            exit 0
+          fi
+
+          # --fail-with-body so a 401 or 500 ends the step red *and* prints what
+          # the server said. --fail alone hides the reason, which is the one
+          # thing worth having when a scheduled job breaks unattended.
+          code=$(curl --silent --show-error --fail-with-body \
+            --max-time 120 \
+            --write-out "%{http_code}" \
+            --output /tmp/response.json \
+            --header "Authorization: Bearer $CRON_SECRET" \
+            "$DASHBOARD_URL/api/cron/news") || true
+
+          echo "HTTP $code"
+          # Counts only. The body carries headlines, not secrets, but there is
+          # no reason to print a feed into a public build log.
+          if [ -s /tmp/response.json ]; then
+            python3 -c "
+import json, sys
+try:
+    d = json.load(open('/tmp/response.json'))
+except Exception:
+    print('response was not JSON'); sys.exit(0)
+print('items', d.get('items'), '| written', d.get('rowsWritten'), '| placed', d.get('placed'))
+print('by topic:', d.get('byTopic'))
+f = d.get('failures') or []
+if f: print('feed failures:', len(f))
+"
+          fi
+
+          [ "$code" = "200" ] || exit 1

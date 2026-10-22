@@ -82,6 +82,8 @@ const NEEDS: Record<Section, Array<keyof typeof LOADERS>> = {
   checkout: [],
   // Reads its own route, like the other self-contained screens.
   air: [],
+  // Reads its own route, and ignores the date bar entirely.
+  news: [],
   shiprocket: [],
   ga4: ["traffic"],
   insights: ["campaigns", "geo", "traffic", "news", "spikes"],

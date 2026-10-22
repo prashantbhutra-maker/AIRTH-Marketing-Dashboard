@@ -69,3 +69,39 @@ test(`[${ZONE}] unrelated business news is dropped`, () => {
     assert.equal(result.relevance, 0);
   }
 });
+
+test(`[${ZONE}] a government directive is policy, not generic air-quality news`, () => {
+  // The section the user reads as "Government" is the policy topic, and the
+  // bodies that issue directives are what makes a story belong there. Before
+  // these signals existed a CAQM order mentioning pollution scored as
+  // air-quality and vanished into the largest section on the screen.
+  for (const title of [
+    "CAQM orders Stage III curbs across Delhi-NCR",
+    "CPCB issues directive to 42 industrial units over emissions",
+    "National Green Tribunal seeks response on Yamuna pollution",
+    "Haryana State Pollution Control Board issues closure notice to brick kilns",
+  ]) {
+    assert.equal(classify(title).topic, "policy", title);
+  }
+});
+
+test(`[${ZONE}] a clean-air scheme is policy`, () => {
+  assert.equal(classify("Centre expands National Clean Air Programme to 50 more cities").topic, "policy");
+  assert.equal(classify("GST relief announced on air purifiers and clean air equipment").topic, "policy");
+});
+
+test(`[${ZONE}] directive wording alone does not make unrelated news policy`, () => {
+  // "ban", "notice" and "directive" are ordinary Indian headline words. On
+  // their own they must not pull cricket or banking into the Government tab.
+  const result = classify("RBI issues directive to banks on digital lending norms");
+  assert.notEqual(result.topic, "policy", "a banking directive is not air policy");
+});
+
+test(`[${ZONE}] a court order about pollution still reads as policy, not health`, () => {
+  // Overlapping vocabulary: this one mentions lungs and a court. The stronger
+  // signal should win rather than the first one matched.
+  assert.equal(
+    classify("Supreme Court pulls up states over pollution harming children's lungs").topic,
+    "policy",
+  );
+});

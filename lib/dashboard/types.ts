@@ -86,7 +86,7 @@ export type Payload = {
   error?: string;
 };
 
-export type Section = "dashboard" | "spikes" | "meta" | "google" | "traffic" | "cvr" | "orderGeo" | "checkout" | "air" | "shiprocket" | "ga4" | "insights" | "health" | "maintenance";
+export type Section = "dashboard" | "spikes" | "meta" | "google" | "traffic" | "cvr" | "orderGeo" | "checkout" | "air" | "news" | "shiprocket" | "ga4" | "insights" | "health" | "maintenance";
 export type Preset = "today" | "yesterday" | "7d" | "14d" | "30d" | "90d" | "month" | "year" | "all" | "custom";
 
 // ---------------------------------------------------------------------------

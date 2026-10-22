@@ -400,3 +400,72 @@ export async function ordersByZone(
     revenue: num(row.revenue),
   }));
 }
+
+/**
+ * News for one topic, or everything, newest and most relevant first.
+ *
+ * Separate from `news()` above, which caps each topic at three so one busy
+ * category cannot fill the Insights panel. A screen devoted to news wants the
+ * opposite: everything in the chosen topic, because the reader has already
+ * said which topic they care about.
+ */
+export async function newsByTopic(
+  topic: string,
+  limit: number,
+  sinceDays: number,
+): Promise<NewsItem[]> {
+  const sql = getSql();
+  if (!sql) return [];
+
+  const rows = topic
+    ? await sql`
+        SELECT url, title, source, summary, topic, state, relevance, coverage, published_at
+        FROM news_items
+        WHERE topic = ${topic}
+          AND (published_at IS NULL OR published_at >= now() - make_interval(days => ${sinceDays}))
+        ORDER BY relevance DESC, coverage DESC, published_at DESC NULLS LAST
+        LIMIT ${limit}
+      `
+    : await sql`
+        SELECT url, title, source, summary, topic, state, relevance, coverage, published_at
+        FROM news_items
+        WHERE topic <> 'other'
+          AND (published_at IS NULL OR published_at >= now() - make_interval(days => ${sinceDays}))
+        ORDER BY relevance DESC, coverage DESC, published_at DESC NULLS LAST
+        LIMIT ${limit}
+      `;
+
+  return rows.map((row) => ({
+    url: String(row.url),
+    title: String(row.title),
+    source: String(row.source ?? ""),
+    summary: String(row.summary ?? ""),
+    topic: String(row.topic ?? ""),
+    state: row.state === null ? null : String(row.state),
+    relevance: num(row.relevance),
+    coverage: num(row.coverage) || 1,
+    publishedAt: row.published_at ? new Date(row.published_at as string).toISOString() : null,
+  }));
+}
+
+/** How many stories sit under each topic, for the tab counts. */
+export async function newsCounts(sinceDays: number): Promise<Record<string, number>> {
+  const sql = getSql();
+  if (!sql) return {};
+  const rows = await sql`
+    SELECT topic, COUNT(*)::int AS n
+    FROM news_items
+    WHERE topic <> 'other'
+      AND (published_at IS NULL OR published_at >= now() - make_interval(days => ${sinceDays}))
+    GROUP BY topic
+  `;
+  return Object.fromEntries(rows.map((row) => [String(row.topic), num(row.n)]));
+}
+
+/** When the crawler last wrote anything, so the screen can say how old it is. */
+export async function newsFreshness(): Promise<string | null> {
+  const sql = getSql();
+  if (!sql) return null;
+  const rows = await sql`SELECT MAX(fetched_at) AS last FROM news_items`;
+  return rows[0]?.last ? new Date(rows[0].last as string).toISOString() : null;
+}

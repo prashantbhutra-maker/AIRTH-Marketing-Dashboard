@@ -61,6 +61,16 @@ const DEFAULT_FEEDS = [
   // The category as a business: who is entering, raising, discounting, and
   // what the market is said to be worth.
   "https://news.google.com/rss/search?q=%22air+purifier%22+AND+%28launch+OR+%22price+cut%22+OR+discount+OR+funding+OR+%22market+share%22+OR+sales%29+india&hl=en-IN&gl=IN&ceid=IN:en",
+
+  // Government action, named by the bodies that actually take it. A single
+  // "pollution policy" query returns commentary about policy; CAQM, CPCB and
+  // the NGT return the directive itself, which is the thing that changes what
+  // people do this week — a construction ban or a school closure moves
+  // purifier demand in a way an op-ed does not.
+  "https://news.google.com/rss/search?q=CAQM+OR+%22Commission+for+Air+Quality+Management%22+OR+CPCB+directive&hl=en-IN&gl=IN&ceid=IN:en",
+  "https://news.google.com/rss/search?q=%22pollution+control+board%22+AND+%28notice+OR+directive+OR+order+OR+ban+OR+penalty%29+india&hl=en-IN&gl=IN&ceid=IN:en",
+  "https://news.google.com/rss/search?q=%22National+Green+Tribunal%22+OR+%28%22Supreme+Court%22+AND+pollution%29+india&hl=en-IN&gl=IN&ceid=IN:en",
+  "https://news.google.com/rss/search?q=%22clean+air%22+AND+%28scheme+OR+subsidy+OR+mission+OR+NCAP+OR+%22action+plan%22%29+india&hl=en-IN&gl=IN&ceid=IN:en",
 ];
 
 const MAX_ITEMS_PER_FEED = 25;
@@ -158,6 +168,23 @@ const SIGNALS: Array<{ topic: NewsTopic; weight: number; terms: RegExp }> = [
   // Policy that changes behaviour and therefore demand.
   { topic: "policy", weight: 30, terms: /\b(grap|graded response|stubble burning|parali|construction ban|odd[- ]even|pollution curbs?|emergency measures)\b/i },
 
+  // The bodies that issue directives, and the words a directive is written in.
+  // Weighted alongside GRAP because a CAQM order and a GRAP stage are the same
+  // kind of event: an instruction that changes behaviour, not a discussion of
+  // one. Matched on the issuing body rather than on "government", which
+  // appears in every second Indian headline.
+  // Weighted at 45, above the 40 carried by the word "pollution" itself. A
+  // named body acting is a stronger classifier than the subject it acts on:
+  // "National Green Tribunal seeks response on Yamuna pollution" is a
+  // government story that happens to mention pollution, and at 32 it was
+  // filed under air quality and lost in the largest section on the screen.
+  { topic: "policy", weight: 45, terms: /\b(caqm|cpcb|moefcc|ngt|national green tribunal|pollution control board|central pollution control|supreme court|high court)\b/i },
+  { topic: "policy", weight: 45, terms: /\b(ncap|national clean air|clean air programme|subsid(y|ies)|incentives?|tax (relief|cut)|gst (cut|relief))\b/i },
+
+  // Ordinary Indian headline vocabulary, and worth little alone — guarded in
+  // classify() so "RBI issues directive to banks" cannot reach this section.
+  { topic: "policy", weight: 22, terms: /\b(directives?|advisor(y|ies)|notices?|guidelines?|mandates?|bans?|banned|curbs?|penalt(y|ies)|crackdown|shut(down|s)?|closure)\b/i },
+
   // Health pressure that drives protective purchases.
   { topic: "health", weight: 25, terms: /\b(respiratory|asthma|bronchitis|copd|lungs?|breathing difficult(y|ies)|viral infections?|influenza|h3n2|outbreaks?)\b/i },
   { topic: "health", weight: 15, terms: /\b(hospital admissions?|opd|health advisor(y|ies)|doctors? (warn|report))\b/i },
@@ -198,6 +225,19 @@ export function classify(text: string): { topic: NewsTopic; relevance: number } 
   if (hits.has("competitor") && !categoryTerms.test(text)) {
     const weight = hits.get("competitor") ?? 0;
     hits.delete("competitor");
+    relevance -= weight;
+    if (hits.size === 0) return { topic: "other", relevance: 0 };
+  }
+
+  // Directive wording on its own is not air policy. "Issues directive",
+  // "notice", "ban" and "crackdown" appear in every second Indian headline,
+  // and a banking circular scoring 22 was enough to clear the relevance floor
+  // and land in the Government section. The same shape as the competitor
+  // guard above: the vocabulary is only meaningful inside the subject.
+  const policyContext = /\b(caqm|cpcb|moefcc|ngt|green tribunal|pollution control board|grap|stubble|parali|air quality|aqi|pollution|polluted|smog|emissions?|clean air|odd[- ]even)\b/i;
+  if (hits.has("policy") && !policyContext.test(text)) {
+    const weight = hits.get("policy") ?? 0;
+    hits.delete("policy");
     relevance -= weight;
     if (hits.size === 0) return { topic: "other", relevance: 0 };
   }

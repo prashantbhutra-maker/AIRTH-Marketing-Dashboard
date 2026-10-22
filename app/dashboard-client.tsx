@@ -27,6 +27,7 @@ import { Shiprocket } from "./components/sections/shiprocket";
 import { OrderGeography } from "./components/sections/order-geography";
 import { CheckoutFunnel } from "./components/sections/checkout-funnel";
 import { AirQuality } from "./components/sections/air-quality";
+import { News } from "./components/sections/news";
 import { GA4 } from "./components/sections/ga4";
 import { Insights } from "./components/sections/insights";
 import { SpikesScreen } from "./components/sections/spikes-screen";
@@ -43,6 +44,7 @@ const TITLES: Record<Section, string> = {
   orderGeo: "Order Geography",
   checkout: "Checkout Funnel",
   air: "Air Quality",
+  news: "News",
   shiprocket: "Shiprocket & checkout",
   ga4: "GA4 Intelligence",
   insights: "Insights & actions",
@@ -145,7 +147,7 @@ export default function DashboardClient() {
 
   // The screens built from the daily series, as opposed to the two that
   // report on connections and therefore ignore the date range entirely.
-  const dataSection = section !== "health" && section !== "maintenance";
+  const dataSection = section !== "health" && section !== "maintenance" && section !== "news";
 
   return <div className="workspace-shell">
     <Sidebar active={section} onSelect={(next) => { setSection(next); setMobileMenu(false); }} open={mobileMenu} onClose={() => setMobileMenu(false)} />
@@ -211,6 +213,7 @@ function SectionView({
   if (section === "orderGeo") return <OrderGeography start={start} end={end} />;
   if (section === "checkout") return <CheckoutFunnel start={start} end={end} />;
   if (section === "air") return <AirQuality start={start} end={end} />;
+  if (section === "news") return <News />;
   if (section === "shiprocket") return <Shiprocket comparable={comparable} rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
   if (section === "ga4") return <GA4 realtime={payload.realtime?.ga4} rows={rows} days={detail.trafficDays} channels={detail.trafficChannels} trend={detail.trafficTrend} />;
   if (section === "maintenance") return <Maintenance />;
