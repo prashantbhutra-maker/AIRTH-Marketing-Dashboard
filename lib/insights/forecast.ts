@@ -21,10 +21,13 @@
 
 import type { Day } from "@/lib/dashboard/types";
 import { seasonalBaseline, median, revenueByDate } from "./seasonality";
+import { festivalLabel } from "@/lib/metrics/festivals";
 
 export type ForecastDay = {
   date: string;
   weekday: number;
+  /** Festival on or near this day, which is often the reason it is high. */
+  festival: string | null;
   /** Central expectation. */
   expected: number;
   /** Band within which most ordinary days of this kind have landed. */
@@ -138,6 +141,7 @@ export function forecast(rows: Day[], horizonDays = 14): Forecast {
       days.push({
         date,
         weekday: weekdayOf(date),
+        festival: festivalLabel(date),
         expected: baseline.expected,
         low: Math.max(0, baseline.expected * (1 - spread)),
         high: baseline.expected * (1 + spread),
@@ -165,6 +169,7 @@ export function forecast(rows: Day[], horizonDays = 14): Forecast {
     days.push({
       date,
       weekday: weekdayOf(date),
+      festival: festivalLabel(date),
       expected: level,
       // Without a season to size against, the band comes from the trailing
       // window's own spread — wider, and labelled as the weaker basis.
@@ -204,4 +209,66 @@ export function forecast(rows: Day[], horizonDays = 14): Forecast {
   }
 
   return { days, total, lastYear, basis, horizonDays };
+}
+
+export type BacktestDay = {
+  date: string;
+  weekday: number;
+  actual: number;
+  expected: number;
+  low: number;
+  high: number;
+  /** Signed gap against the expectation. */
+  delta: number;
+  /** "above" and "below" mean outside the ordinary range, not merely either side of centre. */
+  verdict: "above" | "below" | "as expected";
+  festival: string | null;
+};
+
+/**
+ * How the days just gone compare with what the model expected of them.
+ *
+ * The same expectation the forecast panel shows, scored after the fact. It
+ * answers the question a forecast alone cannot — is this model worth
+ * believing — and it answers the business question the user actually asks,
+ * which is whether the last fortnight was good or merely seasonal.
+ *
+ * A day is only called above or below when it falls outside the ordinary
+ * range. Within the band it is "as expected", because a band exists precisely
+ * so that ordinary variation is not reported as news.
+ */
+export function backtest(rows: Day[], days = 14): BacktestDay[] {
+  const sorted = [...rows].sort((a, b) => a.date.localeCompare(b.date));
+  const byDate = revenueByDate(sorted);
+  const recent = sorted.slice(-days);
+  const out: BacktestDay[] = [];
+
+  for (const row of recent) {
+    // Scored against only what was known before the day, so the day cannot
+    // help predict itself — the error that makes any backtest look excellent.
+    const priorRows = sorted.filter((candidate) => candidate.date < row.date);
+    if (priorRows.length < 30) continue;
+
+    const baseline = seasonalBaseline(priorRows, row.date);
+    if (!baseline) continue;
+
+    const spread = Math.max(MIN_SPREAD, baseline.dispersion * BAND);
+    const low = Math.max(0, baseline.expected * (1 - spread));
+    const high = baseline.expected * (1 + spread);
+    const actual = byDate.get(row.date) ?? 0;
+
+    out.push({
+      date: row.date,
+      weekday: weekdayOf(row.date),
+      actual,
+      expected: baseline.expected,
+      low,
+      high,
+      delta: actual - baseline.expected,
+      verdict: actual > high ? "above" : actual < low ? "below" : "as expected",
+      festival: festivalLabel(row.date),
+    });
+  }
+
+  return out;
 }

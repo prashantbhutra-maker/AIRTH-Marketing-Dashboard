@@ -11,7 +11,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { resolveRange } from "@/lib/metrics/range";
 import { getDaily } from "@/lib/sources";
-import { forecast } from "@/lib/insights/forecast";
+import { forecast, backtest } from "@/lib/insights/forecast";
 import { yearOnYear, annualGrowth } from "@/lib/insights/year-on-year";
 
 export const dynamic = "force-dynamic";
@@ -43,8 +43,14 @@ export async function GET(request: NextRequest) {
     const daily = await getDaily(HISTORY_DAYS);
     const rows = daily.value;
 
+    // Festival alignment by default: Diwali moved from 20 October 2025 to
+    // 8 November 2026, and a date-aligned comparison sets an ordinary
+    // Wednesday against the biggest shopping day of the previous year.
+    const align = params.get("align") === "calendar" ? "calendar" : "festival";
+
     const outlook = forecast(rows, horizon);
-    const comparison = start && end ? yearOnYear(rows, start, end, years) : null;
+    const recent = backtest(rows, Math.min(30, horizon));
+    const comparison = start && end ? yearOnYear(rows, start, end, years, align) : null;
 
     return NextResponse.json(
       {
@@ -52,6 +58,8 @@ export async function GET(request: NextRequest) {
         range: { start, end },
         available: rows.length > 0,
         forecast: outlook,
+        backtest: recent,
+        align,
         yearOnYear: comparison,
         annualGrowth: comparison ? annualGrowth(comparison) : null,
         historyDays: rows.length,

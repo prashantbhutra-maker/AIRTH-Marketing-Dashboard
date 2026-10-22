@@ -23,6 +23,7 @@
  */
 
 import type { Day } from "@/lib/dashboard/types";
+import { festivalAlignedDate, festivalLabel, festivalYearKnown } from "@/lib/metrics/festivals";
 
 export type PeriodTotals = {
   revenue: number;
@@ -53,6 +54,21 @@ export type YearComparison = {
    * measured.
    */
   weekdayDrift: number;
+  /**
+   * How the prior period was located.
+   *
+   * "calendar" is the same dates a year earlier. "festival" realigns to the
+   * matching festival, because Diwali moved from 20 October 2025 to 8 November
+   * 2026 and a date-aligned comparison sets an ordinary Wednesday against the
+   * biggest shopping day of the previous year.
+   */
+  alignment: "calendar" | "festival";
+  /** The festival aligned to, and how far the window moved to reach it. */
+  festival: { name: string; shiftDays: number } | null;
+  /** Festivals sitting inside the prior window, named so a reader can see them. */
+  priorFestivals: string[];
+  /** Festivals sitting inside the selected window. */
+  currentFestivals: string[];
 };
 
 export type YearOnYear = {
@@ -62,6 +78,11 @@ export type YearOnYear = {
 
 /** Below this share of the period, a year is reported as incomparable. */
 const MIN_COVERAGE = 0.8;
+
+function shiftDaysIso(iso: string, delta: number): string {
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
+}
 
 function weekdayOf(iso: string): number {
   const [y, m, d] = iso.split("-").map(Number);
@@ -110,11 +131,24 @@ const change = (now: number, then: number): number | null =>
  * 2022 without 2023 — useful when a year was an outlier everyone already knows
  * about and nobody wants it dragging an average.
  */
+/** Festivals touching any day of a window, strongest first. */
+function festivalsIn(start: string, end: string): string[] {
+  const seen = new Set<string>();
+  const [y, m, d] = start.split("-").map(Number);
+  for (let i = 0; i < daysBetween(start, end); i++) {
+    const iso = new Date(Date.UTC(y, m - 1, d + i)).toISOString().slice(0, 10);
+    const label = festivalLabel(iso);
+    if (label) seen.add(label.replace(/ (in \d+d|\+\d+d)$/, ""));
+  }
+  return [...seen];
+}
+
 export function yearOnYear(
   rows: Day[],
   start: string,
   end: string,
   yearsBack: number[] = [1, 2],
+  align: "calendar" | "festival" = "festival",
 ): YearOnYear {
   const length = daysBetween(start, end);
   const current = totalsFor(rows, start, end);
@@ -124,8 +158,15 @@ export function yearOnYear(
     .filter((back) => back > 0)
     .sort((a, b) => a - b)
     .map((back) => {
-      const priorStart = shiftYears(start, back);
-      const priorEnd = shiftYears(end, back);
+      // Festival alignment first, when asked for and when both years are
+      // listed. It shifts the whole window by the same number of days so the
+      // period keeps its length and its position relative to the festival.
+      const aligned = align === "festival" ? festivalAlignedDate(start, back) : null;
+      const usable = aligned && festivalYearKnown(shiftYears(start, back));
+      const priorStart = usable ? aligned!.date : shiftYears(start, back);
+      const priorEnd = usable
+        ? shiftDaysIso(priorStart, daysBetween(start, end) - 1)
+        : shiftYears(end, back);
       const totals = totalsFor(rows, priorStart, priorEnd);
       const priorLength = daysBetween(priorStart, priorEnd);
       const coverage = priorLength > 0 ? totals.daysWithData / priorLength : 0;
@@ -142,6 +183,10 @@ export function yearOnYear(
         coverage,
         comparable,
         weekdayDrift: drift > 3 ? drift - 7 : drift,
+        alignment: usable ? ("festival" as const) : ("calendar" as const),
+        festival: usable ? { name: aligned!.festival, shiftDays: aligned!.shiftDays } : null,
+        priorFestivals: festivalsIn(priorStart, priorEnd),
+        currentFestivals: festivalsIn(start, end),
         change: comparable
           ? {
               revenue: change(current.revenue, totals.revenue),

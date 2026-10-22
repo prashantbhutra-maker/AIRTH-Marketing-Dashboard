@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { forecast } from "../lib/insights/forecast.ts";
 import { yearOnYear, annualGrowth, shiftYears } from "../lib/insights/year-on-year.ts";
+import { festivalsOn, festivalAlignedDate, festivalLabel, festivalYearKnown, sameFestivalIn } from "../lib/metrics/festivals.ts";
 import type { Day } from "../lib/dashboard/types.ts";
 
 const ZONE = process.env.TZ ?? "(unset)";
@@ -177,4 +178,70 @@ test(`[${ZONE}] compound growth is annualised over the span, not summed`, () => 
   const growth = annualGrowth(yearOnYear(rows, "2026-11-01", "2026-11-10", [2]));
   // 4x over two years is 100% a year compounding, not 150%.
   assert.ok(growth !== null && Math.abs(growth - 1) < 1e-9, `expected 1.0, got ${growth}`);
+});
+
+// --------------------------------------------------------------- festivals
+
+test(`[${ZONE}] Diwali moves by a month between 2025 and 2026`, () => {
+  // The whole reason this file exists. Comparing 21 Oct in both years sets an
+  // ordinary 2026 Wednesday against Diwali 2025 and reports the difference as
+  // business performance.
+  assert.equal(festivalsOn("2025-10-20")[0]?.name, "Diwali");
+  assert.equal(festivalsOn("2026-11-08")[0]?.name, "Diwali");
+  assert.equal(festivalsOn("2026-10-20")[0]?.name, "Dussehra", "not Diwali in 2026");
+});
+
+test(`[${ZONE}] a festival comparison realigns instead of using the calendar date`, () => {
+  // Diwali 2026 is 8 Nov. One year back must land on 20 Oct 2025, not 8 Nov 2025.
+  const aligned = festivalAlignedDate("2026-11-08", 1);
+  assert.equal(aligned?.date, "2025-10-20");
+  assert.equal(aligned?.festival, "Diwali");
+  assert.equal(aligned?.shiftDays, -19, "the window moves nineteen days to meet it");
+});
+
+test(`[${ZONE}] the position relative to the festival is preserved`, () => {
+  // Two days before Diwali this year maps to two days before Diwali last year,
+  // because that is when appliances are actually bought.
+  const aligned = festivalAlignedDate("2026-11-06", 1);
+  assert.equal(aligned?.date, "2025-10-18", "two days before each Diwali");
+});
+
+test(`[${ZONE}] a date far from any festival aligns to nothing`, () => {
+  assert.equal(festivalAlignedDate("2026-06-15", 1), null);
+});
+
+test(`[${ZONE}] an unlisted year refuses rather than guessing`, () => {
+  // A wrong Diwali is worse than no Diwali: it misaligns the single most
+  // important comparison of the year while looking authoritative.
+  assert.equal(festivalYearKnown("2026"), true);
+  assert.equal(festivalYearKnown("2019"), false);
+  assert.equal(sameFestivalIn("Diwali", "2019"), null);
+});
+
+test(`[${ZONE}] the run-up to a festival counts as the festival`, () => {
+  assert.equal(festivalLabel("2026-11-08"), "Diwali");
+  assert.equal(festivalLabel("2026-11-06"), "Dhanteras", "the stronger nearby festival wins");
+  assert.match(festivalLabel("2026-11-09") ?? "", /Diwali/, "the day after still carries it");
+  assert.equal(festivalLabel("2026-06-15"), null);
+});
+
+test(`[${ZONE}] year on year names the festivals in each window`, () => {
+  const rows = [
+    ...Array.from({ length: 5 }, (_, i) => day(`2026-11-0${6 + i}`, 400_000)),
+    ...Array.from({ length: 5 }, (_, i) => day(`2025-10-${18 + i}`, 300_000)),
+  ];
+  const result = yearOnYear(rows, "2026-11-06", "2026-11-10", [1], "festival");
+  const year = result.years[0];
+  assert.equal(year.alignment, "festival");
+  assert.equal(year.festival?.name, "Dhanteras");
+  assert.ok(year.currentFestivals.includes("Diwali"), "this window contains Diwali");
+  assert.ok(year.priorFestivals.includes("Diwali"), "and so does the aligned one");
+  assert.equal(year.comparable, true, "both windows are fully covered");
+});
+
+test(`[${ZONE}] calendar alignment is still available and is reported as such`, () => {
+  const rows = Array.from({ length: 5 }, (_, i) => day(`2026-11-0${6 + i}`, 400_000));
+  const result = yearOnYear(rows, "2026-11-06", "2026-11-10", [1], "calendar");
+  assert.equal(result.years[0].alignment, "calendar");
+  assert.equal(result.years[0].start, "2025-11-06", "the plain calendar date");
 });
