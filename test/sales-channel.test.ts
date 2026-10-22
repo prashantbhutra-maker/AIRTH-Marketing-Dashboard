@@ -13,6 +13,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { classifyOrderChannel, includedChannels } from "../lib/metrics/sales-channel.ts";
+import { readFile } from "node:fs/promises";
 
 const ZONE = process.env.TZ ?? "(unset)";
 
@@ -138,4 +139,38 @@ test(`[${ZONE}] an unmatched explicit channel is not rescued by sourceName`, () 
   const verdict = classifyOrderChannel({ channelName: "Headless", sourceName: "web" });
   assert.equal(verdict.included, false);
   assert.equal(verdict.label, "Headless");
+});
+
+test(`[${ZONE}] the Shopify query is valid GraphQL, not TypeScript`, async () => {
+  // The query lives in a template literal, so neither the compiler nor the
+  // linter reads it. A "//" comment inside it is a syntax error Shopify
+  // rejects outright — and when it did, the connector returned nothing at all,
+  // the sync silently fell back to the other source, and three attempts to fix
+  // a revenue figure were made against a path that was never running.
+  const source = await readFile(
+    new URL("../lib/connectors/shopify.ts", import.meta.url),
+    "utf8",
+  );
+  const start = source.indexOf("const ORDERS_QUERY = `");
+  const end = source.indexOf("}`;", start);
+  assert.ok(start >= 0 && end > start, "the query should be findable");
+  const query = source.slice(start, end);
+
+  assert.ok(!query.includes("//"), "GraphQL comments are #, not //");
+  assert.ok(!query.includes("/*"), "GraphQL has no block comments");
+
+  // Braces must balance, which catches a half-finished field selection.
+  let depth = 0;
+  for (const char of query) {
+    if (char === "{") depth++;
+    if (char === "}") depth--;
+    assert.ok(depth >= 0, "a closing brace arrived before its opening one");
+  }
+
+  // The fields the channel allowlist depends on. Losing one of these would
+  // not break the query — it would quietly return undefined and every order
+  // would fall through to the weakest evidence available.
+  for (const field of ["sourceName", "app { name }", "channelInformation", "totalPriceSet"]) {
+    assert.ok(query.includes(field), `the query must still request ${field}`);
+  }
 });

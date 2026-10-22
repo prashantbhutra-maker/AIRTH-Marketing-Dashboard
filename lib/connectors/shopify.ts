@@ -67,16 +67,16 @@ query AIRTHOrders($cursor: String, $search: String!) {
       cancelledAt
       test
       displayFinancialStatus
-      // Three places an order's origin can be recorded, because which one
-      // carries the label depends on how the integration was built. Any match
-      // excludes; see lib/metrics/sales-channel.
+      # Three places an order's origin can be recorded, because which one
+      # carries the label depends on how the integration was built. Any match
+      # excludes; see lib/metrics/sales-channel.
       sourceName
       app { name }
       channelInformation { channelDefinition { channelName handle } }
       currentTotalPriceSet { shopMoney { amount currencyCode } }
-      // The total as placed. currentTotalPriceSet is zeroed when an order is
-      // cancelled, so without this Shopify can say a cancellation happened and
-      // not what it was worth.
+      # The total as placed. currentTotalPriceSet is zeroed when an order is
+      # cancelled, so without this Shopify can say a cancellation happened and
+      # not what it was worth.
       totalPriceSet { shopMoney { amount currencyCode } }
       totalRefundedSet { shopMoney { amount currencyCode } }
       shippingAddress { country province city zip }

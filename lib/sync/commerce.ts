@@ -101,7 +101,16 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
 
   const shopifyAll = shopifyResult.status === "fulfilled" ? shopifyResult.value : [];
   if (shopifyResult.status === "rejected") {
-    warnings.push(`Shopify: ${shopifyResult.reason}`);
+    // Named as the designated source, because a reader seeing only "Shopify:
+    // error" alongside a plausible revenue total has no reason to think the
+    // total is wrong. It is: every channel exclusion lives on this path, and
+    // without it the figures fall back to a source that cannot see a channel
+    // at all.
+    warnings.push(
+      `Shopify is the designated source of orders and revenue and it failed, so no channel ` +
+      `filtering was applied and the figures below come from Shiprocket, which cannot ` +
+      `distinguish online sales from offline ones — ${shopifyResult.reason}`,
+    );
   }
 
   // ------------------------------------------- offline sales, removed once
