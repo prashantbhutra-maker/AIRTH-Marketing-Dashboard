@@ -82,16 +82,24 @@ export async function POST(request: NextRequest) {
 
     const began = Date.now();
     const result = await recordSync(`backfill:${connector}`, async () => {
-      const outcome = (await CONNECTORS[connector](start, end)) as { rowsWritten?: number };
+      const outcome = (await CONNECTORS[connector](start, end)) as
+        { rowsWritten?: number; warnings?: string[] };
       return { result: outcome, rowsWritten: Number(outcome?.rowsWritten) || 0 };
     });
+
+    const outcome = result as { rowsWritten?: number; warnings?: string[] };
 
     return NextResponse.json({
       ok: true,
       connector,
       range: { start, end },
       days: span,
-      rowsWritten: Number((result as { rowsWritten?: number })?.rowsWritten) || 0,
+      rowsWritten: Number(outcome?.rowsWritten) || 0,
+      // Returned so the screen can show what the sync decided, not only how
+      // many rows it wrote. The commerce sync names every channel it counted
+      // and every one it excluded, and that is the whole diagnosis — without
+      // it a wrong total is just a number somebody has to argue with.
+      warnings: outcome?.warnings ?? [],
       durationMs: Date.now() - began,
     });
   } catch (error) {

@@ -90,6 +90,11 @@ export function Maintenance() {
         } else {
           written += body.rowsWritten;
           append(`${window.label} — ${body.rowsWritten.toLocaleString("en-IN")} rows, ${(body.durationMs / 1000).toFixed(1)}s`);
+          // What the sync decided, not only how much it wrote. The commerce
+          // sync names every channel it counted and every one it excluded;
+          // without that on screen, a wrong total is just a number to argue
+          // with rather than something anyone can act on.
+          for (const warning of (body.warnings ?? []) as string[]) append(`    ${warning}`);
         }
       } catch {
         append(`${window.label} — failed: could not reach the server`);
