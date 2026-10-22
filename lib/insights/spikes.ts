@@ -18,6 +18,9 @@
 
 import type { Day, GeoRow, CampaignSummary, NewsItem } from "@/lib/dashboard/types";
 import { median, robustScale, seasonalBaseline } from "./seasonality";
+import { diagnoseCheckout, type CheckoutDiagnosis } from "./checkout-health";
+import { assessSpendMove, type SpendMove } from "./paid-vs-earned";
+import type { FunnelDay } from "@/lib/metrics/checkout-funnel";
 
 // ---------------------------------------------------------------------------
 // Detection
@@ -218,6 +221,16 @@ export type SpikeExplanation = {
   factors: Factor[];
   /** Coincident news. Context only — never counted as a contribution. */
   context: NewsItem[];
+  /**
+   * Whether intent or completion moved. Null without funnel data for both days.
+   *
+   * Carried separately from `factors` because it answers a different question.
+   * A factor says where the money came from; this says whether to look at a
+   * campaign or at a system, and only one of those can be done at 2am.
+   */
+  checkout: CheckoutDiagnosis | null;
+  /** What the accompanying spend move returned. Null without spend on both days. */
+  spendMove: SpendMove | null;
 };
 
 export type ExplainContext = {
@@ -229,6 +242,8 @@ export type ExplainContext = {
   campaignsOnDay?: CampaignSummary[];
   campaignsOnBaseline?: CampaignSummary[];
   news?: NewsItem[];
+  funnelOnDay?: FunnelDay;
+  funnelOnBaseline?: FunnelDay;
 };
 
 const money = (value: number) => {
@@ -485,11 +500,26 @@ export function explainSpike(spike: Spike, context: ExplainContext): SpikeExplan
     }
   }
 
+  // Intent against completion. Read before the factors below, because if the
+  // checkout broke then "conversion rate fell" is a description of the fault
+  // rather than a finding, and the money question can wait.
+  const checkout = diagnoseCheckout(context.funnelOnDay, context.funnelOnBaseline);
+
+  // What the accompanying spend returned on the margin.
+  const spendMove = assessSpendMove(
+    Number(day.revenue) || 0,
+    Number(baseline.revenue) || 0,
+    Number(day.spend) || 0,
+    Number(baseline.spend) || 0,
+  );
+
   return {
     spike,
     headline,
     seasonal,
     factors: ranked,
+    checkout,
+    spendMove,
     // Same-day context only, most relevant first. Never a contribution.
     context: (context.news ?? [])
       .filter((item) => (item.publishedAt ?? "").slice(0, 10) === spike.date)

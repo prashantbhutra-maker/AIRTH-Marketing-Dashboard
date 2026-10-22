@@ -616,3 +616,34 @@
 .aqi-poor { color: var(--amber); font-weight: 600; }
 .aqi-very-poor { color: var(--red); }
 .aqi-severe { color: var(--red); font-weight: 600; }
+
+/* ------------------------------------------------------ spike diagnosis
+ *
+ * Sits above the factor table because it answers a different question: not
+ * where the money went, but whether to look at a campaign or at a system.
+ * The urgent variant is for a broken checkout, which is the only thing on
+ * this screen worth interrupting somebody for.
+ */
+.spike-diagnosis {
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--line);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin: 0 0 14px;
+  background: var(--line-soft);
+}
+
+.spike-diagnosis.urgent { border-left-color: var(--red); }
+
+.spike-diagnosis strong {
+  display: block;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+.spike-diagnosis.urgent strong { color: var(--red); }
+.spike-diagnosis b { display: block; font-size: 13px; margin-bottom: 4px; }
+.spike-diagnosis p { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.55; }

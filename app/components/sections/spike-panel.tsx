@@ -92,6 +92,25 @@ export function SpikePanel({ spikes }: { spikes: SpikeExplanationView[] }) {
         subtitle={`${money(item.spike.revenue)} against a typical ${money(item.spike.expected)} for ${item.seasonal ? "this time of year" : "that weekday"}`}
       >
         <p className="spike-headline">{item.headline}</p>
+
+        {/* Before anything else, and before the money. If the checkout broke,
+            every line in the table below describes the fault rather than a
+            finding — and the response is to page somebody, not to read on. */}
+        {item.checkout && <div className={`spike-diagnosis${item.checkout.operational ? " urgent" : ""}`}>
+          <strong>{item.checkout.operational ? "Operational — check this first" : "Diagnosis"}</strong>
+          <b>{item.checkout.headline}</b>
+          <p>{item.checkout.detail}</p>
+        </div>}
+
+        {/* Then whether it was bought. A rise on doubled spend is a purchase,
+            and reading it as a win is how a business congratulates itself for
+            spending money. */}
+        {item.spendMove && item.spendMove.verdict !== "unclear" && <div className="spike-diagnosis">
+          <strong>Paid or earned</strong>
+          <b>{item.spendMove.headline}</b>
+          <p>{item.spendMove.detail}</p>
+        </div>}
+
         <Comparisons season={item.spike.season} trend={item.spike.trend} />
         {item.seasonal && <SeasonSplit split={item.seasonal} />}
 

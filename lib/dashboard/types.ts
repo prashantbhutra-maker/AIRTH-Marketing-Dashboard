@@ -328,4 +328,23 @@ export type SpikeExplanationView = {
   } | null;
   factors: SpikeFactorView[];
   context: NewsItem[];
+  /**
+   * Whether intent or completion moved, when the funnel covered both days.
+   *
+   * Read before the money breakdown. If the checkout broke, "conversion rate
+   * fell" is a restatement of the fault rather than a finding.
+   */
+  checkout: {
+    kind: "checkout-breakage" | "demand-drop" | "demand-surge" | "conversion-gain" | "mixed" | "unknown";
+    headline: string;
+    detail: string;
+    operational: boolean;
+  } | null;
+  /** What the accompanying spend move returned on the margin. */
+  spendMove: {
+    verdict: "earned" | "bought" | "bought-well" | "cut-and-grew" | "spent-without-return" | "unclear";
+    headline: string;
+    detail: string;
+    incrementalRoas: number | null;
+  } | null;
 };

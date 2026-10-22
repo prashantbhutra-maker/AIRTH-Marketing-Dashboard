@@ -17,6 +17,9 @@ import { getDaily, getGeo, getCampaigns, getNews } from "@/lib/sources";
 import { detectSpikes, explainSpike, type Spike } from "@/lib/insights/spikes";
 import { summariseCampaigns } from "@/lib/metrics/campaigns";
 import { aqiEffectByZone, aqiEvidenceFor, strengthOf } from "@/lib/insights/external-signals";
+import { leadLagByZone, describeLead } from "@/lib/insights/aqi-lead-lag";
+import { airQuality, checkoutFunnel, ordersByZone } from "@/lib/sources/postgres";
+import { AIR_ZONES } from "@/lib/metrics/air-zones";
 import type { Day } from "@/lib/dashboard/types";
 
 export const dynamic = "force-dynamic";
@@ -102,6 +105,36 @@ export async function GET(request: NextRequest) {
       aqiEffectByZone().catch(() => new Map()),
     ]);
 
+    // The funnel for the whole analysed window, fetched once. Per-spike reads
+    // would be one round trip each for a table of a few thousand rows.
+    const earliest = rows[0]?.date ?? "";
+    const latest = rows.at(-1)?.date ?? "";
+    const funnelByDate = new Map(
+      earliest && latest
+        ? (await checkoutFunnel(earliest, latest).catch(() => ({ rows: [] }))).rows.map(
+            (row) => [row.date, row] as const,
+          )
+        : [],
+    );
+
+    // Each zone's characteristic lag between bad air and orders, measured over
+    // everything stored rather than over the window being shown — a lead is a
+    // property of the zone, not of the days currently on screen.
+    const leads = earliest && latest
+      ? await (async () => {
+          const [air, zoneOrders] = await Promise.all([
+            airQuality("2000-01-01", latest).catch(() => ({ rows: [] })),
+            ordersByZone("2000-01-01", latest, AIR_ZONES.map((z) => ({ zone: z.zone, cities: z.cities }))).catch(() => []),
+          ]);
+          return leadLagByZone(
+            zoneOrders.map((row) => ({ date: row.date, zone: row.zone, orders: row.orders })),
+            air.rows
+              .filter((row) => row.pm25Mean !== null)
+              .map((row) => ({ date: row.date, zone: row.zone, pm25: row.pm25Mean as number })),
+          );
+        })().catch(() => new Map())
+      : new Map();
+
     // Air quality is attached only where a zone's own history shows orders
     // responding to it. Everywhere else an unusual reading is just weather,
     // and putting it beside a good day would invite a conclusion the data
@@ -131,6 +164,8 @@ export async function GET(request: NextRequest) {
           campaignRows.filter((row) => row.date === baseline.date),
         ),
         news,
+        funnelOnDay: funnelByDate.get(spike.date),
+        funnelOnBaseline: funnelByDate.get(baseline.date),
       });
 
       return {
@@ -151,6 +186,30 @@ export async function GET(request: NextRequest) {
             share: null,
             actionable: false,
           })),
+          // A measured lead is the only forward-looking line on the card: the
+          // air is already known for today, the orders are not. Attached only
+          // for zones whose own history clears the corrected bar.
+          ...evidence
+            .map((item) => leads.get(item.zone))
+            .filter((lead): lead is NonNullable<typeof lead> => Boolean(lead))
+            .slice(0, 2)
+            .map((lead) => ({
+              kind: "air-quality" as const,
+              label: lead.lag === 0
+                ? `${lead.zone} responds to its air the same day`
+                : `${lead.zone} orders tend to follow its air by ${lead.lag} day${lead.lag === 1 ? "" : "s"}`,
+              detail:
+                `${describeLead(lead)} ` +
+                `Searched four lags and corrected the threshold for it, so this cleared a bar of ` +
+                `${lead.z.toFixed(1)} standard errors rather than the usual 2.0. ` +
+                (lead.lag > 0
+                  ? `Today's reading for this zone is therefore worth watching: the response, if it comes, ` +
+                    `arrives about ${lead.lag} day${lead.lag === 1 ? "" : "s"} later.`
+                  : `There is no warning window here — the response is immediate.`),
+              contribution: null,
+              share: null,
+              actionable: lead.lag > 0,
+            })),
         ],
       };
     });
