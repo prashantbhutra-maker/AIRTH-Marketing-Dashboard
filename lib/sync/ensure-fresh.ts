@@ -28,8 +28,20 @@ const MAX_AGE_MINUTES = 30;
 /** Shortest gap between attempts, before failure backoff multiplies it. */
 const MIN_INTERVAL_MINUTES = 10;
 
-/** How long a read waits before serving what it already has. */
-const MAX_WAIT_MS = 25_000;
+/**
+ * How long a read waits before serving what it already has.
+ *
+ * Three seconds, not twenty-five. The sync still runs — it is stored on the
+ * instance and continues after this resolves — but the page stops waiting for
+ * it. A read that blocks for 25s to avoid showing numbers that are 30 minutes
+ * old has the trade backwards: the freshness banner already tells the reader
+ * how old the figures are, and a fast stale number beats a slow fresh one.
+ *
+ * This matters most in the failure case. When a connector is broken the sync
+ * cannot succeed no matter how long the read waits, so the full budget was
+ * being spent on every single page load to learn nothing.
+ */
+const MAX_WAIT_MS = 3_000;
 
 /** Deduplicates within one instance; the database handles across them. */
 const store = globalThis as typeof globalThis & { __airthFreshInflight?: Promise<void> };

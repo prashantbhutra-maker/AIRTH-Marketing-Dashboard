@@ -66,7 +66,12 @@ async function load(): Promise<Payload> {
       // Must fail before the serverless function does. Vercel Hobby caps a
       // function at 60s, and this endpoint has been measured at 16s, so one
       // attempt with headroom rather than two that could exceed the limit.
-      timeoutMs: 25_000,
+      // Four seconds, not twenty-five. This is a fallback for datasets that
+      // have not been migrated, and every connector now writes to Postgres —
+      // so in practice it is only reached when a table is empty, which is
+      // exactly when the dashboard is already in trouble and least able to
+      // afford a 25-second wait to confirm it.
+      timeoutMs: 4_000,
       attempts: 1,
     });
     if (!payload.ok) throw new Error(payload.error || "Apps Script reported a failure.");
