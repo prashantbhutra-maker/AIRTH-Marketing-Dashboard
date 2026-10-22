@@ -13,7 +13,7 @@
 
 import type { ConnectorHealthView } from "@/lib/dashboard/types";
 import { Panel } from "../ui";
-import { excludedChannels } from "@/lib/metrics/sales-channel";
+import { includedChannels } from "@/lib/metrics/sales-channel";
 
 /** "3 days ago", "7 hours ago" — enough to judge, not a timestamp to decode. */
 function lastSeen(ageHours: number | null): string {
@@ -61,11 +61,11 @@ export function Health({ connectors = [] }: { connectors?: ConnectorHealthView[]
           between Shopify's own total and this one is how a dashboard loses
           the benefit of the doubt. */}
       <p className="footnote">
-        <strong>Excluded from every revenue figure:</strong> orders whose sales channel is{" "}
-        {excludedChannels().map((name) => name.replace(/\b\w/g, (c) => c.toUpperCase())).join(", ")}.
-        These are offline sales written into Shopify by the internal admin tool — they never saw an ad,
-        a session or a checkout, so counting them as online revenue would inflate the total and distort
-        AOV, conversion rate and ROAS. Totals here will therefore sit below Shopify&rsquo;s own, by design.
+        <strong>Counted as revenue:</strong> orders from {includedChannels().join(" and ")} only.
+        Every other Shopify channel — point of sale, marketplaces, the support inbox, and the internal
+        admin tool that writes offline sales in — is excluded, because none of those saw an ad, a
+        session or a checkout. Counting them would inflate revenue and distort AOV, conversion rate
+        and ROAS. Totals here will therefore sit below Shopify&rsquo;s all-channel figure, by design.
       </p>
     </Panel>
   </div>;

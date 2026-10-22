@@ -140,12 +140,30 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
     : shiprocketAll;
 
   if (offlineOrders.length) {
-    // Recorded, not silent. A revenue total that dropped with no explanation
-    // is indistinguishable from a broken sync.
+    // Named, not merely counted.
+    //
+    // Revenue is an allowlist now, so anything Shopify reports under a channel
+    // this does not recognise is dropped — including, if a field ever comes
+    // back empty, orders that were perfectly good. That failure would look
+    // exactly like a quiet month. Naming the channels makes it a one-line fix
+    // instead of another round of guessing.
+    const byChannel = new Map<string, { orders: number; revenue: number }>();
+    for (const order of offlineOrders) {
+      const entry = byChannel.get(order.channel) ?? { orders: 0, revenue: 0 };
+      entry.orders += 1;
+      entry.revenue += order.revenue;
+      byChannel.set(order.channel, entry);
+    }
+    const summary = [...byChannel.entries()]
+      .sort((a, b) => b[1].revenue - a[1].revenue)
+      .map(([channel, totals]) =>
+        `${channel}: ${totals.orders} order${totals.orders === 1 ? "" : "s"}, ` +
+        `₹${Math.round(totals.revenue).toLocaleString("en-IN")}`)
+      .join("; ");
+
     warnings.push(
-      `Excluded ${offlineOrders.length} offline order${offlineOrders.length === 1 ? "" : "s"} ` +
-      `worth ₹${Math.round(offlineOrders.reduce((sum, o) => sum + o.revenue, 0)).toLocaleString("en-IN")} ` +
-      `from the internal admin tool.`,
+      `Excluded ${offlineOrders.length} order${offlineOrders.length === 1 ? "" : "s"} ` +
+      `from channels that are not online revenue — ${summary}.`,
     );
   }
 

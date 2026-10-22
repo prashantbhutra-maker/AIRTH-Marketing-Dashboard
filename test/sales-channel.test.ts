@@ -1,84 +1,98 @@
 /**
- * Keeping offline orders out of online revenue.
+ * Which sales channels count as online revenue.
  *
- * An internal admin tool writes offline sales into Shopify. One of them was
- * ₹10.2 lakh against a typical basket near ₹3,000, so the failure here is not
- * a rounding error — a single missed order becomes the best day in the
- * company's history, and the spike detector will say so.
+ * An allowlist, so the expensive failure has flipped direction. A denylist
+ * lets an unknown channel through and inflates revenue — which happened, with
+ * a ₹10.2 lakh offline order. An allowlist drops anything it cannot identify,
+ * so a field Shopify stops populating would silently delete real revenue
+ * instead, and a month of sales would read as a quiet month.
  *
- * The opposite failure matters just as much: over-matching would silently
- * delete real online revenue, and nothing on the screen would show a gap.
+ * Both directions are tested, and the second more carefully than the first.
  */
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isOfflineChannel, excludedChannels } from "../lib/metrics/sales-channel.ts";
+import { classifyOrderChannel, includedChannels } from "../lib/metrics/sales-channel.ts";
 
 const ZONE = process.env.TZ ?? "(unset)";
 
-test(`[${ZONE}] the admin dashboard channel is excluded`, () => {
-  assert.equal(isOfflineChannel("AIRTH ADMIN DASHBOARD"), true);
+test(`[${ZONE}] the two online channels are counted`, () => {
+  assert.equal(classifyOrderChannel("Online Store").included, true);
+  assert.equal(classifyOrderChannel("fastrr checkout").included, true);
 });
 
-test(`[${ZONE}] casing and spacing do not matter`, () => {
-  // Shopify returns this label from three different fields and they do not
-  // agree on case or punctuation.
-  for (const value of [
-    "airth admin dashboard",
-    "Airth Admin Dashboard",
-    "AIRTH  ADMIN  DASHBOARD",
-    "airth-admin-dashboard",
-    "AIRTH_ADMIN_DASHBOARD",
+test(`[${ZONE}] every other channel in this store is excluded`, () => {
+  // Taken from the store's own channel list, verbatim.
+  for (const channel of [
+    "Shopify POS (Warehouse - Budhela)",
+    "Google & YouTube",
+    "Inbox",
+    "Facebook & Instagram",
+    "Shopify Product data to Google Document",
+    "Headless",
+    "Other",
+    "AIRTH ADMIN DASHBOARD",
   ]) {
-    assert.equal(isOfflineChannel(value), true, value);
+    assert.equal(classifyOrderChannel(channel).included, false, channel);
   }
 });
 
-test(`[${ZONE}] a rename that keeps the name is still caught`, () => {
-  // Substring matching, so a version suffix does not quietly re-admit a
-  // channel somebody already decided to exclude.
-  assert.equal(isOfflineChannel("AIRTH ADMIN DASHBOARD (v2)"), true);
-  assert.equal(isOfflineChannel("Orders from AIRTH Admin Dashboard"), true);
+test(`[${ZONE}] sourceName's legacy spelling for the storefront is counted`, () => {
+  // "web" is what sourceName carries for a storefront order, and is the most
+  // reliably populated of the three fields on older orders.
+  assert.equal(classifyOrderChannel("web").included, true);
+  assert.equal(classifyOrderChannel("online_store").included, true);
 });
 
-test(`[${ZONE}] any one of several fields is enough`, () => {
-  // Callers pass whatever their API gives them and leave the rest undefined.
-  assert.equal(isOfflineChannel(undefined, "AIRTH ADMIN DASHBOARD", null), true);
-  assert.equal(isOfflineChannel(null, undefined, "", "AIRTH ADMIN DASHBOARD"), true);
+test(`[${ZONE}] matching is exact, not substring`, () => {
+  // A substring rule on "web" would count a channel called "Webhooks", and on
+  // "online store" would count "Online Store Preview". Both would quietly
+  // re-admit revenue somebody decided to exclude.
+  assert.equal(classifyOrderChannel("Webhooks").included, false);
+  assert.equal(classifyOrderChannel("web store sync").included, false);
+  assert.equal(classifyOrderChannel("fastrr checkout backup").included, false);
 });
 
-test(`[${ZONE}] real online channels are kept`, () => {
-  // The expensive failure in the other direction: excluding these would delete
-  // real revenue and leave no visible gap.
-  for (const value of [
-    "web", "Online Store", "shopify_draft_order", "pos", "Instagram",
-    "Facebook", "Google", "checkout_one", "Shop app", "", null, undefined,
-  ]) {
-    assert.equal(isOfflineChannel(value), false, String(value));
+test(`[${ZONE}] casing and punctuation do not matter`, () => {
+  for (const value of ["ONLINE STORE", "online-store", "Online  Store", "Fastrr Checkout", "FASTRR_CHECKOUT"]) {
+    assert.equal(classifyOrderChannel(value).included, true, value);
   }
 });
 
-test(`[${ZONE}] an order with no channel information is kept`, () => {
-  // Absence is not evidence of an offline sale, and dropping unlabelled orders
-  // would quietly remove every order from a source that does not set the field.
-  assert.equal(isOfflineChannel(), false);
-  assert.equal(isOfflineChannel(null, null, null), false);
+test(`[${ZONE}] any one of the three fields is enough`, () => {
+  // Shopify reports the origin in channelName, app.name and sourceName, and
+  // they disagree about which is populated.
+  assert.equal(classifyOrderChannel(null, undefined, "fastrr checkout").included, true);
+  assert.equal(classifyOrderChannel(undefined, "Online Store", null).included, true);
 });
 
-test(`[${ZONE}] a partial word does not match`, () => {
-  // "admin" alone must not exclude, or a channel called "Admin Preview" would
-  // take real orders with it.
-  assert.equal(isOfflineChannel("admin"), false);
-  assert.equal(isOfflineChannel("dashboard"), false);
-  assert.equal(isOfflineChannel("AIRTH"), false);
+test(`[${ZONE}] an unrecognised channel is reported by name, not just dropped`, () => {
+  // The whole safety net. If a field stops being populated, revenue falls and
+  // the sync warning has to say which channel name it did not recognise —
+  // otherwise it reads as a quiet month.
+  const verdict = classifyOrderChannel("Shopify POS (Warehouse - Budhela)");
+  assert.equal(verdict.included, false);
+  assert.equal(verdict.label, "Shopify POS (Warehouse - Budhela)", "the label must survive for the warning");
 });
 
-test(`[${ZONE}] the excluded list is reportable, not hidden`, () => {
-  // The health screen states which channels are excluded rather than leaving
-  // a revenue difference for somebody to discover and distrust.
-  const names = excludedChannels();
-  assert.ok(names.length >= 1);
-  assert.ok(names.some((name) => name.includes("airth admin dashboard")));
+test(`[${ZONE}] an order with no channel at all is identifiable`, () => {
+  // Excluded, because an allowlist must be — but labelled distinctly, so a
+  // missing field can be told apart from a genuinely offline channel.
+  const verdict = classifyOrderChannel();
+  assert.equal(verdict.included, false);
+  assert.equal(verdict.label, "(none reported)");
+  assert.equal(classifyOrderChannel(null, undefined, "").label, "(none reported)");
+});
+
+test(`[${ZONE}] the first populated field is the one reported`, () => {
+  // So the warning names something a person can match against Shopify's own
+  // channel list, rather than a legacy source value.
+  assert.equal(classifyOrderChannel("Shopify POS", "pos").label, "Shopify POS");
+});
+
+test(`[${ZONE}] the counted channels are reportable, not hidden`, () => {
+  const names = includedChannels();
+  assert.deepEqual(names, ["Online Store", "fastrr checkout"]);
 });
 
 test(`[${ZONE}] order ids match across the two systems' formats`, () => {

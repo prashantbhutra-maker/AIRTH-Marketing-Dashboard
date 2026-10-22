@@ -14,7 +14,7 @@
 import { requestJson } from "@/lib/http/client";
 import { readCredential, requireCredential } from "@/lib/config/credentials";
 import { REPORTING_TIME_ZONE, shiftDays } from "@/lib/metrics/range";
-import { isOfflineChannel } from "@/lib/metrics/sales-channel";
+import { classifyOrderChannel } from "@/lib/metrics/sales-channel";
 
 const API_VERSION = "2025-07";
 const PAGE_SIZE = 250;
@@ -226,7 +226,7 @@ export type NormalisedOrder = {
    */
   name: string;
   /**
-   * An offline sale written into Shopify by the internal admin tool.
+   * An order from a channel that is not online revenue.
    *
    * Flagged rather than dropped here. Shiprocket receives these orders from
    * Shopify and records the *integration* name, not Shopify's sub-channel, so
@@ -234,6 +234,8 @@ export type NormalisedOrder = {
    * identifiers across.
    */
   offline: boolean;
+  /** The channel as Shopify reported it, so an exclusion can be explained. */
+  channel: string;
   revenue: number;
   /**
    * The total as placed, before cancellation zeroed it.
@@ -286,6 +288,15 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
       // Order attributes first: with a headless checkout they are the only
       // populated source. The journey path stays as a fallback for any order
       // that does come through Shopify's own checkout.
+      // Only two channels count as online revenue; everything else — POS,
+      // marketplaces, the support inbox, the internal admin tool — is excluded.
+      const channel = classifyOrderChannel(
+        order.channelInformation?.channelDefinition?.channelName,
+        order.channelInformation?.channelDefinition?.handle,
+        order.app?.name,
+        order.sourceName,
+      );
+
       const fromAttributes = utmFromAttributes(order.customAttributes);
       const fromJourney = order.customerJourneySummary?.lastVisit?.utmParameters ?? null;
       const utm = {
@@ -297,12 +308,8 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
         date: reportingDate(order.createdAt),
         orderId: order.id,
         name: String(order.name ?? ""),
-        offline: isOfflineChannel(
-          order.sourceName,
-          order.app?.name,
-          order.channelInformation?.channelDefinition?.channelName,
-          order.channelInformation?.channelDefinition?.handle,
-        ),
+        offline: !channel.included,
+        channel: channel.label,
         revenue: amount(order.currentTotalPriceSet),
         originalRevenue: amount(order.totalPriceSet) || amount(order.currentTotalPriceSet),
         cancelled: Boolean(order.cancelledAt),

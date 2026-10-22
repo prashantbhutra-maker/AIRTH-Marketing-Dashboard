@@ -11,7 +11,6 @@
 
 import { requestJson, ConnectorError } from "@/lib/http/client";
 import { readCredential, requireCredential } from "@/lib/config/credentials";
-import { isOfflineChannel } from "@/lib/metrics/sales-channel";
 import { REPORTING_TIME_ZONE } from "@/lib/metrics/range";
 import { getSql } from "@/lib/db/client";
 
@@ -379,17 +378,13 @@ export async function fetchOrders(
       const key = String(order.id ?? order.channel_order_id ?? "");
       if (!key) continue;
 
-      // Offline sales routed through the internal admin tool, excluded two ways
-      // because neither alone is reliable.
-      //
-      // First: anything Shopify flagged. This is the one that actually works,
-      // since Shopify is where the channel is recorded.
+      // Orders from a channel that is not online revenue, as decided by
+      // Shopify — the only system that can see the channel at all. Shiprocket
+      // records the integration's name, never the sub-channel, so it cannot
+      // make this judgement itself.
       const channelOrderId = String(order.channel_order_id ?? "").trim();
       if (channelOrderId && matchesExcluded(channelOrderId, excludeOrderIds)) continue;
 
-      // Second: Shiprocket's own channel fields, in case an account does carry
-      // the label. Costs nothing and catches orders that never reached Shopify.
-      if (isOfflineChannel(order.channel_name, order.channel, order.sales_channel)) continue;
 
       collected.set(key, {
         date,
