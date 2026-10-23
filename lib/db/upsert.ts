@@ -387,3 +387,205 @@ export async function replaceRange(
 
   return written;
 }
+
+export type ReplaceSharedRangeOptions = UpsertOptions & {
+  startDate: string;
+  endDate: string;
+  /**
+   * The column that tells the two syncs' rows apart.
+   *
+   * This sync owns the rows where it is non-empty. The other sync's rows sit
+   * at '', and so do the legacy rows that predate the split and carry both
+   * halves at once.
+   */
+  sharedColumn?: string;
+  /**
+   * A row with every one of these columns at zero is holding nothing and goes.
+   *
+   * Must name the other sync's columns too, or a legacy row stripped of its
+   * commerce half stays behind as a city nobody visited and nobody bought from.
+   */
+  emptyWhenAllZero: string[];
+  dateColumn?: string;
+  allowEmptyReplacement?: boolean;
+};
+
+/**
+ * Replaces one sync's half of a table two syncs write to, atomically per date.
+ *
+ * replaceRange() cannot do this. It deletes every row in range for one scope
+ * value, and these tables must keep GA4's sessions while the commerce half is
+ * rewritten beside them. Giving replaceRange a flag to invert its scope would
+ * have deleted the channelled rows and left the legacy ones holding their old
+ * orders — counted, because a row at channel = '' is counted as it stands. The
+ * range would have come out of the repair still wrong, and quieter about it.
+ *
+ * So the operation is three statements, not two:
+ *
+ *   1. zero this sync's columns on the shared rows, keeping the other sync's
+ *   2. delete this sync's own channelled rows
+ *   3. insert the fresh ones
+ *
+ * and then a fourth that removes whatever step 1 emptied out. Order matters:
+ * step 3 before the cleanup, or the cleanup deletes the rows step 3 just
+ * wrote. One transaction per contiguous sub-range, so no date is ever half
+ * replaced — a failure anywhere leaves every date in that sub-range exactly as
+ * it was.
+ *
+ * Not a general-purpose helper. It serves the two tables where a commerce sync
+ * and the GA4 sync meet, and the columns it touches are derived from the write
+ * itself rather than configured.
+ */
+export async function replaceSharedRange(
+  sql: SqlClient,
+  options: ReplaceSharedRangeOptions,
+): Promise<number> {
+  const {
+    table, columns, conflict, rows, touchColumn = "synced_at", updateColumns,
+    startDate, endDate, sharedColumn = "channel", emptyWhenAllZero,
+    dateColumn = "date", allowEmptyReplacement = false,
+  } = options;
+
+  for (const name of [table, dateColumn, sharedColumn, ...columns, ...emptyWhenAllZero]) {
+    if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`Unsafe identifier: ${name}`);
+  }
+
+  // What this sync owns: everything it writes that is not part of the key.
+  // Derived rather than passed, so the reset and the insert can never disagree
+  // about which columns belong to whom.
+  const owned = (updateColumns ?? columns).filter(
+    (column) => !conflict.includes(column) && column !== touchColumn,
+  );
+  if (owned.length === 0) throw new Error(`${table}: no columns to replace`);
+  if (emptyWhenAllZero.length === 0) throw new Error(`${table}: emptyWhenAllZero cannot be empty`);
+
+  const dateAt = columns.indexOf(dateColumn);
+  if (dateAt === -1) {
+    throw new Error(`${table}: rows must carry ${dateColumn} to be replaced atomically`);
+  }
+
+  const inRange = rows.filter((row) => {
+    const date = String(row[dateAt]);
+    return date >= startDate && date <= endDate;
+  });
+  const outsideRange = rows.filter((row) => {
+    const date = String(row[dateAt]);
+    return date < startDate || date > endDate;
+  });
+
+  // A date inside the range with no orders is ordinary and must still be
+  // cleared — a day that had sales and then had them refunded away reports
+  // nothing, and leaving its old rows up would be the bug. A whole range with
+  // no orders is a different thing, and far more often a truncated response
+  // than a real absence of sales.
+  if (!allowEmptyReplacement && inRange.length === 0) {
+    const mine = [
+      `${sharedColumn} <> ''`,
+      ...owned.map((column) => `${column} <> 0`),
+    ].join(" OR ");
+    const answer: unknown = await sql.query(
+      `SELECT count(*)::int AS n FROM ${table} ` +
+      `WHERE ${dateColumn} BETWEEN $1::date AND $2::date AND (${mine})`,
+      [startDate, endDate],
+    );
+    // Read defensively and fail closed, for the reason recorded on
+    // replaceRange: a guard that guesses the driver's response shape is not a
+    // guard, and this one disabled itself once already.
+    const read = Array.isArray(answer) ? answer : (answer as { rows?: unknown })?.rows;
+    const held = Array.isArray(read) ? Number((read[0] as { n?: unknown } | undefined)?.n) : NaN;
+    if (!Number.isFinite(held)) {
+      throw new Error(
+        `Could not read how much of ${table} between ${startDate} and ${endDate} belongs to ` +
+        `this sync, so refusing to replace it with an empty result.`,
+      );
+    }
+    if (held > 0) {
+      throw new Error(
+        `Refusing to clear ${held} ${table} row(s) between ${startDate} and ${endDate} with an ` +
+        `empty result. The source answered without error and returned nothing. ` +
+        `Pass allowEmptyReplacement if it is real.`,
+      );
+    }
+  }
+
+  const setClause = [
+    ...owned.map((column) => `${column} = EXCLUDED.${column}`),
+    ...(touchColumn && !columns.includes(touchColumn) ? [`${touchColumn} = now()`] : []),
+  ].join(", ");
+
+  const insertFor = (chunk: UpsertOptions["rows"]) => {
+    const values: Array<string | number | boolean | null> = [];
+    const placeholders = chunk
+      .map((row) => `(${row.map((value) => { values.push(value); return `$${values.length}`; }).join(", ")})`)
+      .join(", ");
+    return {
+      text:
+        `INSERT INTO ${table} (${columns.join(", ")}) VALUES ${placeholders} ` +
+        `ON CONFLICT (${conflict.join(", ")}) ` +
+        (setClause ? `DO UPDATE SET ${setClause}` : "DO NOTHING"),
+      values,
+    };
+  };
+
+  const byDate = new Map<string, UpsertOptions["rows"]>();
+  for (const row of inRange) {
+    const date = String(row[dateAt]);
+    const bucket = byDate.get(date);
+    if (bucket) bucket.push(row);
+    else byDate.set(date, [row]);
+  }
+
+  // Contiguous sub-ranges whose union is exactly [startDate, endDate], so a
+  // date carrying no new rows is still reset and cleared rather than skipped.
+  const partitions: Array<{ from: string; to: string; rows: UpsertOptions["rows"] }> = [];
+  let from = startDate;
+  let carried: UpsertOptions["rows"] = [];
+  for (const date of [...byDate.keys()].sort()) {
+    const next = byDate.get(date)!;
+    if (carried.length && (carried.length + next.length) * columns.length > MAX_PARAMS) {
+      partitions.push({ from, to: previousDay(date), rows: carried });
+      from = date;
+      carried = [];
+    }
+    carried = carried.concat(next);
+  }
+  partitions.push({ from, to: endDate, rows: carried });
+
+  const resetSql =
+    `UPDATE ${table} SET ${owned.map((column) => `${column} = 0`).join(", ")} ` +
+    `WHERE ${sharedColumn} = '' AND (${owned.map((column) => `${column} <> 0`).join(" OR ")}) ` +
+    `AND ${dateColumn} BETWEEN $1::date AND $2::date`;
+  const deleteSql =
+    `DELETE FROM ${table} WHERE ${sharedColumn} <> '' ` +
+    `AND ${dateColumn} BETWEEN $1::date AND $2::date`;
+  const dropEmptySql =
+    `DELETE FROM ${table} WHERE ${emptyWhenAllZero.map((c) => `${c} = 0`).join(" AND ")} ` +
+    `AND ${dateColumn} BETWEEN $1::date AND $2::date`;
+
+  let written = 0;
+  for (const partition of partitions) {
+    const perChunk = Math.max(1, Math.floor(MAX_PARAMS / columns.length));
+    const bounds = [partition.from, partition.to];
+    await sql.transaction((txn) => {
+      const queries = [
+        txn.query(resetSql, bounds),
+        txn.query(deleteSql, bounds),
+      ];
+      for (let at = 0; at < partition.rows.length; at += perChunk) {
+        const { text, values } = insertFor(partition.rows.slice(at, at + perChunk));
+        queries.push(txn.query(text, values));
+      }
+      // Last, so it sees the inserts. Inside the transaction, so a row is
+      // never observed emptied-but-not-yet-removed.
+      queries.push(txn.query(dropEmptySql, bounds));
+      return queries;
+    });
+    written += partition.rows.length;
+  }
+
+  if (outsideRange.length) {
+    written += await upsert(sql, { ...options, rows: outsideRange });
+  }
+
+  return written;
+}

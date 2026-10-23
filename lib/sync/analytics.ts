@@ -11,6 +11,7 @@
 
 import { requireSql } from "@/lib/db/client";
 import { upsert, clearSharedColumns, dropEmptyRows } from "@/lib/db/upsert";
+import { acquireLease, releaseLease, SHARED_ROW_LEASE, LEASE_MINUTES } from "./coordination";
 import { canonicalCity, canonicalState } from "@/lib/metrics/place";
 import * as ga4 from "@/lib/connectors/ga4";
 
@@ -19,6 +20,8 @@ export type AnalyticsSyncResult = {
   days: number;
   geoRows: number;
   trafficRows: number;
+  /** Another writer held the lease, so nothing ran. Not a success, not a failure. */
+  skipped?: boolean;
   warnings: string[];
 };
 
@@ -30,7 +33,32 @@ export type AnalyticsSyncResult = {
 // GA4 and shipping addresses disagree on city names, so both sides are put
 // through the same canonicaliser before they become a key.
 
+/**
+ * Syncs GA4, queued behind the same lease the commerce sync holds.
+ *
+ * Both write geo_daily and traffic_daily, and each retires its own columns on
+ * the legacy rows they share. Running at once, one can zero a column the other
+ * is partway through rewriting, and the cleanup that removes emptied rows can
+ * take a row the other had not yet refilled. Commerce has been queued since
+ * T-04; this side was not, which left the lock protecting one writer from
+ * itself.
+ */
 export async function syncAnalytics(startDate: string, endDate: string): Promise<AnalyticsSyncResult> {
+  const lease = await acquireLease(SHARED_ROW_LEASE, LEASE_MINUTES);
+  if (!lease) {
+    return {
+      rowsWritten: 0, days: 0, geoRows: 0, trafficRows: 0, skipped: true,
+      warnings: ["Another sync is writing the shared rows; GA4 was not fetched."],
+    };
+  }
+  try {
+    return await runAnalyticsSync(startDate, endDate);
+  } finally {
+    await releaseLease(lease);
+  }
+}
+
+async function runAnalyticsSync(startDate: string, endDate: string): Promise<AnalyticsSyncResult> {
   const sql = requireSql();
   const warnings: string[] = [];
   let rowsWritten = 0;

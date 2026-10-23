@@ -95,6 +95,36 @@ export type Lease = { job: string; token: string };
  * caller must be able to tell them apart: the first is a skip, the second is a
  * failure.
  */
+/**
+ * The lease held by every writer of the rows two syncs share.
+ *
+ * geo_daily and traffic_daily carry GA4 sessions and commerce orders. Since
+ * the channel column arrived the two mostly write separate rows, but the
+ * legacy rows carry both halves at channel = '' and each sync retires its own
+ * half of them in place. Two syncs doing that at once can have one zero a
+ * column the other is about to read, and the row that removes what is left
+ * empty can take a row the other sync had not yet refilled.
+ *
+ * Commerce has held this since T-04. The GA4 sync held nothing, so the pair it
+ * was meant to serialise against was never actually serialised — within one
+ * cron run commerce is awaited before analytics starts, but the geography
+ * self-repair fires from a page view and the analytics cron fires on its own
+ * schedule, and those two overlap freely.
+ *
+ * The value stays "commerce-write" so that a deploy cannot leave a holder
+ * under the old key and a new run under the new one, both believing they are
+ * alone.
+ */
+export const SHARED_ROW_LEASE = "commerce-write";
+
+/**
+ * Long enough to cover a real sync, short enough that a crash costs a wait.
+ *
+ * Nothing can run past a route's maxDuration of 60 seconds, so five minutes is
+ * several times the longest possible holder.
+ */
+export const LEASE_MINUTES = 5;
+
 export async function acquireLease(
   job: string,
   leaseMinutes: number,

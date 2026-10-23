@@ -7,13 +7,17 @@
  */
 
 import { requireSql } from "@/lib/db/client";
-import { upsert, clearRange, replaceRange, clearSharedColumns, dropEmptyRows } from "@/lib/db/upsert";
+import {
+  upsert, clearRange, replaceRange, replaceSharedRange, clearSharedColumns, dropEmptyRows,
+} from "@/lib/db/upsert";
 import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
 import { isPaidFrom } from "@/lib/metrics/attribution";
 import { allowedChannelNames, normaliseChannel } from "@/lib/metrics/sales-channel";
 import { salesChannels } from "@/lib/sources/postgres";
-import { acquireLease, releaseLease } from "./coordination";
+import {
+  acquireLease, releaseLease, SHARED_ROW_LEASE, LEASE_MINUTES,
+} from "./coordination";
 import { canonicalCity, canonicalState } from "@/lib/metrics/place";
 
 export type CommerceSyncResult = {
@@ -91,17 +95,11 @@ export function attributionFromOrders(
   return attribution;
 }
 
-/** One name for every commerce writer, so they all queue behind each other. */
-const COMMERCE_LEASE = "commerce-write";
-
 /**
- * Long enough to cover a real sync, short enough that a crash costs a wait.
- *
- * Nothing here can run past the route's maxDuration of 60 seconds, so five
- * minutes is several times the longest possible holder. A function killed
- * mid-sync frees the lease by expiry rather than blocking every later run.
+ * One name for every writer of the shared rows, so they all queue behind each
+ * other. Defined in coordination.ts, because the GA4 sync holds it too.
  */
-const LEASE_MINUTES = 5;
+const COMMERCE_LEASE = SHARED_ROW_LEASE;
 
 /**
  * Syncs commerce, with every writer queued behind one lease.
@@ -511,9 +509,6 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
     revenue: number; refunded?: number; cancelled: boolean;
   }> = shopifyResult.status === "fulfilled" && shopifyAll.length > 0 ? shopifyAll : shiprocketOrders;
   if (shopifyResult.status === "fulfilled" || shiprocketResult.status === "fulfilled") {
-    await clearCommerceRows("geo_daily");
-  }
-  if (geoSource.length > 0) {
     const byPlace = new Map<string, {
       date: string; state: string; city: string; channel: string; orders: number; revenue: number;
     }>();
@@ -533,18 +528,31 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
       byPlace.set(placeKey, entry);
     }
 
-    rowsWritten += await upsert(sql, {
+    // One transaction per date: the legacy rows are stripped of their commerce
+    // half, this sync's own channelled rows are deleted, the fresh ones go in,
+    // and whatever is left holding nothing goes — together, or not at all.
+    //
+    // The clear used to be two statements committed before the insert had even
+    // been attempted, and it only ever deleted the channelled rows. The legacy
+    // rows kept their old orders, which are counted as they stand, so a
+    // re-synced date was counted twice. That is the whole of this table's
+    // 1,883-order drift, and inverting a scope flag would not have touched it.
+    rowsWritten += await replaceSharedRange(sql, {
       table: "geo_daily",
       columns: ["date", "state", "city", "channel", "orders", "revenue"],
       conflict: ["date", "state", "city", "channel"],
       // Only the commerce half; sessions belong to the GA4 sync, which writes
       // its own row at channel = ''.
       updateColumns: ["orders", "revenue"],
+      startDate,
+      endDate,
+      // Names sessions as well, so a legacy row stripped of its orders does not
+      // stay behind as a city nobody visited and nobody bought from.
+      emptyWhenAllZero: ["sessions", "orders", "revenue"],
       rows: [...byPlace.values()].map((entry) => [
         entry.date, entry.state, entry.city, entry.channel, entry.orders, entry.revenue,
       ]),
     });
-    await dropEmptyRows(sql, "geo_daily", startDate, endDate, ["sessions", "orders", "revenue"]);
   }
 
   // ----------------------------------------------- Shiprocket order geography

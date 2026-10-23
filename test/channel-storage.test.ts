@@ -125,8 +125,13 @@ test(`[${ZONE}] every write names the channel in both its columns and its key`, 
   // day's channels onto one row and then overwrite it once per channel, so the
   // day would end up reporting whichever channel happened to be written last.
   const source = read("lib/sync/commerce.ts") + read("lib/sync/analytics.ts");
+  // Every helper that writes one of these tables, not just upsert(): geo_daily
+  // moved to replaceSharedRange and order_geo_daily to replaceRange, and the
+  // invariant is about the write, not about which helper performs it. Matching
+  // only upsert() meant this assertion stopped seeing a table the moment that
+  // table was made atomic.
   const upserts = [...source.matchAll(
-    /upsert\(sql, \{\s*table: "(\w+)",\s*columns: \[([\s\S]*?)\],\s*conflict: \[([\s\S]*?)\],/g,
+    /(?:upsert|replaceRange|replaceSharedRange)\(sql, \{\s*table: "(\w+)",\s*columns: \[([\s\S]*?)\],\s*conflict: \[([\s\S]*?)\],/g,
   )];
 
   assert.ok(upserts.length >= 6, `expected to find the upserts, found ${upserts.length}`);

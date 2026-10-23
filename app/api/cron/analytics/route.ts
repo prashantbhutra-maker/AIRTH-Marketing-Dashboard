@@ -18,7 +18,7 @@ export async function GET(request: NextRequest) {
   try {
     const result = await recordSync("analytics", async () => {
       const outcome = await syncAnalytics(startDate, endDate);
-      return { result: outcome, rowsWritten: outcome.rowsWritten };
+      return { result: outcome, rowsWritten: outcome.rowsWritten, skipped: outcome.skipped };
     });
     return NextResponse.json({ ok: true, range: { startDate, endDate }, ...result });
   } catch (error) {
