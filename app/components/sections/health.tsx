@@ -14,6 +14,7 @@
 import type { ConnectorHealthView } from "@/lib/dashboard/types";
 import { Panel } from "../ui";
 import { includedChannels } from "@/lib/metrics/sales-channel";
+import type { Placement } from "@/lib/db/placement";
 
 /** "3 days ago", "7 hours ago" — enough to judge, not a timestamp to decode. */
 function lastSeen(ageHours: number | null): string {
@@ -26,6 +27,7 @@ function lastSeen(ageHours: number | null): string {
 export function Health({
   connectors = [],
   countedChannels = [],
+  placement = null,
 }: {
   connectors?: ConnectorHealthView[];
   /**
@@ -36,6 +38,15 @@ export function Health({
    * what those queries fall back to.
    */
   countedChannels?: string[];
+  /**
+   * Where the code and the database actually run.
+   *
+   * On screen because it was invisible everywhere else, and it turned out to
+   * be most of what a page load costs. The queries measure 10–190ms against
+   * two years of rows; the distance between the two regions was costing more
+   * than all of them together, once per query.
+   */
+  placement?: Placement | null;
 }) {
   const down = connectors.filter((item) => !item.connected).length;
   // Counted apart from `down`: a silent source looks configured and is not
@@ -65,6 +76,23 @@ export function Health({
           <b>{item.silent ? "Not reporting" : item.connected ? "Connected" : item.unconfigured ? "Not set up" : "Not connected"}</b>
         </div>)}
       </div>
+      {placement && (placement.queryMs !== null || placement.databaseRegion) && <>
+        <div className="health-list">
+          <div>
+            <i className={placement.queryMs !== null && placement.queryMs > 80 ? "warn" : "ok"} />
+            <span>
+              <strong>Where this runs</strong>
+              <small>
+                Code in {placement.functionRegion ?? "an unknown region"} · database in{" "}
+                {placement.databaseRegion ?? "an unknown region"}
+              </small>
+            </span>
+            <b>{placement.queryMs === null ? "—" : `${placement.queryMs}ms a query`}</b>
+          </div>
+        </div>
+        {placement.verdict && <p className="footnote">{placement.verdict}</p>}
+      </>}
+
       <p className="footnote">
         A source reads as connected only while its data is still arriving — credentials that are present and
         well-formed are not evidence that a connector works. Keys are set in the Vercel dashboard under

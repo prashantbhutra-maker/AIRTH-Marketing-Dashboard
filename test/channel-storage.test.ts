@@ -236,3 +236,33 @@ test(`[${ZONE}] the new screen is reachable`, () => {
   assert.match(read("app/components/sidebar.tsx"), /\["salesChannels",/, "the nav is missing it");
   assert.match(read("app/dashboard-client.tsx"), /section === "salesChannels"/, "nothing renders it");
 });
+
+test(`[${ZONE}] the placement probe reads a region and never a credential`, async () => {
+  // It parses a connection string, which is the one place in this codebase
+  // where a mistake would put a password on a screen. The region label is the
+  // only thing it may ever return.
+  const { databaseRegion } = await import("../lib/db/placement.ts");
+
+  assert.equal(
+    databaseRegion("postgresql://user:hunter2@ep-cool-name-a1b2c3d4.us-east-2.aws.neon.tech/db?sslmode=require"),
+    "us-east-2",
+  );
+  assert.equal(
+    databaseRegion("postgresql://u:p@ep-x-pooler.ap-southeast-1.aws.neon.tech/db"),
+    "ap-southeast-1",
+  );
+  // A host with no region label must give nothing rather than guess a word
+  // out of the hostname.
+  assert.equal(databaseRegion("postgresql://u:p@localhost:5432/db"), null);
+  assert.equal(databaseRegion("not a url"), null);
+  assert.equal(databaseRegion(null), null);
+
+  // The thing that must never happen.
+  for (const secret of ["hunter2", "user", "sslmode"]) {
+    assert.ok(
+      !String(databaseRegion("postgresql://user:hunter2@ep-x.us-east-2.aws.neon.tech/db?sslmode=require"))
+        .includes(secret),
+      `the region must not carry ${secret}`,
+    );
+  }
+});

@@ -254,5 +254,5 @@ function SectionView({
   if (section === "salesChannels") return <SalesChannels />;
   if (section === "maintenance") return <Maintenance />;
   if (section === "insights") return <Insights rows={rows} current={current} previous={previous} recommendations={recommendations} news={detail.news} />;
-  return <Health connectors={detail.connectors} countedChannels={detail.countedChannels} />;
+  return <Health connectors={detail.connectors} countedChannels={detail.countedChannels} placement={detail.placement} />;
 }

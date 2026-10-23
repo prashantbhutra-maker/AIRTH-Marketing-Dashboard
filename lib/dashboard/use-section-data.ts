@@ -23,6 +23,7 @@ import type {
   TrafficSummary,
   ChannelShift,
 } from "./types";
+import type { Placement } from "@/lib/db/placement";
 
 export type SectionData = {
   campaigns: CampaignSummary[];
@@ -40,6 +41,8 @@ export type SectionData = {
   connectors: ConnectorHealthView[];
   /** The sales channels counted as revenue, as the database holds them. */
   countedChannels: string[];
+  /** Where the code and the database run, and what the distance costs per query. */
+  placement: Placement | null;
   searchTerms: SearchTermSummaryView[];
   wastedTerms: SearchTermSummaryView[];
   wastedTermSpend: number;
@@ -65,6 +68,7 @@ const EMPTY: SectionData = {
   news: [],
   connectors: [],
   countedChannels: [],
+  placement: null,
   searchTerms: [],
   wastedTerms: [],
   wastedTermSpend: 0,
@@ -160,6 +164,7 @@ export function useSectionData(section: Section, start: string, end: string): Se
                   ...previous,
                   connectors: body.connectors || [],
                   countedChannels: body.countedChannels || [],
+                  placement: body.placement ?? null,
                 };
               case "spikes":
                 return { ...previous, spikes: body.spikes || [], spikesChecked: true };
