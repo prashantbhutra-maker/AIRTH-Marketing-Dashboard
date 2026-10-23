@@ -116,13 +116,30 @@ export async function sourceStatus(): Promise<SourceStatus[]> {
   }));
 }
 
+/**
+ * Sessions and orders by place.
+ *
+ * Read through geo_daily_counted, which carries the sales-channel verdict, so
+ * excluding a channel changes this screen on the next page load rather than
+ * after a re-sync. Sessions come from GA4, which has no channel, so they are
+ * summed across every row; orders are summed only over the channels that
+ * count.
+ *
+ * SUM with FILTER rather than a WHERE clause, so a place that had sessions and
+ * no qualifying orders still appears with zero. Dropping it would make the
+ * conversion-rate column read as if nobody had visited.
+ */
 export async function geo(start: string, end: string): Promise<GeoRow[]> {
   const sql = getSql();
   if (!sql) return [];
   const rows = await sql`
-    SELECT date, state, city, sessions, orders, revenue
-    FROM geo_daily
+    SELECT date, state, city,
+           SUM(sessions)::bigint                                   AS sessions,
+           COALESCE(SUM(orders)  FILTER (WHERE counted), 0)::int    AS orders,
+           COALESCE(SUM(revenue) FILTER (WHERE counted), 0)::float  AS revenue
+    FROM geo_daily_counted
     WHERE date BETWEEN ${start}::date AND ${end}::date
+    GROUP BY date, state, city
     ORDER BY date ASC
   `;
   return rows.map((row) => ({
@@ -164,13 +181,18 @@ export async function campaigns(start: string, end: string): Promise<CampaignRow
   }));
 }
 
+/** Sessions and orders by UTM, filtered on the sales channel exactly as geo() is. */
 export async function traffic(start: string, end: string): Promise<TrafficRow[]> {
   const sql = getSql();
   if (!sql) return [];
   const rows = await sql`
-    SELECT date, source, medium, campaign, landing_page, sessions, orders, revenue
-    FROM traffic_daily
+    SELECT date, source, medium, campaign, landing_page,
+           SUM(sessions)::bigint                                   AS sessions,
+           COALESCE(SUM(orders)  FILTER (WHERE counted), 0)::int    AS orders,
+           COALESCE(SUM(revenue) FILTER (WHERE counted), 0)::float  AS revenue
+    FROM traffic_daily_counted
     WHERE date BETWEEN ${start}::date AND ${end}::date
+    GROUP BY date, source, medium, campaign, landing_page
     ORDER BY date ASC
   `;
   return rows.map((row) => ({
@@ -235,11 +257,18 @@ export async function orderGeography(
   const sql = getSql();
   if (!sql) return [];
   const rows = await sql`
-    SELECT date, state, city, pincode, orders, revenue,
-           cancelled, cancelled_revenue, returned, returned_revenue
-    FROM order_geo_daily
+    SELECT date, state, city, pincode,
+           SUM(orders)::int                     AS orders,
+           SUM(revenue)::float                  AS revenue,
+           SUM(cancelled)::int                  AS cancelled,
+           SUM(cancelled_revenue)::float        AS cancelled_revenue,
+           SUM(returned)::int                   AS returned,
+           SUM(returned_revenue)::float         AS returned_revenue
+    FROM order_geo_daily_counted
     WHERE date BETWEEN ${start}::date AND ${end}::date
       AND source = ${source}
+      AND counted
+    GROUP BY date, state, city, pincode
     ORDER BY date ASC
   `;
   return rows.map((row) => ({
@@ -385,10 +414,11 @@ export async function ordersByZone(
   const rows = await sql`
     SELECT to_char(o.date, 'YYYY-MM-DD') AS day, m.zone,
            SUM(o.orders)::int AS orders, SUM(o.revenue)::float AS revenue
-    FROM order_geo_daily o
+    FROM order_geo_daily_counted o
     JOIN unnest(${cityNames}::text[], ${zoneNames}::text[]) AS m(city, zone)
       ON lower(o.city) = m.city
     WHERE o.date BETWEEN ${start}::date AND ${end}::date
+      AND o.counted
     GROUP BY 1, 2
     ORDER BY 1 ASC
   `;
@@ -508,6 +538,42 @@ export async function newsFreshness(): Promise<string | null> {
 }
 
 /**
+ * The sales-channel allowlist as the database holds it.
+ *
+ * The reads do not need this — they filter inside the views, where the rule is
+ * written once — so it exists for the two places that have to *say* what is
+ * being counted: the Data health screen, and the sync's own warnings. A screen
+ * that states the rule from a second copy of it will eventually state it
+ * wrongly.
+ *
+ * Returns an empty list when the table is missing, which is how the callers
+ * know to fall back to the list the code carries.
+ */
+export async function salesChannels(): Promise<
+  Array<{ channel: string; label: string; included: boolean; note: string }>
+> {
+  const sql = getSql();
+  if (!sql) return [];
+  try {
+    const rows = await sql`
+      SELECT channel, label, included, note
+      FROM sales_channels ORDER BY included DESC, label ASC, channel ASC
+    `;
+    return rows.map((row) => ({
+      channel: String(row.channel ?? ""),
+      label: String(row.label ?? "") || String(row.channel ?? ""),
+      included: row.included === true,
+      note: String(row.note ?? ""),
+    }));
+  } catch {
+    // The table arrives with a migration that runs at build time. A deploy that
+    // reaches the app before the migration finishes should show the code's list
+    // rather than an error.
+    return [];
+  }
+}
+
+/**
  * Orders and revenue for a range straight from the commerce ledger.
  *
  * Exists so a screen built on a different table can check itself against the
@@ -525,9 +591,10 @@ export async function commerceTotals(
   if (!sql) return null;
   const rows = await sql`
     SELECT SUM(orders)::int AS orders, SUM(revenue)::float AS revenue
-    FROM commerce_daily
+    FROM commerce_daily_counted
     WHERE date BETWEEN ${start}::date AND ${end}::date
       AND source = 'shopify'
+      AND counted
   `;
   if (!rows[0] || rows[0].orders === null) return null;
   return { orders: num(rows[0].orders), revenue: num(rows[0].revenue) };

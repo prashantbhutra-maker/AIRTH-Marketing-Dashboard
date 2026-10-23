@@ -12,7 +12,12 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { classifyOrderChannel, includedChannels } from "../lib/metrics/sales-channel.ts";
+import {
+  allowedChannelNames,
+  classifyOrderChannel,
+  includedChannels,
+  normaliseChannel,
+} from "../lib/metrics/sales-channel.ts";
 import { readFile } from "node:fs/promises";
 
 const ZONE = process.env.TZ ?? "(unset)";
@@ -132,7 +137,34 @@ test(`[${ZONE}] sourceName still rescues an order with no channel at all`, () =>
   // real revenue, so weak evidence is better than none — but only then.
   const verdict = classifyOrderChannel({ sourceName: "web" });
   assert.equal(verdict.included, true);
-  assert.match(verdict.label, /from sourceName/, "and the screen says it was a fallback");
+  assert.equal(verdict.viaSourceName, true, "and it is recorded as a fallback");
+  // The label used to read "Online Store (from sourceName)", which was good
+  // prose and is now wrong: the label is normalised and matched against
+  // sales_channels by equality, so decorating it would match no row and the
+  // order would silently stop counting on the next page load.
+  assert.equal(verdict.label, "web");
+});
+
+test(`[${ZONE}] every label a verdict can produce is a usable storage key`, () => {
+  // The property that replaced the readable label. A label is normalised and
+  // compared to sales_channels.channel, so any decoration added to it later
+  // would break the match — and the order would vanish from revenue rather
+  // than produce an error.
+  const cases = [
+    { channelName: "Online Store" },
+    { channelName: "fastrr checkout" },
+    { handle: "Online Store" },
+    { appName: "fastrr checkout" },
+    { sourceName: "web" },
+  ];
+  for (const fields of cases) {
+    const verdict = classifyOrderChannel(fields);
+    assert.equal(verdict.included, true, JSON.stringify(fields));
+    assert.ok(
+      allowedChannelNames().includes(normaliseChannel(verdict.label)),
+      `${verdict.label} must normalise to something the allowlist contains`,
+    );
+  }
 });
 
 test(`[${ZONE}] an unmatched explicit channel is not rescued by sourceName`, () => {

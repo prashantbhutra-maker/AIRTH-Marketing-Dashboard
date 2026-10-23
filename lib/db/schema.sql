@@ -104,6 +104,7 @@ CREATE INDEX IF NOT EXISTS order_geo_daily_date_idx ON order_geo_daily (date DES
 CREATE INDEX IF NOT EXISTS order_geo_daily_state_city_idx ON order_geo_daily (state, city, date DESC);
 CREATE INDEX IF NOT EXISTS order_geo_daily_pincode_idx ON order_geo_daily (pincode, date DESC);
 
+
 -- Answers "which ads are working" and "where are we losing money".
 CREATE TABLE IF NOT EXISTS campaign_daily (
   date              date        NOT NULL,
@@ -140,6 +141,152 @@ CREATE TABLE IF NOT EXISTS traffic_daily (
 );
 
 CREATE INDEX IF NOT EXISTS traffic_daily_date_idx ON traffic_daily (date DESC);
+
+-- ---------------------------------------------------------------------------
+-- The sales channel is stored, not decided at write time.
+--
+-- It used to be decided at ingest and then discarded: an order either survived
+-- the allowlist or never reached the database. That made the allowlist a
+-- one-way door. Adding a channel meant re-ingesting every affected date, and
+-- until that finished the ledger and the geography table were missing the same
+-- orders — so they agreed with each other, and the mismatch check that catches
+-- every other kind of drift stayed silent.
+--
+-- Now every order is stored under the channel it came from and the filtering
+-- happens on read. Changing which channels count changes every screen on the
+-- next page load, with no re-sync and no deploy.
+--
+-- The stored value is normalised — lowercased, punctuation collapsed to single
+-- spaces — so it can be compared by equality and indexed. The raw label is not
+-- kept: the sync names it in its warnings, which is where anyone hunting an
+-- unrecognised channel will already be looking.
+--
+-- An empty channel means a row no channel decision can be made about now:
+-- Shiprocket, which receives offline orders through the integration under the
+-- integration's name and so cannot see a channel at all, or a row written
+-- before this column existed. Both were already filtered before they were
+-- written, so both are counted. Treating an empty channel as unknown and
+-- excluding it would erase the history this was built to protect.
+ALTER TABLE commerce_daily  ADD COLUMN IF NOT EXISTS channel text NOT NULL DEFAULT '';
+ALTER TABLE order_geo_daily ADD COLUMN IF NOT EXISTS channel text NOT NULL DEFAULT '';
+ALTER TABLE geo_daily       ADD COLUMN IF NOT EXISTS channel text NOT NULL DEFAULT '';
+ALTER TABLE traffic_daily   ADD COLUMN IF NOT EXISTS channel text NOT NULL DEFAULT '';
+
+-- Each key widens to include the channel, so one day holds a row per channel
+-- instead of one row that has already made the decision.
+--
+-- Dropped and recreated as a pair, which is idempotent: a second run removes
+-- the constraint and puts it straight back.
+--
+-- geo_daily and traffic_daily carry GA4 sessions as well as orders, and GA4
+-- has no notion of a sales channel, so its rows sit at channel = '' and the
+-- commerce rows sit beside them under their own channels. That is tidier than
+-- what it replaces: the two syncs used to share a row and each had to be told
+-- which columns not to touch.
+ALTER TABLE commerce_daily DROP CONSTRAINT IF EXISTS commerce_daily_pkey;
+ALTER TABLE commerce_daily ADD CONSTRAINT commerce_daily_pkey
+  PRIMARY KEY (date, source, channel);
+
+ALTER TABLE order_geo_daily DROP CONSTRAINT IF EXISTS order_geo_daily_pkey;
+ALTER TABLE order_geo_daily ADD CONSTRAINT order_geo_daily_pkey
+  PRIMARY KEY (date, source, state, city, pincode, channel);
+
+ALTER TABLE geo_daily DROP CONSTRAINT IF EXISTS geo_daily_pkey;
+ALTER TABLE geo_daily ADD CONSTRAINT geo_daily_pkey
+  PRIMARY KEY (date, state, city, channel);
+
+ALTER TABLE traffic_daily DROP CONSTRAINT IF EXISTS traffic_daily_pkey;
+ALTER TABLE traffic_daily ADD CONSTRAINT traffic_daily_pkey
+  PRIMARY KEY (date, source, medium, campaign, landing_page, channel);
+
+-- Which channels count as online revenue, editable without a deploy.
+--
+-- Seeded with what the code used to hold, and the code keeps the same list as
+-- a fallback for a database that has not been migrated yet. A test compares
+-- the two, so they cannot drift apart in silence.
+--
+-- `included = false` is stored rather than the row being deleted: a row saying
+-- a channel was considered and rejected is the difference between a decision
+-- and an oversight, and this list has been wrong in the oversight direction
+-- twice.
+-- `label` is what a screen shows. Several rows share one label because one
+-- channel reaches us under several spellings — Shopify reports "fastrr
+-- checkout" in one field and "Fastrr by Shiprocket" in another, and both are
+-- the same checkout. Without the label the Data health screen would list seven
+-- names for two channels, which reads as confusion rather than as precision.
+CREATE TABLE IF NOT EXISTS sales_channels (
+  channel     text        PRIMARY KEY,   -- normalised, exactly as stored on the rows
+  label       text        NOT NULL DEFAULT '',
+  included    boolean     NOT NULL DEFAULT true,
+  note        text        NOT NULL DEFAULT '',
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+
+-- Added after the table, for a database that already has the earlier version.
+ALTER TABLE sales_channels ADD COLUMN IF NOT EXISTS label text NOT NULL DEFAULT '';
+
+INSERT INTO sales_channels (channel, label, included, note) VALUES
+  ('online store',         'Online Store',     true, 'The storefront'),
+  ('shopify online store', 'Online Store',     true, 'Alternate spelling'),
+  ('web',                  'Online Store',     true, 'What sourceName calls a storefront order'),
+  ('fastrr checkout',      'fastrr checkout',  true, 'The checkout in front of the storefront'),
+  ('fastrr',               'fastrr checkout',  true, 'Alternate spelling'),
+  ('fastrr by shiprocket', 'fastrr checkout',  true, 'Alternate spelling'),
+  ('shiprocket checkout',  'fastrr checkout',  true, 'Alternate spelling')
+ON CONFLICT (channel) DO NOTHING;
+
+-- Backfills the label for rows seeded before the column existed.
+UPDATE sales_channels SET label = initcap(channel) WHERE label = '';
+
+-- The inclusion rule, written once.
+--
+-- Every read goes through one of these views rather than repeating the
+-- predicate, because the last time this logic lived in several places the
+-- Overview and Order Geography disagreed by ₹10.25L on one day and neither
+-- was obviously the wrong one.
+--
+-- A LEFT JOIN rather than IN (...) so that a channel missing from
+-- sales_channels and a channel present with included = false are both excluded
+-- by the same expression, instead of by two predicates that have to agree.
+--
+-- Dropped and recreated rather than CREATE OR REPLACE. Each selects `t.*`,
+-- which is expanded once when the view is made, so a column added to one of
+-- these tables later lands before `counted` and changes the view's column
+-- order — and CREATE OR REPLACE refuses that, failing the migration with a
+-- message about renaming a view column that says nothing about the cause.
+-- daily_rollup reads the first of these, so it is dropped first and rebuilt
+-- further down this file.
+DROP VIEW IF EXISTS daily_rollup;
+DROP VIEW IF EXISTS commerce_daily_counted;
+DROP VIEW IF EXISTS order_geo_daily_counted;
+DROP VIEW IF EXISTS geo_daily_counted;
+DROP VIEW IF EXISTS traffic_daily_counted;
+
+CREATE VIEW commerce_daily_counted AS
+SELECT c.*, (c.channel = '' OR s.channel IS NOT NULL) AS counted
+FROM commerce_daily c
+LEFT JOIN sales_channels s ON s.channel = c.channel AND s.included;
+
+CREATE VIEW order_geo_daily_counted AS
+SELECT o.*, (o.channel = '' OR s.channel IS NOT NULL) AS counted
+FROM order_geo_daily o
+LEFT JOIN sales_channels s ON s.channel = o.channel AND s.included;
+
+CREATE VIEW geo_daily_counted AS
+SELECT g.*, (g.channel = '' OR s.channel IS NOT NULL) AS counted
+FROM geo_daily g
+LEFT JOIN sales_channels s ON s.channel = g.channel AND s.included;
+
+CREATE VIEW traffic_daily_counted AS
+SELECT t.*, (t.channel = '' OR s.channel IS NOT NULL) AS counted
+FROM traffic_daily t
+LEFT JOIN sales_channels s ON s.channel = t.channel AND s.included;
+
+-- Reads filter on the channel, so it is worth indexing.
+CREATE INDEX IF NOT EXISTS commerce_daily_channel_idx  ON commerce_daily  (channel, date DESC);
+CREATE INDEX IF NOT EXISTS order_geo_daily_channel_idx ON order_geo_daily (channel, date DESC);
+CREATE INDEX IF NOT EXISTS geo_daily_channel_idx       ON geo_daily       (channel, date DESC);
+CREATE INDEX IF NOT EXISTS traffic_daily_channel_idx   ON traffic_daily   (channel, date DESC);
 
 -- One row, continuously overwritten. Realtime data has no history worth keeping
 -- and storing every 30-second poll would bloat the table for no analytical gain.
@@ -240,10 +387,36 @@ FROM (
   UNION SELECT date FROM sessions_daily
   UNION SELECT date FROM platform_daily
 ) d
-LEFT JOIN commerce_daily sr
-  ON sr.date = d.date AND sr.source = 'shiprocket'
-LEFT JOIN commerce_daily sh
-  ON sh.date = d.date AND sh.source = 'shopify'
+-- One row per day per channel now, so these are aggregates rather than
+-- one-to-one joins, and the channel filter is applied by FILTER rather than
+-- by WHERE.
+--
+-- FILTER matters: WHERE would drop a day whose every order came from an
+-- excluded channel, and the COALESCE chain above would then fall through to
+-- Shiprocket's figure for that day — which counts offline sales, because
+-- Shiprocket cannot see a channel. A pure showroom day would report the
+-- showroom's revenue as online. FILTER keeps the day present with the
+-- qualifying total, which on such a day is zero, and that is the truth.
+LEFT JOIN (
+  SELECT date,
+         COALESCE(SUM(orders)            FILTER (WHERE counted), 0) AS orders,
+         COALESCE(SUM(revenue)           FILTER (WHERE counted), 0) AS revenue,
+         COALESCE(SUM(cancelled)         FILTER (WHERE counted), 0) AS cancelled,
+         COALESCE(SUM(cancelled_revenue) FILTER (WHERE counted), 0) AS cancelled_revenue,
+         COALESCE(SUM(returned)          FILTER (WHERE counted), 0) AS returned,
+         COALESCE(SUM(returned_revenue)  FILTER (WHERE counted), 0) AS returned_revenue
+  FROM commerce_daily_counted WHERE source = 'shiprocket' GROUP BY date
+) sr ON sr.date = d.date
+LEFT JOIN (
+  SELECT date,
+         COALESCE(SUM(orders)            FILTER (WHERE counted), 0) AS orders,
+         COALESCE(SUM(revenue)           FILTER (WHERE counted), 0) AS revenue,
+         COALESCE(SUM(cancelled)         FILTER (WHERE counted), 0) AS cancelled,
+         COALESCE(SUM(cancelled_revenue) FILTER (WHERE counted), 0) AS cancelled_revenue,
+         COALESCE(SUM(returned)          FILTER (WHERE counted), 0) AS returned,
+         COALESCE(SUM(returned_revenue)  FILTER (WHERE counted), 0) AS returned_revenue
+  FROM commerce_daily_counted WHERE source = 'shopify' GROUP BY date
+) sh ON sh.date = d.date
 LEFT JOIN sessions_daily s
   ON s.date = d.date
 LEFT JOIN (

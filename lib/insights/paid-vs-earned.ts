@@ -84,9 +84,6 @@ export function assessSpendMove(
   const earnedShare =
     revenueDelta > 0 && spendDelta > 0 ? Math.max(0, (revenueDelta - spendDelta) / revenueDelta) : null;
 
-  const pct = (value: number | null) =>
-    value === null ? "—" : `${value >= 1 ? "+" : ""}${Math.round((value - 1) * 100)}%`;
-
   const base = { revenueDelta, spendDelta, incrementalRoas, earnedShare };
 
   if (revenueDelta > 0 && spendFlat) {

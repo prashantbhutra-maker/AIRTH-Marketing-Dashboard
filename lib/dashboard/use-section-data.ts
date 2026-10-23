@@ -38,6 +38,8 @@ export type SectionData = {
   trafficAvailable: boolean;
   news: NewsItem[];
   connectors: ConnectorHealthView[];
+  /** The sales channels counted as revenue, as the database holds them. */
+  countedChannels: string[];
   searchTerms: SearchTermSummaryView[];
   wastedTerms: SearchTermSummaryView[];
   wastedTermSpend: number;
@@ -62,6 +64,7 @@ const EMPTY: SectionData = {
   trafficAvailable: false,
   news: [],
   connectors: [],
+  countedChannels: [],
   searchTerms: [],
   wastedTerms: [],
   wastedTermSpend: 0,
@@ -151,7 +154,11 @@ export function useSectionData(section: Section, start: string, end: string): Se
               case "news":
                 return { ...previous, news: body.items || [] };
               case "connectors":
-                return { ...previous, connectors: body.connectors || [] };
+                return {
+                  ...previous,
+                  connectors: body.connectors || [],
+                  countedChannels: body.countedChannels || [],
+                };
               case "spikes":
                 return { ...previous, spikes: body.spikes || [], spikesChecked: true };
               case "searchTerms":

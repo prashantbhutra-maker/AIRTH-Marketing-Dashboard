@@ -16,6 +16,7 @@ import { NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { connectorHealth } from "@/lib/config/credentials";
 import { lastDeliveryByPlatform } from "@/lib/db/client";
+import { salesChannels } from "@/lib/sources/postgres";
 
 export const dynamic = "force-dynamic";
 
@@ -28,7 +29,15 @@ export async function GET() {
     // said Shiprocket was Connected for the three weeks it was rejecting every
     // login, which is worse than saying nothing.
     const STALE_HOURS = 36;
-    const delivery = new Map((await lastDeliveryByPlatform()).map((row) => [row.platform, row]));
+    const [deliveryRows, channels] = await Promise.all([
+      lastDeliveryByPlatform(),
+      // Sent so the screen can state which channels count from the list the
+      // queries actually filter on, rather than from a copy in the component.
+      // A channel name is not a secret; it is the one thing on this screen a
+      // reader needs in order to trust the revenue figure.
+      salesChannels(),
+    ]);
+    const delivery = new Map(deliveryRows.map((row) => [row.platform, row]));
 
     const connectors = connectorHealth().map((item) => {
       const seen = delivery.get(item.platform);
@@ -47,7 +56,15 @@ export async function GET() {
     });
 
     return NextResponse.json(
-      { ok: true, connectors },
+      {
+        ok: true,
+        connectors,
+        // Labels, de-duplicated: seven stored spellings are two channels, and
+        // the screen is telling a person what counts, not what is indexed.
+        countedChannels: [
+          ...new Set(channels.filter((row) => row.included).map((row) => row.label)),
+        ],
+      },
       { headers: { "Cache-Control": "private, no-store" } },
     );
   } catch (error) {

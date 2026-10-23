@@ -88,7 +88,12 @@ export async function aqiEffectByZone(): Promise<Map<string, ZoneEffect>> {
   // definitions of the same thing, which is how they drift apart.
   const [air, orders] = await Promise.all([
     sql`SELECT to_char(date, 'YYYY-MM-DD') AS date, zone, pm25_mean FROM air_quality_daily WHERE pm25_mean IS NOT NULL`,
-    sql`SELECT to_char(date, 'YYYY-MM-DD') AS date, city, SUM(orders) AS orders FROM geo_daily WHERE orders > 0 GROUP BY 1, 2`,
+    // geo_daily_counted, not geo_daily: the air-quality effect must be measured
+    // on the same orders every other screen counts. Measured on all of them it
+    // would include showroom sales, which are not weather-driven demand and
+    // would dilute the very effect this is looking for.
+    sql`SELECT to_char(date, 'YYYY-MM-DD') AS date, city, SUM(orders) AS orders
+        FROM geo_daily_counted WHERE counted AND orders > 0 GROUP BY 1, 2`,
   ]);
 
   const ordersByZoneDay = new Map<string, number>();
@@ -175,11 +180,13 @@ export async function aqiEvidenceFor(date: string, effects: Map<string, ZoneEffe
         GROUP BY zone
       ),
       orders_today AS (
-        SELECT COALESCE(SUM(orders), 0) AS orders FROM geo_daily WHERE date = ${date}::date
+        SELECT COALESCE(SUM(orders), 0) AS orders
+        FROM geo_daily_counted WHERE counted AND date = ${date}::date
       ),
       orders_normal AS (
         SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY daily) AS typical
-        FROM (SELECT date, SUM(orders) AS daily FROM geo_daily GROUP BY date) d
+        FROM (SELECT date, SUM(orders) AS daily
+              FROM geo_daily_counted WHERE counted GROUP BY date) d
         WHERE to_char(d.date, 'MM') = to_char(${date}::date, 'MM')
       )
       SELECT t.zone, t.pm25_mean, t.category, n.pm_normal,

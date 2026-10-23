@@ -11,6 +11,8 @@ import { upsert, clearRange } from "@/lib/db/upsert";
 import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
 import { isPaidFrom } from "@/lib/metrics/attribution";
+import { allowedChannelNames, normaliseChannel } from "@/lib/metrics/sales-channel";
+import { salesChannels } from "@/lib/sources/postgres";
 import { canonicalCity, canonicalState } from "@/lib/metrics/place";
 
 export type CommerceSyncResult = {
@@ -39,8 +41,20 @@ export type VerifiedAttribution = Map<string, { orders: number; revenue: number 
 
 const key = (date: string, platform: string) => `${date}|${platform}`;
 
-export function attributionFromOrders(orders: shopify.NormalisedOrder[]): VerifiedAttribution {
+export function attributionFromOrders(
+  orders: shopify.NormalisedOrder[],
+  /**
+   * The allowlist, when the caller has read it from the database.
+   *
+   * Verified attribution is a stored figure rather than a view over stored
+   * rows — platform_daily keeps one number per day — so unlike every other
+   * screen it cannot be re-filtered on read. Passing the list in is what keeps
+   * it agreeing with the ones that can.
+   */
+  allowedChannels?: string[],
+): VerifiedAttribution {
   const attribution: VerifiedAttribution = new Map();
+  const allowed = allowedChannelNames(allowedChannels);
 
   for (const order of orders) {
     if (order.cancelled) continue;
@@ -51,7 +65,7 @@ export function attributionFromOrders(orders: shopify.NormalisedOrder[]): Verifi
     // commerce path where the other exclusions happen. A showroom sale to a
     // customer who once clicked an ad still carries that UTM, and would have
     // been counted as verified revenue against Meta.
-    if (order.offline) continue;
+    if (!allowed.includes(normaliseChannel(order.channel))) continue;
     const net = order.revenue - order.refunded;
     for (const platform of ["meta", "google"] as const) {
       // Campaign is passed for Meta's fallback: incomplete Meta UTMs still
@@ -123,8 +137,19 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   // Done here rather than inside the connectors so both fetches stay parallel
   // and one rule governs both sources — a filter in each would drift, and the
   // two would quietly disagree about the day's revenue.
-  const offlineOrders = shopifyAll.filter((order) => order.offline);
-  const shopifyOrders = shopifyAll.filter((order) => !order.offline);
+  // Classified against the list in sales_channels, not the one in the code.
+  //
+  // The connector already set an `offline` flag from the code's copy, and it
+  // is deliberately not used here: the reads filter on the stored list, so a
+  // sync that reported a different verdict would be describing a figure no
+  // screen shows. One list decides, and it is the one a person can edit.
+  const allowed = allowedChannelNames(
+    (await salesChannels()).filter((row) => row.included).map((row) => row.channel),
+  );
+  const counts = (order: { channel: string }) => allowed.includes(normaliseChannel(order.channel));
+
+  const offlineOrders = shopifyAll.filter((order) => !counts(order));
+  const shopifyOrders = shopifyAll.filter(counts);
 
   // Both the display name and its digits, because Shiprocket's channel_order_id
   // format varies with the integration's vintage.
@@ -245,13 +270,19 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
     rowsWritten += await upsert(sql, {
       table: "commerce_daily",
       columns: [
-        "date", "source", "orders", "revenue",
+        "date", "source", "channel", "orders", "revenue",
         "cancelled", "cancelled_revenue", "returned", "returned_revenue",
       ],
-      conflict: ["date", "source"],
+      conflict: ["date", "source", "channel"],
       rows: [...byDate.entries()].map(([date, entry]) => [
         date,
         "shiprocket",
+        // Shiprocket cannot see a channel. It receives Shopify's orders through
+        // the integration and records the integration's name, so an empty
+        // channel here is the truth rather than a gap — and it means these rows
+        // are counted as they stand, which is why the offline order ids are
+        // still filtered out above instead of being stored and filtered later.
+        "",
         entry.orders,
         entry.revenue,
         entry.cancelled,
@@ -262,13 +293,30 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
     });
   }
 
-  // ------------------------------------------------- shopify validation
-  if (shopifyOrders.length > 0) {
-    const byDate = new Map<string, {
+  // ------------------------------------------------------- shopify commerce
+  //
+  // Every order is written, including the ones that are not online revenue,
+  // each under its own channel. The reads decide which count.
+  //
+  // This is the whole point of the change. While the decision was made here,
+  // adding a channel to the allowlist meant re-ingesting every affected date,
+  // and an order that stopped qualifying left a row behind in one table and
+  // not the other. Stored, the exclusion is a predicate the next page load
+  // applies — and a mistake in the list costs a row in sales_channels rather
+  // than a backfill.
+  if (shopifyAll.length > 0) {
+    const byDateChannel = new Map<string, {
+      date: string; channel: string;
       orders: number; revenue: number; cancelled: number; cancelledRevenue: number;
     }>();
-    for (const order of shopifyOrders) {
-      const entry = byDate.get(order.date) ?? { orders: 0, revenue: 0, cancelled: 0, cancelledRevenue: 0 };
+    for (const order of shopifyAll) {
+      // Normalised on the way in, so the stored value can be compared to
+      // sales_channels by equality and the index can be used. The raw label
+      // survives in the warnings below.
+      const channel = normaliseChannel(order.channel);
+      const rowKey = `${order.date}|${channel}`;
+      const entry = byDateChannel.get(rowKey) ??
+        { date: order.date, channel, orders: 0, revenue: 0, cancelled: 0, cancelledRevenue: 0 };
       if (order.cancelled) {
         entry.cancelled += 1;
         // What the cancellation cost, taken from the total as placed. Shopify
@@ -280,19 +328,20 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
         entry.orders += 1;
         entry.revenue += order.revenue - order.refunded;
       }
-      byDate.set(order.date, entry);
+      byDateChannel.set(rowKey, entry);
     }
 
     rowsWritten += await upsert(sql, {
       table: "commerce_daily",
       columns: [
-        "date", "source", "orders", "revenue",
+        "date", "source", "channel", "orders", "revenue",
         "cancelled", "cancelled_revenue", "returned", "returned_revenue",
       ],
-      conflict: ["date", "source"],
-      rows: [...byDate.entries()].map(([date, entry]) => [
-        date,
+      conflict: ["date", "source", "channel"],
+      rows: [...byDateChannel.values()].map((entry) => [
+        entry.date,
         "shopify",
+        entry.channel,
         entry.orders,
         entry.revenue,
         entry.cancelled,
@@ -304,16 +353,31 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   }
 
   /**
-   * Zeroes the commerce half of a table the GA4 sync also writes to.
+   * Clears the commerce half of a table the GA4 sync also writes to.
    *
-   * geo_daily and traffic_daily carry sessions from analytics and orders from
-   * here. Deleting the rows would take the sessions with them, so the order
-   * columns are zeroed instead and then rewritten — which has the same effect
-   * for a place that no longer has orders, without destroying the other half.
+   * geo_daily and traffic_daily carry GA4 sessions as well as orders. Since the
+   * channel column arrived they no longer share a row: GA4's rows sit at
+   * channel = '' and the commerce rows sit beside them under their own
+   * channels, so this deletes its own rows outright and the sessions are never
+   * in the way.
+   *
+   * The second statement is for the rows written before that split existed.
+   * Those carry sessions and orders together at channel = '', and are counted
+   * as they stand, so a range being rewritten must have them zeroed or its
+   * orders would be counted twice — once on the legacy row and once on the new
+   * channel row. A range that is never re-synced keeps its legacy figures
+   * untouched, which is the point: this heals forward instead of demanding yet
+   * another backfill.
    */
-  const clearCommerceColumns = async (table: "geo_daily" | "traffic_daily") => {
+  const clearCommerceRows = async (table: "geo_daily" | "traffic_daily") => {
     await sql.query(
-      `UPDATE ${table} SET orders = 0, revenue = 0 WHERE date BETWEEN $1::date AND $2::date`,
+      `DELETE FROM ${table} WHERE channel <> '' AND date BETWEEN $1::date AND $2::date`,
+      [startDate, endDate],
+    );
+    await sql.query(
+      `UPDATE ${table} SET orders = 0, revenue = 0
+        WHERE channel = '' AND (orders <> 0 OR revenue <> 0)
+          AND date BETWEEN $1::date AND $2::date`,
       [startDate, endDate],
     );
   };
@@ -324,12 +388,21 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   // untouched on rows that already exist.
   // Shopify first, matching revenue's provenance. It also reaches much further
   // back: Shiprocket's orders endpoint serves only the most recent few hundred.
-  const geoSource = shopifyOrders.length > 0 ? shopifyOrders : shiprocketOrders;
+  //
+  // Shopify when it answered, and all of it: the channel goes on the row and
+  // the read decides. Shiprocket only stands in when Shopify did not answer,
+  // and its rows carry no channel because it cannot see one.
+  const geoSource: Array<{
+    date: string; state: string; city: string; channel?: string;
+    revenue: number; refunded?: number; cancelled: boolean;
+  }> = shopifyResult.status === "fulfilled" && shopifyAll.length > 0 ? shopifyAll : shiprocketOrders;
   if (shopifyResult.status === "fulfilled" || shiprocketResult.status === "fulfilled") {
-    await clearCommerceColumns("geo_daily");
+    await clearCommerceRows("geo_daily");
   }
   if (geoSource.length > 0) {
-    const byPlace = new Map<string, { date: string; state: string; city: string; orders: number; revenue: number }>();
+    const byPlace = new Map<string, {
+      date: string; state: string; city: string; channel: string; orders: number; revenue: number;
+    }>();
     for (const order of geoSource) {
       if (order.cancelled) continue;
       // Canonicalised so a shipping address meets GA4 on the same row. Without
@@ -337,21 +410,24 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
       // sessions and orders.
       const state = canonicalState(order.state);
       const city = canonicalCity(order.city);
-      const placeKey = `${order.date}|${state}|${city}`;
-      const entry = byPlace.get(placeKey) ?? { date: order.date, state, city, orders: 0, revenue: 0 };
+      const channel = normaliseChannel(order.channel);
+      const placeKey = `${order.date}|${state}|${city}|${channel}`;
+      const entry = byPlace.get(placeKey) ??
+        { date: order.date, state, city, channel, orders: 0, revenue: 0 };
       entry.orders += 1;
-      entry.revenue += "refunded" in order ? order.revenue - order.refunded : order.revenue;
+      entry.revenue += order.revenue - (order.refunded ?? 0);
       byPlace.set(placeKey, entry);
     }
 
     rowsWritten += await upsert(sql, {
       table: "geo_daily",
-      columns: ["date", "state", "city", "orders", "revenue"],
-      conflict: ["date", "state", "city"],
-      // Only the commerce half; sessions belong to the GA4 sync.
+      columns: ["date", "state", "city", "channel", "orders", "revenue"],
+      conflict: ["date", "state", "city", "channel"],
+      // Only the commerce half; sessions belong to the GA4 sync, which writes
+      // its own row at channel = ''.
       updateColumns: ["orders", "revenue"],
       rows: [...byPlace.values()].map((entry) => [
-        entry.date, entry.state, entry.city, entry.orders, entry.revenue,
+        entry.date, entry.state, entry.city, entry.channel, entry.orders, entry.revenue,
       ]),
     });
   }
@@ -367,14 +443,14 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   const writeOrderGeography = async (
     source: "shiprocket" | "shopify",
     orders: Array<{
-      date: string; state: string; city: string; pincode?: string;
-      revenue: number; cancelled: boolean; returned?: boolean;
+      date: string; state: string; city: string; pincode?: string; channel?: string;
+      revenue: number; refunded?: number; cancelled: boolean; returned?: boolean;
     }>,
   ) => {
     if (orders.length === 0) return 0;
 
     const byOrderPlace = new Map<string, {
-      date: string; state: string; city: string; pincode: string;
+      date: string; state: string; city: string; pincode: string; channel: string;
       orders: number; revenue: number; cancelled: number; cancelledRevenue: number;
       returned: number; returnedRevenue: number;
     }>();
@@ -385,9 +461,10 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
       // Digits only: Shopify returns "400 002" and "400002-" in the wild, and
       // those would otherwise become separate pincodes from the same address.
       const pincode = String(order.pincode ?? "").replace(/\D/g, "").slice(0, 6);
-      const placeKey = `${order.date}|${state}|${city}|${pincode}`;
+      const channel = normaliseChannel(order.channel);
+      const placeKey = `${order.date}|${state}|${city}|${pincode}|${channel}`;
       const entry = byOrderPlace.get(placeKey) ?? {
-        date: order.date, state, city, pincode, orders: 0, revenue: 0,
+        date: order.date, state, city, pincode, channel, orders: 0, revenue: 0,
         cancelled: 0, cancelledRevenue: 0, returned: 0, returnedRevenue: 0,
       };
 
@@ -396,7 +473,15 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
         entry.cancelledRevenue += order.revenue;
       } else {
         entry.orders += 1;
-        entry.revenue += order.revenue;
+        // Net of refunds, matching the ledger.
+        //
+        // It used to be gross here and net there, which made the two screens
+        // disagree by exactly the month's refunds — and since the geography
+        // screen now checks itself against the ledger, that gap read as drift
+        // and set a repair running on every view of a range containing a
+        // refund. The repair was working correctly; the two numbers simply
+        // meant different things.
+        entry.revenue += order.revenue - (order.refunded ?? 0);
       }
       if (order.returned) {
         entry.returned += 1;
@@ -408,12 +493,13 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
     return upsert(sql, {
       table: "order_geo_daily",
       columns: [
-        "date", "source", "state", "city", "pincode", "orders", "revenue",
+        "date", "source", "state", "city", "pincode", "channel", "orders", "revenue",
         "cancelled", "cancelled_revenue", "returned", "returned_revenue",
       ],
-      conflict: ["date", "source", "state", "city", "pincode"],
+      conflict: ["date", "source", "state", "city", "pincode", "channel"],
       rows: [...byOrderPlace.values()].map((entry) => [
-        entry.date, source, entry.state, entry.city, entry.pincode, entry.orders, entry.revenue,
+        entry.date, source, entry.state, entry.city, entry.pincode, entry.channel,
+        entry.orders, entry.revenue,
         entry.cancelled, entry.cancelledRevenue, entry.returned, entry.returnedRevenue,
       ]),
     });
@@ -445,44 +531,53 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   }
   if (shopifyResult.status === "fulfilled") {
     await clearRange(sql, "order_geo_daily", startDate, endDate, { column: "source", value: "shopify" });
-    rowsWritten += await writeOrderGeography("shopify", shopifyOrders);
+    // All of them, tagged. The exclusion is now the reader's to apply.
+    rowsWritten += await writeOrderGeography("shopify", shopifyAll);
   }
 
   // ------------------------------------------------------- traffic orders
   // Same pattern: orders and revenue by source/medium here, sessions from GA4.
   if (shopifyResult.status === "fulfilled") {
-    await clearCommerceColumns("traffic_daily");
+    await clearCommerceRows("traffic_daily");
   }
-  if (shopifyOrders.length > 0) {
-    const byChannel = new Map<
+  if (shopifyAll.length > 0) {
+    const byUtm = new Map<
       string,
-      { date: string; source: string; medium: string; campaign: string; orders: number; revenue: number }
+      {
+        date: string; source: string; medium: string; campaign: string; channel: string;
+        orders: number; revenue: number;
+      }
     >();
-    for (const order of shopifyOrders) {
+    for (const order of shopifyAll) {
       if (order.cancelled) continue;
-      const channelKey = `${order.date}|${order.source}|${order.medium}|${order.campaign}`;
+      const channel = normaliseChannel(order.channel);
+      const utmKey = `${order.date}|${order.source}|${order.medium}|${order.campaign}|${channel}`;
       const entry =
-        byChannel.get(channelKey) ??
+        byUtm.get(utmKey) ??
         {
           date: order.date,
           source: order.source,
           medium: order.medium,
           campaign: order.campaign,
+          channel,
           orders: 0,
           revenue: 0,
         };
       entry.orders += 1;
       entry.revenue += order.revenue - order.refunded;
-      byChannel.set(channelKey, entry);
+      byUtm.set(utmKey, entry);
     }
 
     rowsWritten += await upsert(sql, {
       table: "traffic_daily",
-      columns: ["date", "source", "medium", "campaign", "landing_page", "orders", "revenue"],
-      conflict: ["date", "source", "medium", "campaign", "landing_page"],
+      columns: [
+        "date", "source", "medium", "campaign", "landing_page", "channel", "orders", "revenue",
+      ],
+      conflict: ["date", "source", "medium", "campaign", "landing_page", "channel"],
       updateColumns: ["orders", "revenue"],
-      rows: [...byChannel.values()].map((entry) => [
-        entry.date, entry.source, entry.medium, entry.campaign, "", entry.orders, entry.revenue,
+      rows: [...byUtm.values()].map((entry) => [
+        entry.date, entry.source, entry.medium, entry.campaign, "", entry.channel,
+        entry.orders, entry.revenue,
       ]),
     });
   }
@@ -499,7 +594,14 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
 /** Re-exported so the ads sync can attribute spend without re-fetching Shopify. */
 export async function fetchAttribution(startDate: string, endDate: string): Promise<VerifiedAttribution> {
   if (!shopify.configured()) return new Map();
-  return attributionFromOrders(await shopify.fetchOrders(startDate, endDate));
+  const [orders, channels] = await Promise.all([
+    shopify.fetchOrders(startDate, endDate),
+    salesChannels(),
+  ]);
+  return attributionFromOrders(
+    orders,
+    channels.filter((row) => row.included).map((row) => row.channel),
+  );
 }
 
 export { clearRange };

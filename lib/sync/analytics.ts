@@ -2,8 +2,11 @@
  * Analytics sync — GA4 sessions, plus the session half of geography and traffic.
  *
  * The commerce sync writes orders and revenue into geo_daily and traffic_daily;
- * this writes sessions into the same rows. Neither overwrites the other's
- * columns, so the two jobs can run in either order and at different cadences.
+ * this writes the sessions. They no longer share a row: a sales channel is
+ * part of the key on those tables and GA4 cannot see one, so these rows sit at
+ * channel = '' and the commerce rows sit beside them. The two jobs can run in
+ * either order, at different cadences, and neither has to be told which of the
+ * other's columns to leave alone.
  */
 
 import { requireSql } from "@/lib/db/client";
@@ -76,11 +79,14 @@ export async function syncAnalytics(startDate: string, endDate: string): Promise
     // ~3,600 round trips and could not finish inside a function timeout.
     geoRows = await upsert(sql, {
       table: "geo_daily",
-      columns: ["date", "state", "city", "sessions"],
-      conflict: ["date", "state", "city"],
-      // Only sessions: orders and revenue belong to the commerce sync.
+      columns: ["date", "state", "city", "channel", "sessions"],
+      conflict: ["date", "state", "city", "channel"],
+      // Only sessions: orders and revenue belong to the commerce sync, on its
+      // own rows. GA4 reports no sales channel, hence the empty one.
       updateColumns: ["sessions"],
-      rows: [...byPlace.values()].map((entry) => [entry.date, entry.state, entry.city, entry.sessions]),
+      rows: [...byPlace.values()].map((entry) => [
+        entry.date, entry.state, entry.city, "", entry.sessions,
+      ]),
     });
     rowsWritten += geoRows;
   } else {
@@ -112,11 +118,12 @@ export async function syncAnalytics(startDate: string, endDate: string): Promise
 
     trafficRows = await upsert(sql, {
       table: "traffic_daily",
-      columns: ["date", "source", "medium", "campaign", "landing_page", "sessions"],
-      conflict: ["date", "source", "medium", "campaign", "landing_page"],
+      columns: ["date", "source", "medium", "campaign", "landing_page", "channel", "sessions"],
+      conflict: ["date", "source", "medium", "campaign", "landing_page", "channel"],
       updateColumns: ["sessions"],
       rows: [...byChannel.values()].map((entry) => [
-        entry.date, entry.source, entry.medium, entry.campaign, entry.landingPage, entry.sessions,
+        entry.date, entry.source, entry.medium, entry.campaign, entry.landingPage, "",
+        entry.sessions,
       ]),
     });
     rowsWritten += trafficRows;

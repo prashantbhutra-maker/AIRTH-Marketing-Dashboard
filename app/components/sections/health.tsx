@@ -23,7 +23,20 @@ function lastSeen(ageHours: number | null): string {
   return `last data ${Math.round(ageHours / 24)} days ago`;
 }
 
-export function Health({ connectors = [] }: { connectors?: ConnectorHealthView[] }) {
+export function Health({
+  connectors = [],
+  countedChannels = [],
+}: {
+  connectors?: ConnectorHealthView[];
+  /**
+   * The channels the queries themselves filter on.
+   *
+   * Empty before the list has loaded, or on a database that has not taken the
+   * migration yet, in which case the code's own list is shown — which is also
+   * what those queries fall back to.
+   */
+  countedChannels?: string[];
+}) {
   const down = connectors.filter((item) => !item.connected).length;
   // Counted apart from `down`: a silent source looks configured and is not
   // working, which is the failure that hides.
@@ -61,11 +74,19 @@ export function Health({ connectors = [] }: { connectors?: ConnectorHealthView[]
           between Shopify's own total and this one is how a dashboard loses
           the benefit of the doubt. */}
       <p className="footnote">
-        <strong>Counted as revenue:</strong> orders from {includedChannels().join(" and ")} only.
+        <strong>Counted as revenue:</strong> orders from{" "}
+        {includedChannels(countedChannels.length ? countedChannels : undefined).join(", ")} only.
         Every other Shopify channel — point of sale, marketplaces, the support inbox, and the internal
         admin tool that writes offline sales in — is excluded, because none of those saw an ad, a
         session or a checkout. Counting them would inflate revenue and distort AOV, conversion rate
         and ROAS. Totals here will therefore sit below Shopify&rsquo;s all-channel figure, by design.
+      </p>
+      {/* Where to change it, because the previous version of this required a
+          code change and a re-sync, and nothing said so. */}
+      <p className="footnote">
+        That list lives in the <code>sales_channels</code> table, not in the code. Adding or removing a
+        channel there changes every screen on the next page load — no deploy, and no re-sync, because
+        each order is stored under the channel it came from and the filtering happens when a page is read.
       </p>
     </Panel>
   </div>;
