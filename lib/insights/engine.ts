@@ -16,12 +16,10 @@
 
 import type {
   CampaignSummary,
-  GeoSummary,
   Recommendation,
   TrafficSummary,
 } from "@/lib/dashboard/types";
 import { blendedRoas, scaleCandidates, wastedSpend } from "@/lib/metrics/campaigns";
-import { scalingCandidates, underperformers } from "@/lib/metrics/geo";
 import { unattributedShare } from "@/lib/metrics/traffic";
 import type { aggregate } from "@/lib/dashboard/analytics";
 
@@ -43,14 +41,13 @@ export type InsightInput = {
   current: Aggregate;
   previous: Aggregate;
   campaigns: CampaignSummary[];
-  cities: GeoSummary[];
   traffic: TrafficSummary[];
   /** Days in the selected range, used to express impact as a run rate. */
   rangeDays: number;
 };
 
 export function buildRecommendations(input: InsightInput): Recommendation[] {
-  const { current, previous, campaigns, cities, traffic, rangeDays } = input;
+  const { current, previous, campaigns, traffic, rangeDays } = input;
   const found: Recommendation[] = [];
 
   // ------------------------------------------------------------ wasted spend
@@ -97,42 +94,17 @@ export function buildRecommendations(input: InsightInput): Recommendation[] {
   }
 
   // ------------------------------------------------------------- geography
-  const geoScale = scalingCandidates(cities);
-  if (geoScale.length > 0) {
-    found.push({
-      id: "geo-scale",
-      kind: "scale",
-      severity: "medium",
-      title: `${geoScale.length} cit${geoScale.length === 1 ? "y" : "ies"} converting well above average`,
-      body:
-        "These cities already convert materially better than the blended rate at meaningful volume. " +
-        "Geo-weighted budget or a city-specific creative test is the cheapest way to buy more of what " +
-        "is already working.",
-      impact: null,
-      evidence: geoScale
-        .slice(0, 4)
-        .map((city) => `${city.city || city.state}: ${city.cvr.toFixed(2)}% CVR on ${city.sessions.toLocaleString("en-IN")} sessions`),
-    });
-  }
-
-  const geoWeak = underperformers(cities);
-  if (geoWeak.length > 0) {
-    const wastedSessions = geoWeak.reduce((sum, city) => sum + city.sessions, 0);
-    found.push({
-      id: "geo-weak",
-      kind: "investigate",
-      severity: "medium",
-      title: `${wastedSessions.toLocaleString("en-IN")} sessions converting below average`,
-      body:
-        "High traffic with weak conversion usually means one of three things: delivery is slow or " +
-        "unavailable there, the creative is mismatched to the audience, or the traffic is low intent. " +
-        "Check serviceability first — it is the cheapest to rule out.",
-      impact: null,
-      evidence: geoWeak
-        .slice(0, 4)
-        .map((city) => `${city.city || city.state}: ${city.cvr.toFixed(2)}% CVR on ${city.sessions.toLocaleString("en-IN")} sessions`),
-    });
-  }
+  /*
+   * The two city recommendations are removed, not disabled.
+   *
+   * Both cited "N% CVR on M sessions" per city, where the percentage divided
+   * Shopify delivery addresses by GA4 visitor locations. "Converting above
+   * average" was reading the places whose orders happened to land on the same
+   * row as their sessions, and "converting poorly" was mostly reading the
+   * places where they did not. Acting on either moved budget on noise.
+   *
+   * See lib/metrics/geo.ts. T-22 step 2 is the way back.
+   */
 
   // --------------------------------------------------- efficiency movement
   const roasChange = changePct(current.roas, previous.roas);

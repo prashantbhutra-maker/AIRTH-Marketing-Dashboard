@@ -113,7 +113,15 @@ export type GeoSummary = {
   sessions: number;
   orders: number;
   revenue: number;
-  cvr: number;
+  /**
+   * Null, and null for the foreseeable future.
+   *
+   * Orders here are keyed by delivery address and sessions by visitor
+   * location, so their ratio is not a conversion rate. See lib/metrics/geo.ts
+   * for why, and for what replaces it. Typed nullable rather than removed so
+   * that the compiler names every screen that still wants to print it.
+   */
+  cvr: number | null;
   aov: number;
 };
 

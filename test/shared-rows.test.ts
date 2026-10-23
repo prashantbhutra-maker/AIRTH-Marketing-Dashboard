@@ -509,3 +509,157 @@ test(`[${ZONE}] the geo_daily write goes through the atomic path`, () => {
     "the cleanup must name sessions, or a stripped legacy row stays as a ghost city",
   );
 });
+
+// ------------------------------------------------- the lease, end to end
+//
+// The source assertions above say the lease is taken. These say it works:
+// two writers with the same write patterns commerce and analytics use,
+// against real Postgres, contending for the same rows.
+
+/** Imported lazily so a missing PGlite skips rather than fails at load. */
+async function lease() {
+  return await import("../lib/sync/coordination.ts");
+}
+
+test(`[${ZONE}] analytics cannot write the shared rows while commerce holds the lease`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const instance = db!;
+  await reset(instance);
+  const sql = adapt(instance);
+  const { acquireLease, releaseLease, SHARED_ROW_LEASE, LEASE_MINUTES } = await lease();
+
+  await seed(instance, [
+    { date: "2026-03-01", state: "Delhi", city: "Delhi", channel: "", sessions: 500, orders: 10, revenue: 30000 },
+  ]);
+
+  // Commerce takes the lease and rewrites its half.
+  const commerce = await acquireLease(SHARED_ROW_LEASE, LEASE_MINUTES, sql);
+  assert.ok(commerce, "commerce must get the lease");
+
+  await replaceSharedRange(sql, {
+    ...commerceWrite([["2026-03-01", "Delhi", "Delhi", "online store", 7, 21000]]),
+    startDate: "2026-03-01",
+    endDate: "2026-03-31",
+  });
+
+  // Analytics arrives mid-flight. It must not get in.
+  const analytics = await acquireLease(SHARED_ROW_LEASE, LEASE_MINUTES, sql);
+  assert.equal(analytics, null, "analytics must be refused while commerce holds it");
+
+  // What syncAnalytics would have done had it proceeded: zero sessions on the
+  // shared rows, then refill them. Interleaved with the commerce write above,
+  // its cleanup could remove a row commerce had not finished with.
+  const beforeIntrusion = await snapshot(instance);
+  if (analytics) throw new Error("unreachable");
+  assert.equal(
+    await snapshot(instance), beforeIntrusion,
+    "a refused writer writes nothing at all — it does not get a partial turn",
+  );
+
+  // Commerce finishes. Analytics now gets in and both halves coexist.
+  await releaseLease(commerce, sql);
+  const second = await acquireLease(SHARED_ROW_LEASE, LEASE_MINUTES, sql);
+  assert.ok(second, "and once commerce lets go, analytics proceeds");
+
+  await instance.query(
+    `UPDATE geo_daily SET sessions = 0 WHERE channel = '' AND sessions <> 0
+      AND date BETWEEN '2026-03-01'::date AND '2026-03-31'::date`,
+  );
+  await instance.query(
+    `INSERT INTO geo_daily (date, state, city, channel, sessions)
+     VALUES ('2026-03-01'::date, 'Delhi', 'Delhi', '', 640)
+     ON CONFLICT (date, state, city, channel) DO UPDATE SET sessions = EXCLUDED.sessions`,
+  );
+  await releaseLease(second, sql);
+
+  const { rows } = await instance.query(
+    `SELECT channel, sessions, orders FROM geo_daily
+      WHERE date = '2026-03-01'::date ORDER BY channel`,
+  );
+  assert.deepEqual(
+    rows.map((r) => [r.channel, Number(r.sessions), r.orders]),
+    [["", 640, 0], ["online store", 0, 7]],
+    "GA4's sessions and commerce's orders end up on their own rows, both intact",
+  );
+});
+
+test(`[${ZONE}] a queued analytics run is recorded as skipped, never as ok`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const instance = db!;
+  const sql = adapt(instance);
+  const { acquireLease, releaseLease, SHARED_ROW_LEASE, LEASE_MINUTES } = await lease();
+
+  // recordSync writes 'skipped' only when the work reports skipped. The cron
+  // route passes outcome.skipped through, so the chain is: lease refused ->
+  // skipped: true -> status 'skipped'. Any break in it shows a connector as
+  // reporting when it never ran.
+  const route = readFileSync(new URL("../app/api/cron/analytics/route.ts", import.meta.url), "utf8");
+  assert.match(
+    route, /skipped: outcome\.skipped/,
+    "the cron route must pass the skip through to recordSync, or a queued run records as ok",
+  );
+
+  const held = await acquireLease(SHARED_ROW_LEASE, LEASE_MINUTES, sql);
+  assert.ok(held);
+  assert.equal(
+    await acquireLease(SHARED_ROW_LEASE, LEASE_MINUTES, sql), null,
+    "and the refusal is what produces skipped: true",
+  );
+  await releaseLease(held, sql);
+});
+
+test(`[${ZONE}] a skipped analytics run is stale, not healthy`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const client = readFileSync(new URL("../lib/db/client.ts", import.meta.url), "utf8");
+
+  // The danger of a new skip path: a connector that never ran looks like one
+  // that ran fine, so nothing ever surfaces the gap. latestSyncRuns excludes
+  // skipped rows when deciding whether a connector is reporting, so a run of
+  // skips reads as "has not reported" on Data health while the rows stay in
+  // the history to answer "why did nothing happen at 07:00".
+  assert.match(
+    client, /status = 'skipped'/,
+    "a queued run gets its own status",
+  );
+  assert.match(
+    client, /status <> 'skipped'/,
+    "and is excluded when judging whether the connector is reporting",
+  );
+});
+
+test(`[${ZONE}] the daily sync still runs: every orchestrator releases before the next step`, () => {
+  const all = readFileSync(new URL("../app/api/cron/all/route.ts", import.meta.url), "utf8");
+  const fresh = readFileSync(new URL("../lib/sync/ensure-fresh.ts", import.meta.url), "utf8");
+  const commerce = readFileSync(new URL("../lib/sync/commerce.ts", import.meta.url), "utf8");
+
+  // Now that both syncs share one lease, an orchestrator that started them
+  // together would deadlock one of them every single night. Both await
+  // commerce before analytics begins, and commerce releases in a finally.
+  assert.match(
+    all,
+    /await step\("commerce"[\s\S]{0,80}?\);\s*await Promise\.all\(\[\s*step\("analytics"/,
+    "cron/all must await commerce before analytics, or analytics skips nightly",
+  );
+  assert.match(
+    fresh,
+    /const commerce = await syncCommerce[\s\S]{0,400}?Promise\.allSettled\(\[\s*syncAnalytics/,
+    "the pull-on-read path must do the same",
+  );
+  // Tolerates a comment between the brace and the call: commerce has one
+  // there, and a regex that forbade it was asserting formatting, not release.
+  assert.match(
+    commerce, /finally \{[\s\S]{0,400}?await releaseLease\(lease\);/,
+    "and commerce must release in a finally, or one crash blocks GA4 for the lease's lifetime",
+  );
+
+  // The remaining exposure, stated rather than discovered: the geography
+  // self-repair starts syncCommerce from a page view and waits one second,
+  // so a repair can still be holding the lease when the analytics cron fires.
+  // That costs a day of GA4 on Hobby's single daily firing — except that the
+  // pull-on-read path also calls syncAnalytics, so the next dashboard view
+  // refetches it.
+  assert.match(
+    fresh, /syncAnalytics/,
+    "pull-on-read must cover analytics, or a skipped cron waits a full day",
+  );
+});

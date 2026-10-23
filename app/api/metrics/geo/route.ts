@@ -34,11 +34,16 @@ export async function GET(request: NextRequest) {
      *
      * The cut is lossless rather than a top-N, which would have been wrong.
      * This screen uses the list three ways: a table of the top twelve by
-     * revenue, and scalingCandidates/underperformers, which both ignore
-     * anything under 250 sessions. A city with no orders has no revenue and so
-     * sorts below every city that has any, and a city under the session floor
-     * is excluded from both panels by their own filter. So a city with neither
-     * is invisible to all three.
+     * revenue, and the two ranking panels, which both ignored anything under
+     * 250 sessions. A city with no orders has no revenue and so sorts below
+     * every city that has any, and a city under the session floor was excluded
+     * from both panels by their own filter. So a city with neither is
+     * invisible to all three.
+     *
+     * The ranking panels are gone under T-22 — they divided delivery
+     * addresses by visitor locations — so today only the table and the
+     * visitor list read this. The floor stays where it is: it is what keeps
+     * the payload at a few kilobytes instead of 297.
      *
      * The floor here is 100, not 250, deliberately: those callers may lower
      * their threshold, and a margin costs a few kilobytes where getting it
@@ -62,9 +67,27 @@ export async function GET(request: NextRequest) {
      * later without this quietly becoming wrong again.
      */
     const TABLE_ROWS = 24;
+
+    /*
+     * The head is kept by BOTH orderings, because there are now two lists.
+     *
+     * allCities arrives sorted by revenue, so for the delivery table the index
+     * is the rank. The visitor list ranks by sessions instead, and a city with
+     * a handful of sessions and no revenue sorts last by revenue — so on a
+     * thin range, where fewer than TABLE_ROWS cities clear the session floor,
+     * a city belonging in the visitor top twelve would have been dropped.
+     * Keeping the head of each ordering closes that without lowering the
+     * floor, which is what keeps the payload at a few kilobytes.
+     */
+    const headBySessions = new Set(
+      [...allCities].sort((a, b) => b.sessions - a.sessions).slice(0, TABLE_ROWS),
+    );
     const cities = allCities.filter(
-      // Sorted by revenue already, so index is rank.
-      (city, rank) => rank < TABLE_ROWS || city.sessions >= CARRIES_NOTHING || city.orders > 0,
+      (city, rank) =>
+        rank < TABLE_ROWS ||
+        headBySessions.has(city) ||
+        city.sessions >= CARRIES_NOTHING ||
+        city.orders > 0,
     );
 
     return NextResponse.json(

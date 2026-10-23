@@ -163,12 +163,11 @@ export default function DashboardClient() {
             current,
             previous,
             campaigns: detail.campaigns,
-            cities: detail.cities,
             traffic: detail.traffic,
             rangeDays,
           })
         : [],
-    [section, current, previous, detail.campaigns, detail.cities, detail.traffic, rangeDays],
+    [section, current, previous, detail.campaigns, detail.traffic, rangeDays],
   );
 
   // The screens built from the daily series, as opposed to the two that
