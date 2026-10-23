@@ -308,6 +308,35 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
     );
   }
 
+  // The guard itself is below; this is where it runs, before anything is
+  // cleared, because a refusal after the delete would be no protection at all.
+  if (shopifyResult.status === "fulfilled") {
+    const held = await sql`
+      SELECT COALESCE(SUM(orders), 0)::int + COALESCE(SUM(cancelled), 0)::int AS n
+      FROM commerce_daily
+      WHERE source = 'shopify' AND date BETWEEN ${startDate}::date AND ${endDate}::date
+    `;
+    // Counted over the same calendar window as the stored side, which is not
+    // the window the orders were fetched over: the Shopify search runs a day
+    // early and two days late so a timezone edge cannot drop an order. Left
+    // uncounted, those extra days inflated the fetched side and would have
+    // hidden the very truncation this looks for.
+    const comparable = shopifyAll.filter(
+      (order) => order.date >= startDate && order.date <= endDate,
+    ).length;
+
+    const drop = suspiciousDrop(comparable, Number(held[0]?.n) || 0);
+    if (drop) {
+      throw new Error(
+        `Shopify returned ${comparable} orders for ${startDate}..${endDate}, against ` +
+        `${drop.stored} already stored — a fall of ${Math.round(drop.fraction * 100)}%. The ` +
+        `response was well formed, so this is more likely a truncated fetch than a real ` +
+        `change. Nothing was written; the stored figures are untouched and the next ` +
+        `successful sync will update them.`,
+      );
+    }
+  }
+
   // ---------------------------------------------------- official commerce
   //
   // Cleared on a successful fetch, before anything is written. The ledger
@@ -676,6 +705,43 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
     warnings,
     officialFailed,
   };
+}
+
+/**
+ * Whether a fetch came back implausibly smaller than what is already stored.
+ *
+ * The case neither other guard catches. The connector refuses a page it cannot
+ * interpret, and replaceRange refuses to put nothing where something was; this
+ * is the one in between — three hundred orders exist, three come back,
+ * correctly shaped, no errors. Only the volume says so.
+ *
+ * Deliberately loose, and deliberately one-directional:
+ *
+ *   - A truncated fetch loses whole pages of 250, so realistic loss is far
+ *     past a fifth. A tighter bar would fire on an order genuinely deleted in
+ *     Shopify and block the sync over a real, if unusual, change.
+ *   - It looks for a fall and never a rise. Dates written before the channel
+ *     column hold only the orders that passed the old ingest filter, so a
+ *     fetch legitimately returns more than is stored there.
+ *   - Below twenty stored orders it does not compare at all, because the
+ *     arithmetic is noise: two orders against three is a 33% fall and means
+ *     nothing.
+ *
+ * A cancellation cannot trigger it. Cancelled orders are still fetched and
+ * still counted in the stored total, which sums orders and cancelled together
+ * — a cancellation moves one between those columns and changes neither side.
+ * Nor can a channel change: every order is stored whatever its channel, so
+ * inclusion affects what is read, never what is counted here.
+ */
+export function suspiciousDrop(
+  fetched: number,
+  stored: number,
+): { stored: number; fraction: number } | null {
+  const SUSPICIOUS_DROP = 0.2;
+  const ENOUGH_TO_COMPARE = 20;
+  if (stored < ENOUGH_TO_COMPARE) return null;
+  if (fetched >= stored * (1 - SUSPICIOUS_DROP)) return null;
+  return { stored, fraction: 1 - fetched / stored };
 }
 
 /** Re-exported so the ads sync can attribute spend without re-fetching Shopify. */

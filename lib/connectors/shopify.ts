@@ -269,15 +269,51 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
   // and the guard costs nothing.
   const byId = new Map<string, ShopifyOrder>();
   let cursor: string | null = null;
+  let page = 0;
 
   do {
+    page += 1;
     const body: OrdersResponse = await graphql({ cursor, search });
     const connection = body.data?.orders;
-    if (!connection) throw new Error("Shopify returned no orders connection.");
-    for (const node of connection.nodes ?? []) {
+    if (!connection) throw new Error(`Shopify page ${page} carried no orders connection.`);
+
+    /*
+     * Every way this loop could decide it was finished when it was not.
+     *
+     * HTTP 200 and an empty `errors` array are not completeness. The optional
+     * chaining this replaces turned each of the shapes below into "we are
+     * done" — a well-formed-looking stop with fewer orders than exist. The
+     * sync would then clear the range and write the short result, and the
+     * only visible symptom would be a quiet month.
+     *
+     * None of these is a judgement call: each is a response that cannot be
+     * interpreted, so each is an error rather than a smaller number.
+     */
+    if (!Array.isArray(connection.nodes)) {
+      throw new Error(
+        `Shopify page ${page} had no nodes array. An absent array is not an empty page — ` +
+        `treating it as zero orders would silently drop everything on it.`,
+      );
+    }
+    if (!connection.pageInfo) {
+      throw new Error(
+        `Shopify page ${page} had no pageInfo, so there is no way to know whether more ` +
+        `pages remain. Stopping here could truncate the result without any sign of it.`,
+      );
+    }
+
+    for (const node of connection.nodes) {
       if (node?.id) byId.set(node.id, node);
     }
-    cursor = connection.pageInfo?.hasNextPage ? (connection.pageInfo.endCursor ?? null) : null;
+
+    const { hasNextPage, endCursor } = connection.pageInfo;
+    if (hasNextPage && !endCursor) {
+      throw new Error(
+        `Shopify page ${page} reports more pages but gave no cursor to continue from, ` +
+        `so the remaining orders cannot be fetched.`,
+      );
+    }
+    cursor = hasNextPage ? endCursor ?? null : null;
   } while (cursor);
 
   const orders = [...byId.values()];
