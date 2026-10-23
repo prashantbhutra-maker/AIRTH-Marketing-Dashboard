@@ -97,6 +97,77 @@ export type Reconciliation = {
 
 const round = (value: number) => Math.round(value * 100) / 100;
 
+export type CoverageMonth = {
+  month: string;
+  /** Dates whose rows pre-date the channel column, so the allowlist cannot reach them. */
+  legacyDates: number;
+  /** Dates already stored with real channels, where the allowlist applies. */
+  channelledDates: number;
+  legacyOrders: number;
+  legacyRevenue: number;
+};
+
+/**
+ * Which months still hold rows the channel rules cannot reach.
+ *
+ * One query, no Shopify call, no range limit — the whole point is to find the
+ * months worth looking at before spending a fetch on any of them. Surveying
+ * two years through the full reconciliation would be a dozen Shopify crawls to
+ * learn something the store already knows about itself.
+ *
+ * A date counts as legacy when every row it has carries an empty channel.
+ * Those rows were written under the old ingest-time filter, so they contain
+ * only the orders that passed it — and no change to sales_channels can alter
+ * what is simply not there. A date with any real channel has been re-synced
+ * since and needs nothing.
+ */
+export async function channelCoverage(): Promise<{
+  months: CoverageMonth[];
+  totals: { legacyDates: number; channelledDates: number; legacyOrders: number; legacyRevenue: number };
+}> {
+  const sql = getSql();
+  if (!sql) throw new Error("No database is configured.");
+
+  const rows = await sql`
+    WITH per_date AS (
+      SELECT date,
+             BOOL_AND(channel = '')           AS legacy,
+             SUM(orders)::int                 AS orders,
+             SUM(revenue)::float              AS revenue
+      FROM commerce_daily
+      WHERE source = 'shopify'
+      GROUP BY date
+    )
+    SELECT to_char(date, 'YYYY-MM')                                   AS month,
+           COUNT(*) FILTER (WHERE legacy)::int                        AS legacy_dates,
+           COUNT(*) FILTER (WHERE NOT legacy)::int                    AS channelled_dates,
+           COALESCE(SUM(orders)  FILTER (WHERE legacy), 0)::int       AS legacy_orders,
+           COALESCE(SUM(revenue) FILTER (WHERE legacy), 0)::float     AS legacy_revenue
+    FROM per_date GROUP BY 1 ORDER BY 1
+  `;
+
+  const months = rows.map((row) => ({
+    month: String(row.month),
+    legacyDates: Number(row.legacy_dates) || 0,
+    channelledDates: Number(row.channelled_dates) || 0,
+    legacyOrders: Number(row.legacy_orders) || 0,
+    legacyRevenue: round(Number(row.legacy_revenue) || 0),
+  }));
+
+  return {
+    months,
+    totals: months.reduce(
+      (acc, m) => ({
+        legacyDates: acc.legacyDates + m.legacyDates,
+        channelledDates: acc.channelledDates + m.channelledDates,
+        legacyOrders: acc.legacyOrders + m.legacyOrders,
+        legacyRevenue: round(acc.legacyRevenue + m.legacyRevenue),
+      }),
+      { legacyDates: 0, channelledDates: 0, legacyOrders: 0, legacyRevenue: 0 },
+    ),
+  };
+}
+
 export type ScreenAgreement = {
   range: { start: string; end: string };
   ledger: { orders: number; revenue: number };

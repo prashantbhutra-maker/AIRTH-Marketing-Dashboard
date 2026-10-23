@@ -109,3 +109,27 @@ test(`[${ZONE}] the screen comparison costs no Shopify call`, () => {
   // is; an inner join would silently drop it.
   assert.match(body, /FULL JOIN/);
 });
+
+test(`[${ZONE}] the coverage survey costs no Shopify call and has no range limit`, () => {
+  const source = read("lib/insights/reconcile.ts");
+  const start = source.indexOf("export async function channelCoverage");
+  const end = source.indexOf("export type ScreenAgreement");
+  const body = start < end ? source.slice(start, end) : source.slice(start);
+
+  // Its whole purpose is to find the months worth fetching before spending a
+  // fetch on any of them. A Shopify call in here would defeat that.
+  assert.ok(!body.includes("shopify."), "channelCoverage must not call the connector");
+  assert.match(body, /FROM commerce_daily/);
+
+  // A date is legacy only when *every* row it has carries an empty channel.
+  // BOOL_OR would call a half-migrated date legacy and send it for correction
+  // when the allowlist already reaches most of it.
+  assert.match(body, /BOOL_AND\(channel = ''\)/);
+
+  // The route must not apply the 32-day cap to it: the survey spans all of
+  // history by design, and capping it would defeat the purpose.
+  const route = read("app/api/admin/reconcile/route.ts");
+  const coverageAt = route.indexOf('coverage") === "1"');
+  const capAt = route.indexOf("MAX_WINDOW_DAYS");
+  assert.ok(coverageAt > 0 && coverageAt < capAt, "the survey must return before the range check");
+});

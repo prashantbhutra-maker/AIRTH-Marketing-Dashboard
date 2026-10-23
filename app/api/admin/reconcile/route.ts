@@ -9,7 +9,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
-import { reconcile, compareScreens } from "@/lib/insights/reconcile";
+import { reconcile, compareScreens, channelCoverage } from "@/lib/insights/reconcile";
 import { isValidDate, daysBetween } from "@/lib/dashboard/range";
 
 export const dynamic = "force-dynamic";
@@ -24,6 +24,16 @@ export async function GET(request: NextRequest) {
   if (denied) return denied;
 
   try {
+    // The survey mode: one query, no Shopify call, no range limit. It exists so
+    // the months worth reconciling can be found without crawling every one of
+    // them to discover there was nothing to find.
+    if (request.nextUrl.searchParams.get("coverage") === "1") {
+      return NextResponse.json(
+        { ok: true, readOnly: true, coverage: await channelCoverage() },
+        { headers: { "Cache-Control": "private, no-store" } },
+      );
+    }
+
     const start = String(request.nextUrl.searchParams.get("start") ?? "");
     const end = String(request.nextUrl.searchParams.get("end") ?? "");
     if (!isValidDate(start) || !isValidDate(end)) {
