@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { resolveRange } from "@/lib/metrics/range";
-import { orderGeography } from "@/lib/sources/postgres";
+import { orderGeography, commerceTotals } from "@/lib/sources/postgres";
 import { summariseOrderGeo, type OrderGeoRank } from "@/lib/metrics/order-geography";
 
 export const dynamic = "force-dynamic";
@@ -17,7 +17,12 @@ export async function GET(request: NextRequest) {
     // months of pincode history.
     const sourceParam = request.nextUrl.searchParams.get("source");
     const source = sourceParam === "shiprocket" ? "shiprocket" : "shopify";
-    const rows = await orderGeography(start, end, source);
+    const [rows, ledger] = await Promise.all([
+      orderGeography(start, end, source),
+      // The same range from the commerce ledger, to check this screen against
+      // the Overview. They read different tables and can drift apart.
+      commerceTotals(start, end).catch(() => null),
+    ]);
     const totals = rows.reduce((acc, row) => ({
       orders: acc.orders + row.orders, revenue: acc.revenue + row.revenue,
       cancelled: acc.cancelled + row.cancelled, returned: acc.returned + row.returned,
@@ -32,8 +37,20 @@ export async function GET(request: NextRequest) {
       ? { first: dates[0], last: dates[dates.length - 1], days: new Set(dates).size }
       : null;
 
+    // Flagged, not reconciled. Quietly preferring one number would hide the
+    // fault; the screen says the two disagree and by how much, so a stale
+    // table is visible rather than inferred from an implausible average.
+    const mismatch =
+      ledger && totals.orders > 0 && Math.abs(totals.orders - ledger.orders) > 0
+        ? {
+            here: { orders: totals.orders, revenue: totals.revenue },
+            ledger: { orders: ledger.orders, revenue: ledger.revenue },
+          }
+        : null;
+
     return NextResponse.json({
       ok: true, range: { start, end }, rank, coverage, source, available: rows.length > 0,
+      mismatch,
       totals: { ...totals, aov: totals.orders ? totals.revenue / totals.orders : 0 },
       states: summariseOrderGeo(rows, "state", rank),
       cities: summariseOrderGeo(rows, "city", rank),

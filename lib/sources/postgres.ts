@@ -506,3 +506,29 @@ export async function newsFreshness(): Promise<string | null> {
   const rows = await sql`SELECT MAX(fetched_at) AS last FROM news_items`;
   return rows[0]?.last ? new Date(rows[0].last as string).toISOString() : null;
 }
+
+/**
+ * Orders and revenue for a range straight from the commerce ledger.
+ *
+ * Exists so a screen built on a different table can check itself against the
+ * number the Overview shows. Order Geography reported ₹10.86L for a day the
+ * Overview reported ₹60.6K, and nothing anywhere noticed: the two read
+ * different tables, and only one of them could correct itself when an order
+ * stopped qualifying. Two screens disagreeing about the same day is always a
+ * bug, and it should not need a person to spot it.
+ */
+export async function commerceTotals(
+  start: string,
+  end: string,
+): Promise<{ orders: number; revenue: number } | null> {
+  const sql = getSql();
+  if (!sql) return null;
+  const rows = await sql`
+    SELECT SUM(orders)::int AS orders, SUM(revenue)::float AS revenue
+    FROM commerce_daily
+    WHERE date BETWEEN ${start}::date AND ${end}::date
+      AND source = 'shopify'
+  `;
+  if (!rows[0] || rows[0].orders === null) return null;
+  return { orders: num(rows[0].orders), revenue: num(rows[0].revenue) };
+}

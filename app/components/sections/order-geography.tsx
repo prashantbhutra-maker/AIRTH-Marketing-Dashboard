@@ -7,8 +7,14 @@ import { Metric, Panel, Unavailable } from "../ui";
 
 type Coverage = { first: string; last: string; days: number } | null;
 
+type Mismatch = {
+  here: { orders: number; revenue: number };
+  ledger: { orders: number; revenue: number };
+} | null;
+
 type Payload = {
   available: boolean;
+  mismatch?: Mismatch;
   coverage?: Coverage;
   source?: "shopify" | "shiprocket";
   totals: { orders: number; revenue: number; aov: number; cancelled: number; returned: number };
@@ -16,7 +22,7 @@ type Payload = {
   cities: OrderGeoSummary[];
   pincodes: OrderGeoSummary[];
 };
-const EMPTY: Payload = { available: false, coverage: null, source: "shopify", totals: { orders: 0, revenue: 0, aov: 0, cancelled: 0, returned: 0 }, states: [], cities: [], pincodes: [] };
+const EMPTY: Payload = { available: false, coverage: null, mismatch: null, source: "shopify", totals: { orders: 0, revenue: 0, aov: 0, cancelled: 0, returned: 0 }, states: [], cities: [], pincodes: [] };
 
 export function OrderGeography({ start, end }: { start: string; end: string }) {
   const [rank, setRank] = useState<OrderGeoRank>("orders");
@@ -66,6 +72,19 @@ export function OrderGeography({ start, end }: { start: string; end: string }) {
       <Metric label="Pincodes" value={places.pincodes.toLocaleString("en-IN")} note="Shopify shipping addresses" />
       <Metric label="Cancelled / RTO" value={`${data.totals.cancelled.toLocaleString("en-IN")} / ${data.totals.returned.toLocaleString("en-IN")}`} note="Excluded from successful revenue" />
     </div>
+
+    {/* Said plainly where it happens, rather than left to be noticed as an
+        implausible average. These two screens read different tables, and only
+        the ledger corrects itself when an order stops qualifying. */}
+    {data.mismatch && <div className="notice warn">
+      <strong>These figures disagree with the Overview.</strong>{" "}
+      This page shows {data.mismatch.here.orders.toLocaleString("en-IN")} orders worth{" "}
+      {money(data.mismatch.here.revenue)}; the Overview shows{" "}
+      {data.mismatch.ledger.orders.toLocaleString("en-IN")} worth {money(data.mismatch.ledger.revenue)} for
+      the same dates. The Overview is the one to trust. This page is rebuilt from a separate table, so
+      a day that was synced before an order was excluded can keep the old figure until that range is
+      re-fetched — Maintenance → Orders and revenue, covering these dates.
+    </div>}
 
     <Panel
       title="Best order locations"
