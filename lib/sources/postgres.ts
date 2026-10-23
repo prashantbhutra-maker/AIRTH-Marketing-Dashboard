@@ -413,27 +413,56 @@ export async function newsByTopic(
   topic: string,
   limit: number,
   sinceDays: number,
+  /**
+   * Relevance ranks the most consequential story first, which is right for
+   * deciding what to read and wrong for answering "is this current". Sorted by
+   * relevance, a story from this morning sits below yesterday's heavily
+   * covered one, and the screen reads as a stale crawler.
+   */
+  sort: "relevance" | "newest" = "relevance",
 ): Promise<NewsItem[]> {
   const sql = getSql();
   if (!sql) return [];
 
+  const newest = sort === "newest";
+
+  // Written out rather than interpolated: an ORDER BY built from a string is
+  // the one place a tagged template cannot protect the query.
   const rows = topic
-    ? await sql`
-        SELECT url, title, source, summary, topic, state, relevance, coverage, published_at
-        FROM news_items
-        WHERE topic = ${topic}
-          AND (published_at IS NULL OR published_at >= now() - make_interval(days => ${sinceDays}))
-        ORDER BY relevance DESC, coverage DESC, published_at DESC NULLS LAST
-        LIMIT ${limit}
-      `
-    : await sql`
-        SELECT url, title, source, summary, topic, state, relevance, coverage, published_at
-        FROM news_items
-        WHERE topic <> 'other'
-          AND (published_at IS NULL OR published_at >= now() - make_interval(days => ${sinceDays}))
-        ORDER BY relevance DESC, coverage DESC, published_at DESC NULLS LAST
-        LIMIT ${limit}
-      `;
+    ? newest
+      ? await sql`
+          SELECT url, title, source, summary, topic, state, relevance, coverage, published_at
+          FROM news_items
+          WHERE topic = ${topic}
+            AND (published_at IS NULL OR published_at >= now() - make_interval(days => ${sinceDays}))
+          ORDER BY published_at DESC NULLS LAST, relevance DESC
+          LIMIT ${limit}
+        `
+      : await sql`
+          SELECT url, title, source, summary, topic, state, relevance, coverage, published_at
+          FROM news_items
+          WHERE topic = ${topic}
+            AND (published_at IS NULL OR published_at >= now() - make_interval(days => ${sinceDays}))
+          ORDER BY relevance DESC, coverage DESC, published_at DESC NULLS LAST
+          LIMIT ${limit}
+        `
+    : newest
+      ? await sql`
+          SELECT url, title, source, summary, topic, state, relevance, coverage, published_at
+          FROM news_items
+          WHERE topic <> 'other'
+            AND (published_at IS NULL OR published_at >= now() - make_interval(days => ${sinceDays}))
+          ORDER BY published_at DESC NULLS LAST, relevance DESC
+          LIMIT ${limit}
+        `
+      : await sql`
+          SELECT url, title, source, summary, topic, state, relevance, coverage, published_at
+          FROM news_items
+          WHERE topic <> 'other'
+            AND (published_at IS NULL OR published_at >= now() - make_interval(days => ${sinceDays}))
+          ORDER BY relevance DESC, coverage DESC, published_at DESC NULLS LAST
+          LIMIT ${limit}
+        `;
 
   return rows.map((row) => ({
     url: String(row.url),
@@ -460,6 +489,14 @@ export async function newsCounts(sinceDays: number): Promise<Record<string, numb
     GROUP BY topic
   `;
   return Object.fromEntries(rows.map((row) => [String(row.topic), num(row.n)]));
+}
+
+/** The newest story's publication time — the real answer to "is this current". */
+export async function newestStoryAt(): Promise<string | null> {
+  const sql = getSql();
+  if (!sql) return null;
+  const rows = await sql`SELECT MAX(published_at) AS newest FROM news_items`;
+  return rows[0]?.newest ? new Date(rows[0].newest as string).toISOString() : null;
 }
 
 /** When the crawler last wrote anything, so the screen can say how old it is. */

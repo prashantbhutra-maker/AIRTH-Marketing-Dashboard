@@ -14,7 +14,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { getNews } from "@/lib/sources";
-import { newsByTopic, newsCounts, newsFreshness } from "@/lib/sources/postgres";
+import { newsByTopic, newsCounts, newsFreshness, newestStoryAt } from "@/lib/sources/postgres";
 import { ensureNewsFresh } from "@/lib/sync/ensure-news";
 import { syncNews } from "@/lib/sync/news";
 
@@ -42,6 +42,7 @@ export async function GET(request: NextRequest) {
     const limit = Math.min(120, Math.max(1, Number.isFinite(requested) ? requested : 20));
     const days = Math.min(365, Math.max(1, Number(params.get("days") || 30)));
     const asked = params.get("topic") ?? "";
+    const sort = params.get("sort") === "newest" ? "newest" : "relevance";
 
     // Never blocks for long, and never throws: stale news is still news, and a
     // failed crawl must not empty a screen that has plenty to show.
@@ -55,10 +56,11 @@ export async function GET(request: NextRequest) {
     const balanced = asked === "";
     const topic = TOPICS.includes(asked) ? asked : "";
 
-    const [items, counts, lastFetched] = await Promise.all([
-      balanced ? getNews(limit) : newsByTopic(topic, limit, days),
+    const [items, counts, lastFetched, newestStory] = await Promise.all([
+      balanced ? getNews(limit) : newsByTopic(topic, limit, days, sort),
       newsCounts(days).catch(() => ({})),
       newsFreshness().catch(() => null),
+      newestStoryAt().catch(() => null),
     ]);
 
     return NextResponse.json(
@@ -67,7 +69,11 @@ export async function GET(request: NextRequest) {
         topic,
         topics: TOPICS,
         counts,
+        sort,
         lastFetched,
+        // When the crawl last ran is not the same question as how recent the
+        // news is, and only the second one tells you the crawler is working.
+        newestStory,
         days,
         items,
         available: items.length > 0,

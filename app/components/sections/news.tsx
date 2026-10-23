@@ -10,10 +10,11 @@ type Payload = {
   topics: string[];
   counts: Record<string, number>;
   lastFetched: string | null;
+  newestStory: string | null;
   items: NewsItem[];
 };
 
-const EMPTY: Payload = { available: false, topic: "", topics: [], counts: {}, lastFetched: null, items: [] };
+const EMPTY: Payload = { available: false, topic: "", topics: [], counts: {}, lastFetched: null, newestStory: null, items: [] };
 
 /** Stored topic keys are not what anyone would call these sections. */
 const LABELS: Record<string, string> = {
@@ -57,8 +58,9 @@ function published(iso: string | null): string {
 export function News() {
   const [topic, setTopic] = useState("all");
   const [days, setDays] = useState(7);
+  const [sort, setSort] = useState<"relevance" | "newest">("relevance");
 
-  const requestKey = `${topic}|${days}`;
+  const requestKey = `${topic}|${days}|${sort}`;
   const [result, setResult] = useState<{ key: string; data: Payload }>({ key: "", data: EMPTY });
   const answered = result.key === requestKey;
   const data = answered ? result.data : EMPTY;
@@ -66,7 +68,7 @@ export function News() {
 
   useEffect(() => {
     let cancelled = false;
-    const query = new URLSearchParams({ limit: "120", days: String(days) });
+    const query = new URLSearchParams({ limit: "120", days: String(days), sort });
     // "all" is sent explicitly: an absent topic means the balanced three-per-
     // topic view the Insights panel uses, which is not what a tab called All
     // should show.
@@ -76,14 +78,14 @@ export function News() {
       .then((body) => { if (!cancelled) setResult({ key: requestKey, data: body.ok ? body : EMPTY }); })
       .catch(() => { if (!cancelled) setResult({ key: requestKey, data: EMPTY }); });
     return () => { cancelled = true; };
-  }, [topic, days, requestKey]);
+  }, [topic, days, sort, requestKey]);
 
   const total = Object.values(data.counts).reduce((sum, value) => sum + value, 0);
 
   return <div className="page-stack">
     <Panel
       title="News"
-      subtitle={`Crawled from 17 feeds · last refreshed ${ago(data.lastFetched)} · refreshes when this screen is opened and the crawl is over five hours old`}
+      subtitle={`Crawled from 17 feeds · newest story ${ago(data.newestStory)} · last crawl ${ago(data.lastFetched)} · refreshes when this screen is opened and the crawl is over five hours old`}
     >
       <div className="geo-toolbar">
         {ORDER.map((key) => {
@@ -92,6 +94,15 @@ export function News() {
             {LABELS[key]}{count > 0 && <small> {count}</small>}
           </button>;
         })}
+      </div>
+      {/* Relevance ranks what matters most, which is the right default and the
+          wrong way to answer "is this current" — a story from this morning
+          sits below yesterday's heavily covered one and the screen reads as a
+          stale crawler. */}
+      <div className="geo-toolbar">
+        <span>Order by</span>
+        <button className={sort === "relevance" ? "active" : ""} onClick={() => setSort("relevance")}>Most relevant</button>
+        <button className={sort === "newest" ? "active" : ""} onClick={() => setSort("newest")}>Newest first</button>
       </div>
       <div className="geo-toolbar">
         <span>Published within</span>
@@ -158,7 +169,7 @@ function Stories({ items, bare = false }: { items: NewsItem[]; bare?: boolean })
   </div>;
 
   if (bare) return list;
-  return <Panel title="Stories" subtitle={`${items.length} ${items.length === 1 ? "story" : "stories"}, most relevant first`}>
+  return <Panel title="Stories" subtitle={`${items.length} ${items.length === 1 ? "story" : "stories"}`}>
     {list}
     <p className="muted">
       Headlines and links only — article text is never stored. Ranked by relevance to an air

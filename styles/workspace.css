@@ -57,6 +57,31 @@
   display:grid;
   gap:3px;
   padding:18px 0;
+  /* The nav takes whatever height is left and scrolls inside it.
+   *
+   * The sidebar is fixed and full-height with no overflow rule, so when the
+   * list grew from twelve entries to sixteen the last ones were simply below
+   * the viewport with nothing to scroll — Maintenance became unreachable on
+   * any screen shorter than about 1100px.
+   *
+   * min-height:0 is the part that is easy to miss: a flex child defaults to
+   * min-height:auto and refuses to shrink below its content, so overflow-y
+   * alone would have done nothing. */
+  flex:1 1 auto;
+  min-height:0;
+  overflow-y:auto;
+  /* Hairline, and only while scrolling — a permanent bar inside a 248px
+   * column reads as a second border. */
+  scrollbar-width:thin;
+  scrollbar-color:var(--line) transparent;
+}
+
+/* Brand stays at the top, the policy note and footer at the bottom; only the
+ * list between them moves. */
+.sidebar-brand,
+.sidebar-note,
+.sidebar-footer {
+  flex:none;
 }
 
 .sidebar nav button {
