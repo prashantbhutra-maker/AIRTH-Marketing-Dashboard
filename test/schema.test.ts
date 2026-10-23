@@ -96,6 +96,54 @@ test(`[${ZONE}] re-running the whole schema changes nothing`, async (t) => {
   }
 });
 
+test(`[${ZONE}] the schema re-runs over data only the final keys allow`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // The test the one above should have been, and the bug it let through.
+  //
+  // Re-running the schema on an empty database proves nothing about a key that
+  // was widened: every row still satisfies the narrow version. schema.sql held
+  // two primary keys for order_geo_daily — the old (date, source, state, city,
+  // pincode) and then the widened one with the channel — and applied top to
+  // bottom it narrowed the key on every run before widening it again. That
+  // works exactly once. The first sync after the widening wrote one pincode on
+  // one day under two channels, and from then on every deploy failed with
+  // "could not create unique index", on a database whose data was perfectly
+  // correct.
+  //
+  // So the rows below are deliberately unique only under the keys as they
+  // finally stand. Any future statement that narrows a key will fail here
+  // rather than on the next deploy.
+  const db = await build();                       // a database at the current schema
+  await db.exec(`
+    INSERT INTO commerce_daily (date, source, channel, orders, revenue) VALUES
+      ('2026-10-01','shopify','online store',          6,  60000),
+      ('2026-10-01','shopify','airth admin dashboard', 2,1000000);
+    INSERT INTO order_geo_daily (date, source, state, city, pincode, channel, orders, revenue) VALUES
+      ('2026-10-01','shopify','Maharashtra','Mumbai','400001','online store',          6,  60000),
+      ('2026-10-01','shopify','Maharashtra','Mumbai','400001','airth admin dashboard', 2,1000000);
+    INSERT INTO geo_daily (date, state, city, channel, sessions, orders, revenue) VALUES
+      ('2026-10-01','Maharashtra','Mumbai','',                    300, 0,       0),
+      ('2026-10-01','Maharashtra','Mumbai','online store',          0, 6,   60000),
+      ('2026-10-01','Maharashtra','Mumbai','airth admin dashboard', 0, 2, 1000000);
+    INSERT INTO traffic_daily (date, source, medium, campaign, landing_page, channel, sessions, orders, revenue) VALUES
+      ('2026-10-01','facebook','paid_social','c1','','',                      400, 0,       0),
+      ('2026-10-01','facebook','paid_social','c1','','online store',            0, 6,   60000),
+      ('2026-10-01','facebook','paid_social','c1','','airth admin dashboard',   0, 2, 1000000);
+  `);
+
+  for (const [index, statement] of statements.entries()) {
+    try {
+      await db.exec(statement);
+    } catch (error) {
+      const first = statement.split("\n").find((line) => line.trim() && !line.trim().startsWith("--"));
+      assert.fail(
+        `statement ${index + 1} cannot be re-applied once the tables hold real rows:\n` +
+          `  ${first?.slice(0, 90)}\n  ${(error as Error).message}`,
+      );
+    }
+  }
+});
+
 test(`[${ZONE}] only the allowed channels reach a total`, async (t) => {
   if (unavailable) return t.skip(unavailable);
   await sql().exec(`

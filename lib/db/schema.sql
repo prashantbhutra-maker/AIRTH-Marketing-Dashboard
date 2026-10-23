@@ -118,10 +118,21 @@ CREATE TABLE IF NOT EXISTS order_geo_daily (
 -- explain it is worse than the gap itself.
 ALTER TABLE order_geo_daily ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'shiprocket';
 
-ALTER TABLE order_geo_daily DROP CONSTRAINT IF EXISTS order_geo_daily_pkey;
-
-ALTER TABLE order_geo_daily ADD CONSTRAINT order_geo_daily_pkey
-  PRIMARY KEY (date, source, state, city, pincode);
+-- The key that used to be set here is gone, and must not come back.
+--
+-- It was (date, source, state, city, pincode), and it was correct until the
+-- channel joined the key further down this file. A schema applied top to
+-- bottom then narrowed the key on every run before widening it again — which
+-- works exactly once. The moment the table holds one pincode on one day under
+-- two channels, which is the first thing the sync writes after the widening,
+-- the narrow unique index cannot be built and every later deploy fails on it.
+-- Nothing is wrong with the data; the migration simply asks for something that
+-- is no longer true.
+--
+-- So the widening below is the only place this key is defined. A superseded
+-- step is not history worth keeping when re-running it is the thing that
+-- breaks: the statement that replaces it is unconditional and does the whole
+-- job for a database at any version.
 
 CREATE INDEX IF NOT EXISTS order_geo_daily_date_idx ON order_geo_daily (date DESC);
 CREATE INDEX IF NOT EXISTS order_geo_daily_state_city_idx ON order_geo_daily (state, city, date DESC);
