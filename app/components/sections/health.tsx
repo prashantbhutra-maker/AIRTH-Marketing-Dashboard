@@ -84,9 +84,11 @@ export function Health({
       {/* Where to change it, because the previous version of this required a
           code change and a re-sync, and nothing said so. */}
       <p className="footnote">
-        That list lives in the <code>sales_channels</code> table, not in the code. Adding or removing a
-        channel there changes every screen on the next page load — no deploy, and no re-sync, because
-        each order is stored under the channel it came from and the filtering happens when a page is read.
+        That list is a setting, not a constant in the code: <strong>What counts</strong> in the sidebar
+        has a switch for each channel, and it names any channel that took orders and is not yet
+        counted. A change there reaches every screen on the next page load — no deploy, and no
+        re-sync, because each order is stored under the channel it came from and the filtering
+        happens when a page is read.
       </p>
     </Panel>
   </div>;

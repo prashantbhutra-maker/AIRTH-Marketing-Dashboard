@@ -93,6 +93,8 @@ const NEEDS: Record<Section, Array<keyof typeof LOADERS>> = {
   ga4: ["traffic"],
   insights: ["campaigns", "geo", "traffic", "news", "spikes"],
   health: ["connectors"],
+  // Reads its own route, and writes to it.
+  salesChannels: [],
   // Fetches nothing: the screen performs work rather than reading data.
   maintenance: [],
 };

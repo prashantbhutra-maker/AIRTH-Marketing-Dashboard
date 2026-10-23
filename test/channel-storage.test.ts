@@ -199,3 +199,40 @@ test(`[${ZONE}] the rollup reads each table once`, () => {
     assert.equal(times, 1, `${table} is read ${times} times in one view`);
   }
 });
+
+test(`[${ZONE}] the channel editor stores a normalised channel`, () => {
+  // The silent failure of the whole feature. The stored orders carry the
+  // normalised channel and the allowlist is matched against it by equality, so
+  // a row saved as "Fastrr Checkout" would match nothing — the switch would
+  // appear to be on and nothing would start counting. No error, no clue.
+  const route = read("app/api/admin/sales-channels/route.ts");
+  assert.match(
+    route,
+    /const channel = normaliseChannel\(body\.channel\)/,
+    "the editor must normalise the channel before storing it",
+  );
+  assert.match(
+    route,
+    /INSERT INTO sales_channels[\s\S]*?VALUES \(\$\{channel\}/,
+    "the normalised value must be the one written",
+  );
+
+  // And the listing has to be able to see a channel that does not count,
+  // which is only possible because excluded orders are stored rather than
+  // dropped at ingest.
+  assert.match(
+    route,
+    /FROM commerce_daily\b[\s\S]*?channel <> ''/,
+    "the listing must find channels from the stored orders, including excluded ones",
+  );
+});
+
+test(`[${ZONE}] the new screen is reachable`, () => {
+  // Two finished screens once shipped with no way to reach them: the title map
+  // and the data map are Record<Section, …> and so were checked, while the nav
+  // was a plain array that silently kept its old entries. The sidebar now has
+  // a compile-time guard, and this covers the rest of the wiring.
+  assert.match(read("lib/dashboard/types.ts"), /"salesChannels"/, "Section is missing the screen");
+  assert.match(read("app/components/sidebar.tsx"), /\["salesChannels",/, "the nav is missing it");
+  assert.match(read("app/dashboard-client.tsx"), /section === "salesChannels"/, "nothing renders it");
+});

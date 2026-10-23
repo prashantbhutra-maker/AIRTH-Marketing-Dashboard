@@ -34,6 +34,7 @@ import { Insights } from "./components/sections/insights";
 import { SpikesScreen } from "./components/sections/spikes-screen";
 import { Health } from "./components/sections/health";
 import { Maintenance } from "./components/sections/maintenance";
+import { SalesChannels } from "./components/sections/sales-channels";
 
 const TITLES: Record<Section, string> = {
   dashboard: "Executive dashboard",
@@ -51,6 +52,7 @@ const TITLES: Record<Section, string> = {
   ga4: "GA4 Intelligence",
   insights: "Insights & actions",
   health: "Data health",
+  salesChannels: "What counts as revenue",
   maintenance: "Maintenance",
 };
 
@@ -249,6 +251,7 @@ function SectionView({
   if (section === "outlook") return <Outlook start={start} end={end} />;
   if (section === "shiprocket") return <Shiprocket comparable={comparable} rows={rows} current={current} previous={previous} realtime={payload.realtime} />;
   if (section === "ga4") return <GA4 realtime={payload.realtime?.ga4} rows={rows} days={detail.trafficDays} channels={detail.trafficChannels} trend={detail.trafficTrend} />;
+  if (section === "salesChannels") return <SalesChannels />;
   if (section === "maintenance") return <Maintenance />;
   if (section === "insights") return <Insights rows={rows} current={current} previous={previous} recommendations={recommendations} news={detail.news} />;
   return <Health connectors={detail.connectors} countedChannels={detail.countedChannels} />;

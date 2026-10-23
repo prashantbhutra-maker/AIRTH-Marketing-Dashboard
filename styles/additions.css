@@ -695,3 +695,23 @@
 .chart-caption .legend-dashed {
   opacity: 0.55;
 }
+
+/* ---------------------------------------------------------------------------
+   An undecided row on "What counts as revenue".
+
+   Amber rather than red: a channel nobody has ruled on is not an error, it is
+   a question. Red would say something is broken, and nothing is — the safe
+   default is already being applied. Reuses .health-list, which had an `ok` and
+   a `bad` dot and no middle state. */
+.health-list i.warn {
+  background: var(--amber);
+}
+
+/* The row carries a button rather than a status word, and .health-list's third
+   column is sized for a short label. Keeping the button compact stops the
+   channel name from being squeezed on a narrow window. */
+.health-list .ghost-button {
+  padding: 5px 10px;
+  font-size: 8px;
+  white-space: nowrap;
+}
