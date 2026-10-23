@@ -409,3 +409,51 @@ test(`[${ZONE}] the live poll's query answers even when nothing is stored yet`, 
   `);
   assert.equal((await sql().query(query)).rows.length, 1, "other sync jobs must not duplicate the row");
 });
+
+test(`[${ZONE}] the two screens cannot disagree on totals by construction`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // The invariant, held in SQL rather than asserted in prose. Both screens read
+  // the same stored orders, so whatever else differs, these two aggregations
+  // must agree — and where they do not, the difference has to be visible
+  // rather than averaged away.
+  await sql().exec(`DELETE FROM commerce_daily; DELETE FROM order_geo_daily;`);
+  await sql().exec(`
+    INSERT INTO commerce_daily (date, source, channel, orders, revenue) VALUES
+      ('2026-11-01','shopify','online store', 14, 35401);
+    -- Geography written the way it was before the clear existed: the same
+    -- orders under two spellings of one city, which is the defect this test
+    -- is here to catch returning.
+    INSERT INTO order_geo_daily (date, source, state, city, pincode, channel, orders, revenue) VALUES
+      ('2026-11-01','shopify','Uttar Pradesh','Noida','201304','online store', 14, 35401),
+      ('2026-11-01','shopify','Uttar Pradesh','Dadri','201304','online store', 14, 35401);
+  `);
+
+  const ledger = await one(`SELECT SUM(orders)::int AS o, SUM(revenue)::float AS r
+    FROM commerce_daily_counted WHERE source='shopify' AND counted`);
+  const geo = await one(`SELECT SUM(orders)::int AS o, SUM(revenue)::float AS r
+    FROM order_geo_daily_counted WHERE source='shopify' AND counted`);
+
+  assert.equal(ledger.o, 14, "the ledger is the authoritative side");
+  assert.equal(geo.o, 28, "and the duplicated geography is detectably wrong");
+  // The point: the gap is computable from stored data alone, with no Shopify
+  // call, which is what lets it be checked continuously instead of audited.
+  assert.equal(Number(geo.o) - Number(ledger.o), 14);
+});
+
+test(`[${ZONE}] a refund-era row shows a revenue gap and no order gap`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // The second failure shape, which needs a different sentence on screen: the
+  // order counts are right and only the money is high, because those rows were
+  // written before refunds were subtracted.
+  await sql().exec(`DELETE FROM commerce_daily; DELETE FROM order_geo_daily;`);
+  await sql().exec(`
+    INSERT INTO commerce_daily (date, source, channel, orders, revenue)
+      VALUES ('2026-11-02','shopify','', 10, 90000);          -- net of a 10k refund
+    INSERT INTO order_geo_daily (date, source, state, city, pincode, channel, orders, revenue)
+      VALUES ('2026-11-02','shopify','MH','Mumbai','400001','', 10, 100000);  -- gross
+  `);
+  const ledger = await one(`SELECT SUM(orders)::int AS o, SUM(revenue)::float AS r FROM commerce_daily_counted WHERE counted`);
+  const geo = await one(`SELECT SUM(orders)::int AS o, SUM(revenue)::float AS r FROM order_geo_daily_counted WHERE counted`);
+  assert.equal(Number(geo.o) - Number(ledger.o), 0, "order counts agree");
+  assert.equal(Number(geo.r) - Number(ledger.r), 10000, "only revenue differs");
+});

@@ -15,6 +15,14 @@ type Mismatch = {
 type Payload = {
   available: boolean;
   mismatch?: Mismatch;
+  integrity?: {
+    authoritative: { orders: number; revenue: number };
+    distributed: { orders: number; revenue: number };
+    orderGap: number;
+    revenueGap: number;
+    likelyDuplicates: boolean;
+    reliable: boolean;
+  } | null;
   repair?: "started" | "in-progress" | "too-wide" | "throttled" | "unavailable" | null;
   coverage?: Coverage;
   source?: "shopify" | "shiprocket";
@@ -23,7 +31,7 @@ type Payload = {
   cities: OrderGeoSummary[];
   pincodes: OrderGeoSummary[];
 };
-const EMPTY: Payload = { available: false, coverage: null, mismatch: null, repair: null, source: "shopify", totals: { orders: 0, revenue: 0, aov: 0, cancelled: 0, returned: 0 }, states: [], cities: [], pincodes: [] };
+const EMPTY: Payload = { available: false, coverage: null, mismatch: null, integrity: null, repair: null, source: "shopify", totals: { orders: 0, revenue: 0, aov: 0, cancelled: 0, returned: 0 }, states: [], cities: [], pincodes: [] };
 
 export function OrderGeography({ start, end }: { start: string; end: string }) {
   const [rank, setRank] = useState<OrderGeoRank>("orders");
@@ -77,20 +85,34 @@ export function OrderGeography({ start, end }: { start: string; end: string }) {
     {/* Said plainly where it happens, rather than left to be noticed as an
         implausible average. These two screens read different tables, and only
         the ledger corrects itself when an order stops qualifying. */}
-    {data.mismatch && <div className="notice warn">
-      <strong>These figures are being corrected.</strong>{" "}
-      This page shows {data.mismatch.here.orders.toLocaleString("en-IN")} orders worth{" "}
-      {money(data.mismatch.here.revenue)}; the Overview shows{" "}
-      {data.mismatch.ledger.orders.toLocaleString("en-IN")} worth {money(data.mismatch.ledger.revenue)} for
-      the same dates. The Overview is the one to trust.
+    {/* The headline now comes from the commerce ledger, so it already agrees
+        with the Overview. What this says is the thing that still matters: the
+        breakdown underneath it does not add up to that headline, so the city
+        and state figures carry records the total does not. Saying "trust the
+        Overview" would be answering a question the reader is no longer
+        asking — they are looking at cities on this screen. */}
+    {data.integrity && !data.integrity.reliable && <div className="notice warn">
+      <strong>
+        {data.integrity.likelyDuplicates
+          ? "The city and state breakdown below is not reliable for these dates."
+          : "Revenue in the breakdown below is overstated for these dates."}
+      </strong>{" "}
+      The totals above are correct and match the Overview. The breakdown beneath them adds up to{" "}
+      {data.integrity.distributed.orders.toLocaleString("en-IN")} orders worth{" "}
+      {money(data.integrity.distributed.revenue)}, which is{" "}
+      {data.integrity.orderGap !== 0
+        ? `${Math.abs(data.integrity.orderGap).toLocaleString("en-IN")} order${Math.abs(data.integrity.orderGap) === 1 ? "" : "s"} too many`
+        : `${money(Math.abs(data.integrity.revenueGap))} too much`}.
+      {" "}
+      {data.integrity.likelyDuplicates
+        ? "Some orders were recorded twice under two spellings of the same city, so city rankings, shares and per-city revenue are all affected. The figures have not been scaled to fit the correct total, because that would invent a per-city number nobody measured."
+        : "These dates recorded revenue before refunds were subtracted, so per-city revenue reads high while order counts are right."}
       {" "}
       {data.repair === "started" || data.repair === "in-progress"
         ? "These dates are being re-fetched now — wait a moment and press ↻ above."
         : data.repair === "too-wide"
-          ? "This range is too long to mend on the spot; open a month or two at a time and it will fix itself, or re-fetch it from Maintenance."
-          : data.repair === "throttled"
-            ? "A repair of these dates ran very recently. Press ↻ in a minute."
-            : "Re-fetch these dates from Maintenance → Orders and revenue."}
+          ? "This range is too long to mend on the spot; open a month or two at a time, or re-fetch it from Maintenance."
+          : "Re-fetching these dates from Maintenance rebuilds the breakdown."}
     </div>}
 
     <Panel

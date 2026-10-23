@@ -137,3 +137,36 @@ test(`[${ZONE}] the coverage survey costs no Shopify call and has no range limit
   assert.ok(coverageAt > 0 && capAt > 0);
   assert.ok(coverageAt < capAt, "the survey must return before the range check");
 });
+
+test(`[${ZONE}] Order Geography takes its totals from the ledger, not its own rows`, () => {
+  const route = read("app/api/metrics/order-geography/route.ts");
+  // One business quantity, calculated in one place. The screen still computes
+  // what its own rows add up to, because the difference is the finding — but
+  // the headline is the ledger's.
+  assert.match(route, /const totals = ledger\s*\?\s*\{ \.\.\.distributed, orders: ledger\.orders, revenue: ledger\.revenue \}/);
+  assert.match(route, /const distributed = rows\.reduce/);
+  assert.match(route, /integrity/);
+});
+
+test(`[${ZONE}] the difference is never scaled away`, () => {
+  const route = read("app/api/metrics/order-geography/route.ts");
+  const screen = read("app/components/sections/order-geography.tsx");
+  // Scaling cities to fit a corrected total would invent a per-city figure
+  // nobody measured, and it would look more trustworthy than the honest one.
+  // Word-bounded: an unanchored /ratio/ matches "maxDuration", which is how a
+  // check meant to catch redistribution ends up failing on a timeout setting.
+  for (const source of [route, screen]) {
+    assert.ok(
+      !/\bratio\b|\bscaleFactor\b|\bprorate\b|\bredistribute\b|\* *scale\b/i.test(source),
+      "no proportional redistribution",
+    );
+  }
+  // Asserted on the words the reader sees, not on a comment: a comment can be
+  // true while the screen says nothing, and it is the screen that protects
+  // someone about to rank cities on these numbers.
+  assert.match(screen, /have not been scaled to fit the correct total/);
+  // And the screen must say what is wrong with the breakdown, not merely which
+  // screen to believe — the reader is looking at cities here.
+  assert.match(screen, /breakdown below is not reliable/);
+  assert.match(screen, /city rankings, shares and per-city revenue are all affected/);
+});
