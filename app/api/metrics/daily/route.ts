@@ -9,7 +9,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { getDaily, getSourceStatus } from "@/lib/sources";
-import { ensureFresh, FRESHNESS_JOB } from "@/lib/sync/ensure-fresh";
+import { scheduleRefresh, FRESHNESS_JOB } from "@/lib/sync/ensure-fresh";
 import { syncHealth } from "@/lib/sync/coordination";
 
 export const dynamic = "force-dynamic";
@@ -42,10 +42,15 @@ export async function GET(request: NextRequest) {
       }
     };
 
-    // Hobby allows two daily crons, which cannot keep a sales dashboard current.
-    // A read that finds the data behind triggers a short sync and waits briefly;
-    // deduplicated and time-boxed, so it costs one slow request rather than many.
-    await timed("fresh", ensureFresh);
+    // Hobby allows two daily crons, which cannot keep a sales dashboard current,
+    // so a read that finds the data behind triggers a sync. It no longer waits
+    // for one, or even decides whether to run one, before answering: that costs
+    // two sequential round trips and up to three seconds, and the first load of
+    // every working day took the slow branch because the cron last ran at 01:30.
+    //
+    // Scheduled instead, to run once this response has been sent. The client
+    // learns the new figures have landed from the poll it is already making.
+    scheduleRefresh();
 
     const [daily, status, health] = await Promise.all([
       timed("daily", () => getDaily(days)),

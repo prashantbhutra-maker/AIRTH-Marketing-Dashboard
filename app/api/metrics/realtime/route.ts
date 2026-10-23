@@ -63,7 +63,13 @@ export async function GET() {
     if (databaseConfigured()) {
       // Read the stored snapshot directly — never the Apps Script fallback,
       // which is far too slow for a ten-second poll.
-      let snapshot = await postgres.realtime().catch(() => undefined);
+      // `snapshot` is reassigned after a refresh; `lastSyncAt` is not, because
+      // a refresh of the live counters does not touch the commerce sync.
+      let snapshot: Awaited<ReturnType<typeof postgres.realtimeWithSyncState>>["snapshot"];
+      const { snapshot: stored, lastSyncAt } = await postgres
+        .realtimeWithSyncState()
+        .catch(() => ({ snapshot: undefined, lastSyncAt: null }));
+      snapshot = stored;
 
       const age = snapshot?.generatedAt
         ? Date.now() - Date.parse(snapshot.generatedAt)
@@ -82,6 +88,10 @@ export async function GET() {
           // now", not a failure. Returning an error here is what made the
           // banner appear on a working dashboard.
           realtime: snapshot ?? { ga4: { available: false }, fastrr: { available: false } },
+          // When the commerce sync last succeeded. The browser watches this:
+          // the history request starts a sync and does not wait for it, so this
+          // is how the page learns there are new figures to pull.
+          lastSyncAt,
           servedFrom: "postgres",
         },
         { headers: { "Cache-Control": "private, no-store" } },

@@ -103,6 +103,49 @@ export async function realtime(): Promise<Realtime | undefined> {
 }
 
 /**
+ * The live snapshot and the last successful sync, in one round trip.
+ *
+ * Both in one query on purpose. This is the ten-second poll, so a second round
+ * trip here is paid six times a minute forever — and if the database is on
+ * another continent that is most of a second each time.
+ *
+ * `lastSyncAt` is what tells the browser that fresh figures have landed. The
+ * history request no longer waits for a sync before answering, so without this
+ * the page would show what was stored when it loaded and never notice the sync
+ * that followed.
+ */
+export async function realtimeWithSyncState(): Promise<{
+  snapshot: Realtime | undefined;
+  lastSyncAt: string | null;
+}> {
+  const sql = getSql();
+  if (!sql) return { snapshot: undefined, lastSyncAt: null };
+
+  const rows = await sql`
+    SELECT r.payload, r.captured_at, s.last_success_at
+    FROM (SELECT 1 AS k) one
+    LEFT JOIN realtime_snapshot r ON r.id = 1
+    LEFT JOIN sync_state s ON s.job = 'freshness'
+  `;
+  const row = rows[0];
+  if (!row) return { snapshot: undefined, lastSyncAt: null };
+
+  const lastSyncAt = row.last_success_at
+    ? new Date(row.last_success_at as string).toISOString()
+    : null;
+
+  // captured_at is null when no snapshot has ever been written, which is a
+  // valid state meaning "nothing live yet" rather than a failure.
+  if (!row.captured_at) return { snapshot: undefined, lastSyncAt };
+
+  const payload = (row.payload ?? {}) as Realtime;
+  return {
+    snapshot: { ...payload, generatedAt: new Date(row.captured_at as string).toISOString() },
+    lastSyncAt,
+  };
+}
+
+/**
  * Turns sync history into the connector list the Data health screen renders.
  * "Available" means the last run succeeded — not merely that the table exists.
  */

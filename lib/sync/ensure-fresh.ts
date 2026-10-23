@@ -10,6 +10,7 @@
  * ten simultaneous syncs against the same rate-limited APIs.
  */
 
+import { after } from "next/server";
 import { getSql } from "@/lib/db/client";
 import { syncCommerce } from "./commerce";
 import { syncAnalytics } from "./analytics";
@@ -28,20 +29,27 @@ const MAX_AGE_MINUTES = 30;
 /** Shortest gap between attempts, before failure backoff multiplies it. */
 const MIN_INTERVAL_MINUTES = 10;
 
-/**
- * How long a read waits before serving what it already has.
+/*
+ * There is no wait any more.
  *
- * Three seconds, not twenty-five. The sync still runs — it is stored on the
- * instance and continues after this resolves — but the page stops waiting for
- * it. A read that blocks for 25s to avoid showing numbers that are 30 minutes
- * old has the trade backwards: the freshness banner already tells the reader
- * how old the figures are, and a fast stale number beats a slow fresh one.
+ * This was twenty-five seconds, then three. Both were the same mistake in
+ * different sizes: a read that holds the page back to see whether a sync might
+ * finish. The cron runs at 01:30, so the first load of any working day found
+ * the data fourteen hours old, took the stale branch, and paid the full budget
+ * before a single figure appeared — every morning, for everyone.
  *
- * This matters most in the failure case. When a connector is broken the sync
- * cannot succeed no matter how long the read waits, so the full budget was
- * being spent on every single page load to learn nothing.
+ * Three seconds was also the best case. The two coordination queries in front
+ * of it are sequential round trips to the database, and if the database is on
+ * another continent they cost more than the queries that actually draw the
+ * screen.
+ *
+ * So nothing about the refresh happens on the request path. The page renders
+ * from what is stored, `after()` runs the whole decision once the response has
+ * been sent, and the client picks up the new figures from the poll it is
+ * already making. Nothing is lost except the waiting: the freshness banner
+ * already says how old the numbers are, and a sync that fails cannot be made
+ * to succeed by watching it.
  */
-const MAX_WAIT_MS = 3_000;
 
 /** Deduplicates within one instance; the database handles across them. */
 const store = globalThis as typeof globalThis & { __airthFreshInflight?: Promise<void> };
@@ -71,35 +79,58 @@ async function runRefresh(): Promise<void> {
 }
 
 /**
- * Brings the store up to date if it has fallen behind.
+ * Brings the store up to date if it has fallen behind, after the response.
  *
- * Never throws, and never blocks longer than MAX_WAIT_MS — a stale number
- * beats a spinner, and beats an error page.
+ * Returns nothing and blocks nothing. Every check it makes — including the two
+ * coordination queries that decide whether to sync at all — happens once the
+ * page has already been sent.
+ *
+ * `after()` rather than a bare floating promise, and that distinction is the
+ * whole safety of this change. A serverless function may be frozen the moment
+ * it responds, and syncCommerce deletes a date range before rewriting it: a
+ * sync killed between the delete and the write destroys the day it was meant
+ * to refresh. `after()` is Next's contract that the platform keeps the
+ * function alive until this settles.
  */
-export async function ensureFresh(): Promise<boolean> {
-  if (!getSql()) return false;
+export function scheduleRefresh(): void {
+  if (!getSql()) return;
 
-  // Another request on this instance is already waiting on one.
-  if (store.__airthFreshInflight) {
-    await Promise.race([store.__airthFreshInflight, new Promise((r) => setTimeout(r, MAX_WAIT_MS))]);
-    return true;
+  // after() is only valid inside a request. Today the one caller is a route
+  // handler, but a throw here would take down the page this exists to speed
+  // up — a refresh that does not get scheduled is a far smaller problem than
+  // an Overview that will not load.
+  try {
+    schedule();
+  } catch (error) {
+    console.error("[freshness] could not schedule a refresh:", error);
   }
+}
 
-  if (await isFresh(FRESHNESS_JOB, MAX_AGE_MINUTES)) return false;
+function schedule(): void {
+  after(async () => {
+    try {
+      // Another request on this instance already started one.
+      if (store.__airthFreshInflight) return;
+      if (await isFresh(FRESHNESS_JOB, MAX_AGE_MINUTES)) return;
 
-  // Atomic across instances: only one caller gets true.
-  if (!(await claimSync(FRESHNESS_JOB, MIN_INTERVAL_MINUTES))) return false;
+      // Atomic across instances: only one caller gets true.
+      if (!(await claimSync(FRESHNESS_JOB, MIN_INTERVAL_MINUTES))) return;
 
-  store.__airthFreshInflight = runRefresh()
-    .then(() => releaseSync(FRESHNESS_JOB, true))
-    .catch(async (error) => {
-      console.error("[freshness] refresh failed:", error);
-      await releaseSync(FRESHNESS_JOB, false, error);
-    })
-    .finally(() => {
-      store.__airthFreshInflight = undefined;
-    });
+      store.__airthFreshInflight = runRefresh()
+        .then(() => releaseSync(FRESHNESS_JOB, true))
+        .catch(async (error) => {
+          console.error("[freshness] refresh failed:", error);
+          await releaseSync(FRESHNESS_JOB, false, error);
+        })
+        .finally(() => {
+          store.__airthFreshInflight = undefined;
+        });
 
-  await Promise.race([store.__airthFreshInflight, new Promise((r) => setTimeout(r, MAX_WAIT_MS))]);
-  return true;
+      await store.__airthFreshInflight;
+    } catch (error) {
+      // Nothing here may escape: this runs after the response, so a throw
+      // cannot be reported to anyone and would only mark the invocation failed.
+      console.error("[freshness]", error);
+    }
+  });
 }

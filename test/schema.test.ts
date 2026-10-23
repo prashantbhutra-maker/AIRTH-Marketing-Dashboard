@@ -309,3 +309,55 @@ test(`[${ZONE}] Shiprocket stands in only when Shopify reported nothing`, async 
     { returned: 0, returned_revenue: 0, revenue_source: "shopify" },
   );
 });
+
+test(`[${ZONE}] the live poll's query answers even when nothing is stored yet`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // One query returning the snapshot and the last sync together, because this
+  // is the ten-second poll and a second round trip here is paid six times a
+  // minute forever.
+  //
+  // The shape is the risk. Written the obvious way — selecting from
+  // realtime_snapshot and joining sync_state — it returns no rows at all
+  // before the first snapshot is written, and the live panel would read as
+  // broken on a fresh database rather than as "nothing live yet".
+  const query = `
+    SELECT r.payload, r.captured_at, s.last_success_at
+    FROM (SELECT 1 AS k) one
+    LEFT JOIN realtime_snapshot r ON r.id = 1
+    LEFT JOIN sync_state s ON s.job = 'freshness'
+  `;
+
+  let rows = (await sql().query(query)).rows;
+  assert.equal(rows.length, 1, "must return a row with both tables empty");
+  assert.equal(rows[0].captured_at, null);
+  assert.equal(rows[0].last_success_at, null);
+
+  // A sync has run, but no live snapshot has been captured.
+  await sql().exec(`
+    INSERT INTO sync_state (job, last_success_at) VALUES ('freshness', now())
+    ON CONFLICT (job) DO UPDATE SET last_success_at = now()
+  `);
+  rows = (await sql().query(query)).rows;
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].captured_at, null, "still no snapshot");
+  assert.ok(rows[0].last_success_at, "but the sync time is there");
+
+  // Both present.
+  await sql().exec(`
+    INSERT INTO realtime_snapshot (id, payload, captured_at)
+    VALUES (1, '{"ga4":{"available":true}}'::jsonb, now())
+    ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, captured_at = now()
+  `);
+  rows = (await sql().query(query)).rows;
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0].captured_at);
+  assert.ok(rows[0].last_success_at);
+
+  // And it must never return more than one row, whatever is in sync_state —
+  // the poll reads rows[0] and extra jobs must not multiply it.
+  await sql().exec(`
+    INSERT INTO sync_state (job, last_success_at) VALUES ('news', now()), ('repair-geography:a:b', now())
+    ON CONFLICT (job) DO NOTHING
+  `);
+  assert.equal((await sql().query(query)).rows.length, 1, "other sync jobs must not duplicate the row");
+});

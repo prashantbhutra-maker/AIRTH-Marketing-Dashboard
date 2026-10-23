@@ -71,7 +71,13 @@ type HistoryResponse = {
   error?: string;
 };
 
-type RealtimeResponse = { ok: boolean; realtime?: Realtime; error?: string };
+type RealtimeResponse = {
+  ok: boolean;
+  realtime?: Realtime;
+  /** When the commerce sync last succeeded; see `lastSyncSeen` below. */
+  lastSyncAt?: string | null;
+  error?: string;
+};
 
 /** Sends the browser to the login screen when the session has expired. */
 function redirectIfSignedOut(response: Response): boolean {
@@ -95,6 +101,22 @@ export function useDashboardData(): DashboardData {
   const daysRef = useRef(days);
   daysRef.current = days;
 
+  /**
+   * The sync timestamp this page has already pulled history for.
+   *
+   * The history request used to wait up to three seconds to see whether a sync
+   * would finish, which made the first load of every working day slow and
+   * still gave no guarantee. It now starts the sync and answers immediately
+   * from what is stored — so something has to notice when the sync lands, or
+   * the page would show the figures it loaded with and never move.
+   *
+   * The ten-second poll already runs and now carries this timestamp. When it
+   * changes, there are new figures and history is pulled once. A ref, not
+   * state: it must not itself cause a render, and the poll effect must not
+   * resubscribe when it changes.
+   */
+  const lastSyncSeen = useRef<string | null | undefined>(undefined);
+
   const loadHistory = useCallback(async (requestedDays: number) => {
     try {
       const response = await fetch(`/api/metrics/daily?days=${requestedDays}`, { cache: "no-store" });
@@ -112,6 +134,12 @@ export function useDashboardData(): DashboardData {
         freshness: body.freshness ?? null,
         error: undefined,
       }));
+      // The baseline the poll compares against. Taken from the response that
+      // actually produced these figures, so a sync that finished between this
+      // request and the next poll is still noticed.
+      if (body.freshness?.lastSuccessAt !== undefined) {
+        lastSyncSeen.current = body.freshness?.lastSuccessAt ?? null;
+      }
       setStatus("live");
       setUpdated(new Date());
     } catch (error) {
@@ -137,6 +165,18 @@ export function useDashboardData(): DashboardData {
       setPayload((previous) => ({ ...previous, realtime: body.realtime, error: undefined }));
       setStatus("live");
       setUpdated(new Date());
+
+      // A sync finished since this page last pulled history, so pull it again.
+      //
+      // The first poll only records where things stood; without that guard a
+      // freshly opened page would always refetch once for nothing, which is
+      // the large payload this split was built to avoid.
+      const seen = lastSyncSeen.current;
+      const now = body.lastSyncAt ?? null;
+      lastSyncSeen.current = now;
+      if (seen !== undefined && now !== null && now !== seen) {
+        void loadHistory(daysRef.current);
+      }
     } catch (error) {
       // A realtime blip must not blank the historical view already on screen,
       // so loaded data is kept — but the reason is recorded. Swallowing it
@@ -145,7 +185,7 @@ export function useDashboardData(): DashboardData {
       setStatus("error");
       setPayload((previous) => ({ ...previous, error: previous.error ?? message }));
     }
-  }, []);
+  }, [loadHistory]);
 
   const refresh = useCallback(() => {
     void loadHistory(daysRef.current);
