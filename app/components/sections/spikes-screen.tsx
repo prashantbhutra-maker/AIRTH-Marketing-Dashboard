@@ -44,11 +44,46 @@ export function SpikesScreen({
   const best = rows.reduce<Day | null>((top, row) => (!top || row.revenue > top.revenue ? row : top), null);
   const worst = rows.reduce<Day | null>((low, row) => (!low || row.revenue < low.revenue ? row : low), null);
 
+  // Best and weakest are the same day whenever the range is one day, and the
+  // screen then reports the same figure three times — which is what a
+  // single-day selection did. Below two days they are not worth printing.
+  const spread = rows.length > 1;
+
+  /**
+   * Days ranked by how far they sat from what the model expected, whether or
+   * not they cleared the bar.
+   *
+   * "No unusual days" is the common and correct answer, and on its own it is
+   * also useless: it ends the screen without saying which days were closest to
+   * being interesting. These are explicitly not spikes — the heading says so —
+   * but they are where to look when nothing formally qualifies.
+   */
+  const furthest = spikes
+    .filter((item) => item.spike.date >= from && item.spike.date <= to)
+    .length === 0
+    ? rows
+        .map((row) => {
+          const near = spikes.find((item) => item.spike.date === row.date);
+          return { row, expected: near?.spike.expected ?? null };
+        })
+        .filter((entry): entry is { row: Day; expected: number } => entry.expected !== null)
+        .map((entry) => ({
+          date: entry.row.date,
+          revenue: Number(entry.row.revenue) || 0,
+          expected: entry.expected,
+          gap: (Number(entry.row.revenue) || 0) - entry.expected,
+        }))
+        .sort((a, b) => Math.abs(b.gap) - Math.abs(a.gap))
+        .slice(0, 5)
+    : [];
+
   return <div className="page-stack">
     <div className="metric-grid">
       <Metric label="Revenue" value={money(current.revenue)} change={changeOf(current.revenue, previous.revenue, comparable)} note={`${rows.length} days`} />
-      <Metric label="Best day" value={best ? money(best.revenue) : "—"} note={best ? best.date : "no data"} />
-      <Metric label="Weakest day" value={worst ? money(worst.revenue) : "—"} note={worst ? worst.date : "no data"} />
+      <Metric label="Best day" value={spread && best ? money(best.revenue) : "—"}
+        note={spread && best ? best.date : "needs more than one day"} />
+      <Metric label="Weakest day" value={spread && worst ? money(worst.revenue) : "—"}
+        note={spread && worst ? worst.date : "needs more than one day"} />
       <Metric label="Unusual days" value={String(inRange.length)} note={outside > 0 ? `${outside} more outside this range` : "in this range"} />
     </div>
 
@@ -86,6 +121,27 @@ export function SpikesScreen({
         }
       />
     )}
+
+    {/* When nothing qualifies, say which days came closest rather than ending
+        the screen. These are ordinary days — the point is that they are the
+        ordinary days furthest from expectation, which is where to look when
+        there is nothing else to look at. */}
+    {furthest.length > 0 && <Panel
+      title="Furthest from expectation"
+      subtitle="None of these cleared the bar for unusual — they are simply the days that came closest"
+    >
+      <div className="channel-table">
+        <div className="table-row header"><span>Day</span><span>Revenue</span><span>Expected</span><span>Gap</span></div>
+        {furthest.map((entry) => <div className="table-row" key={entry.date}>
+          <b>{entry.date}</b>
+          <span>{money(entry.revenue)}</span>
+          <span>{money(entry.expected)}</span>
+          <span className={entry.gap >= 0 ? undefined : "negative"}>
+            {entry.gap >= 0 ? "+" : ""}{money(entry.gap)}
+          </span>
+        </div>)}
+      </div>
+    </Panel>}
 
     {!spikesChecked && (
       <Unavailable title="Looking for unusual days" text="Comparing each day against what that weekday normally earns." />

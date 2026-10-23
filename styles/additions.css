@@ -647,3 +647,51 @@
 .spike-diagnosis.urgent strong { color: var(--red); }
 .spike-diagnosis b { display: block; font-size: 13px; margin-bottom: 4px; }
 .spike-diagnosis p { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.55; }
+
+/* ------------------------------------------------------- forecast chart
+ *
+ * The band is the point of this chart, so it is drawn faintly rather than
+ * boldly: a wide band should register as "we do not really know" without
+ * competing with the lines for attention.
+ */
+.forecast-band {
+  fill: var(--blue);
+  opacity: 0.1;
+  stroke: none;
+}
+
+.forecast-actual {
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 0.4;
+  vector-effect: non-scaling-stroke;
+}
+
+/* Dashed, because a projection that looks like a measurement will be read as
+ * one — and this one is explicitly not a promise. */
+.forecast-expected {
+  fill: none;
+  stroke: var(--blue);
+  stroke-width: 0.4;
+  stroke-dasharray: 2 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.forecast-divider {
+  stroke: var(--line);
+  stroke-width: 0.3;
+  stroke-dasharray: 1 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.forecast-festival {
+  fill: var(--amber);
+  stroke: var(--panel);
+  stroke-width: 0.3;
+  vector-effect: non-scaling-stroke;
+}
+
+/* A dashed swatch, so the legend matches the line it describes. */
+.chart-caption .legend-dashed {
+  opacity: 0.55;
+}

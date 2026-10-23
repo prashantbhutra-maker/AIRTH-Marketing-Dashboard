@@ -49,6 +49,14 @@ export async function GET(request: NextRequest) {
     const align = params.get("align") === "calendar" ? "calendar" : "festival";
 
     const outlook = forecast(rows, horizon);
+
+    // The run-up to the projection, so the chart can show where the line has
+    // been. Twice the horizon: enough to judge whether the forecast continues
+    // the trend or departs from it, without compressing it to a sliver.
+    const history = rows.slice(-Math.min(rows.length, horizon * 2)).map((row) => ({
+      date: row.date,
+      revenue: Number(row.revenue) || 0,
+    }));
     const recent = backtest(rows, Math.min(30, horizon));
     const comparison = start && end ? yearOnYear(rows, start, end, years, align) : null;
 
@@ -58,6 +66,7 @@ export async function GET(request: NextRequest) {
         range: { start, end },
         available: rows.length > 0,
         forecast: outlook,
+        history,
         backtest: recent,
         align,
         yearOnYear: comparison,

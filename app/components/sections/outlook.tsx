@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { money } from "@/lib/dashboard/analytics";
 import { Metric, Panel, Unavailable } from "../ui";
+import { ForecastChart } from "../charts";
 
 type ForecastDay = {
   date: string; weekday: number; festival: string | null;
@@ -36,6 +37,7 @@ type Payload = {
     lastYear: number | null; basis: "seasonal" | "trailing" | "none"; horizonDays: number;
   };
   backtest: BacktestDay[];
+  history: Array<{ date: string; revenue: number }>;
   yearOnYear: { current: { start: string; end: string; totals: Totals; coverage: number }; years: YearRow[] } | null;
   annualGrowth: number | null;
 };
@@ -43,7 +45,7 @@ type Payload = {
 const EMPTY: Payload = {
   available: false, align: "festival",
   forecast: { days: [], total: { expected: 0, low: 0, high: 0 }, lastYear: null, basis: "none", horizonDays: 0 },
-  backtest: [], yearOnYear: null, annualGrowth: null,
+  backtest: [], history: [], yearOnYear: null, annualGrowth: null,
 };
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -197,6 +199,12 @@ export function Outlook({ start, end }: { start: string; end: string }) {
       {f.basis === "trailing" && <div className="source-tag"><i />
         No prior year to learn a season from, so these are trailing averages. They cannot know about November.
       </div>}
+
+      {/* Above the table on purpose. Fourteen rows of expected-and-range is a
+          table nobody reads twice; whether the band is wider than the rise it
+          claims is visible in a second and inferable from two columns only
+          with effort. */}
+      <ForecastChart history={data.history} forecast={f.days} />
 
       <div className="channel-table">
         <div className="table-row header">

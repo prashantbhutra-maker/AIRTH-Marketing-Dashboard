@@ -208,3 +208,106 @@ export function Bars({ items }: { items: Array<{ label: string; value: number; s
     </div>
   );
 }
+
+/**
+ * History and projection in one frame, with the uncertainty drawn rather than
+ * tabulated.
+ *
+ * Fourteen rows of expected-and-range is a table nobody reads twice. The shape
+ * is the point: whether the coming fortnight continues the line or departs
+ * from it, and how wide the band is relative to the movement being claimed. A
+ * forecast whose band is wider than its rise is saying very little, and that
+ * should be visible at a glance rather than inferred from two columns.
+ *
+ * Actuals are solid, the projection dashed, and the join between them marked —
+ * so nobody reads a prediction as something that happened.
+ */
+export function ForecastChart({
+  history,
+  forecast,
+}: {
+  history: Array<{ date: string; revenue: number }>;
+  forecast: Array<{ date: string; expected: number; low: number; high: number; festival: string | null }>;
+}) {
+  const [active, setActive] = useState<number | null>(null);
+  const frame = useRef<HTMLDivElement>(null);
+
+  const points = [
+    ...history.map((row) => ({ date: row.date, actual: row.revenue, expected: null as number | null, low: 0, high: 0, festival: null as string | null })),
+    ...forecast.map((row) => ({ date: row.date, actual: null as number | null, expected: row.expected, low: row.low, high: row.high, festival: row.festival })),
+  ];
+
+  const onMove = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      const element = frame.current;
+      if (!element || points.length < 2) return;
+      const box = element.getBoundingClientRect();
+      const svgX = ((event.clientX - box.left) / box.width) * 100;
+      const ratio = (svgX - LEFT) / WIDTH;
+      setActive(Math.max(0, Math.min(points.length - 1, Math.round(ratio * (points.length - 1)))));
+    },
+    [points.length],
+  );
+
+  if (points.length < 2) return <div className="chart-empty">Not enough history to project from</div>;
+
+  // The band is part of the vertical extent: scaling to the lines alone would
+  // clip the uncertainty, which is the one thing this chart exists to show.
+  const values = points.flatMap((p) => [p.actual, p.expected, p.high || null].filter((v): v is number => v !== null));
+  const max = Math.max(...values, 1);
+  const x = (index: number) => LEFT + (index / (points.length - 1)) * WIDTH;
+  const y = (value: number) => TOP + HEIGHT - (value / (max * 1.1)) * HEIGHT;
+
+  const firstForecast = history.length;
+  const path = (pick: (p: (typeof points)[number]) => number | null) => {
+    const segments: string[] = [];
+    let open = false;
+    points.forEach((point, index) => {
+      const value = pick(point);
+      if (value === null) { open = false; return; }
+      segments.push(`${open ? "L" : "M"}${x(index).toFixed(2)} ${y(value).toFixed(2)}`);
+      open = true;
+    });
+    return segments.join(" ");
+  };
+
+  // The band, drawn as one closed shape: along the highs, back along the lows.
+  const bandTop = forecast.map((row, index) => `${x(firstForecast + index).toFixed(2)} ${y(row.high).toFixed(2)}`);
+  const bandBottom = [...forecast].reverse().map((row, index) =>
+    `${x(points.length - 1 - index).toFixed(2)} ${y(row.low).toFixed(2)}`);
+  const band = bandTop.length ? `M${bandTop.join(" L")} L${bandBottom.join(" L")} Z` : "";
+
+  const reading = active === null ? null : points[active];
+
+  return <div className="line-chart">
+    <div className="chart-caption">
+      <span><i style={{ background: "#ededed" }} />Actual</span>
+      <span><i className="legend-dashed" style={{ background: "#52a8ff" }} />Projected</span>
+      {reading ? <em className="chart-hint reading">
+        {dayLabel(reading.date)}
+        {reading.actual !== null
+          ? ` · actual ${money(reading.actual)}`
+          : ` · expected ${money(reading.expected ?? 0)} (${money(reading.low)} – ${money(reading.high)})`}
+        {reading.festival ? ` · ${reading.festival}` : ""}
+      </em> : <em className="chart-hint">
+        Hover to read a day. Solid is what happened; dashed is projected, with its ordinary range shaded.
+      </em>}
+    </div>
+    <div className="chart-frame" ref={frame} onMouseMove={onMove} onMouseLeave={() => setActive(null)}>
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none">
+        {band && <path d={band} className="forecast-band" />}
+      {/* Where measurement ends and projection begins. */}
+        {forecast.length > 0 && history.length > 0 && (
+        <line x1={x(firstForecast - 0.5)} y1={TOP} x2={x(firstForecast - 0.5)} y2={TOP + HEIGHT} className="forecast-divider" />
+      )}
+        <path d={path((p) => p.actual)} className="forecast-actual" />
+        <path d={path((p) => p.expected)} className="forecast-expected" />
+      {/* A festival is usually the reason a projected day is high. */}
+        {forecast.map((row, index) => row.festival ? (
+        <circle key={row.date} cx={x(firstForecast + index)} cy={y(row.expected)} r="0.9" className="forecast-festival" />
+      ) : null)}
+        {active !== null && <line x1={x(active)} y1={TOP} x2={x(active)} y2={TOP + HEIGHT} className="chart-guide" />}
+      </svg>
+    </div>
+  </div>;
+}
