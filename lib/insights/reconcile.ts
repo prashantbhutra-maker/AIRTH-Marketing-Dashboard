@@ -97,6 +97,106 @@ export type Reconciliation = {
 
 const round = (value: number) => Math.round(value * 100) / 100;
 
+/**
+ * Every month's two screens, side by side, from the store alone.
+ *
+ * The Overview reads commerce_daily and Order Geography reads order_geo_daily.
+ * Both are written by the same sync from the same orders, so they are supposed
+ * to agree by construction. Where they do not, one of them was written by a
+ * version of the code the other no longer matches.
+ *
+ * No Shopify call and no range limit: this is a survey, and its job is to say
+ * which months deserve a fetch rather than to fetch them all.
+ */
+export async function monthlyScreenAudit(): Promise<Array<{
+  month: string;
+  ledgerOrders: number; ledgerRevenue: number;
+  geoOrders: number; geoRevenue: number;
+  orderGap: number; revenueGap: number;
+  daysAffected: number; daysInMonth: number;
+}>> {
+  const sql = getSql();
+  if (!sql) throw new Error("No database is configured.");
+
+  const rows = await sql`
+    WITH ledger AS (
+      SELECT date, SUM(orders)::int AS orders, SUM(revenue)::float AS revenue
+      FROM commerce_daily_counted WHERE source = 'shopify' AND counted GROUP BY date
+    ), geography AS (
+      SELECT date, SUM(orders)::int AS orders, SUM(revenue)::float AS revenue
+      FROM order_geo_daily_counted WHERE source = 'shopify' AND counted GROUP BY date
+    ), joined AS (
+      -- FULL JOIN: a date in one table and not the other is the loudest
+      -- disagreement there is, and an inner join would hide it entirely.
+      SELECT COALESCE(l.date, g.date) AS date,
+             COALESCE(l.orders, 0) AS l_orders, COALESCE(l.revenue, 0) AS l_revenue,
+             COALESCE(g.orders, 0) AS g_orders, COALESCE(g.revenue, 0) AS g_revenue
+      FROM ledger l FULL JOIN geography g ON g.date = l.date
+    )
+    SELECT to_char(date, 'YYYY-MM') AS month,
+           SUM(l_orders)::int AS l_orders, SUM(l_revenue)::float AS l_revenue,
+           SUM(g_orders)::int AS g_orders, SUM(g_revenue)::float AS g_revenue,
+           COUNT(*) FILTER (WHERE g_orders <> l_orders OR abs(g_revenue - l_revenue) > 1)::int AS affected,
+           COUNT(*)::int AS days
+    FROM joined GROUP BY 1 ORDER BY 1
+  `;
+
+  return rows.map((row) => ({
+    month: String(row.month),
+    ledgerOrders: Number(row.l_orders) || 0, ledgerRevenue: round(Number(row.l_revenue) || 0),
+    geoOrders: Number(row.g_orders) || 0, geoRevenue: round(Number(row.g_revenue) || 0),
+    orderGap: (Number(row.g_orders) || 0) - (Number(row.l_orders) || 0),
+    revenueGap: round((Number(row.g_revenue) || 0) - (Number(row.l_revenue) || 0)),
+    daysAffected: Number(row.affected) || 0, daysInMonth: Number(row.days) || 0,
+  }));
+}
+
+/**
+ * The same dates broken out by channel in both tables.
+ *
+ * The instrument for telling the two failure shapes apart. Extra orders in
+ * geography with matching revenue per order means rows that should have
+ * replaced each other sitting side by side — a key that changed under them.
+ * Matching orders with higher revenue means the two tables disagree about what
+ * revenue *is*, which is the gross-against-net refund difference.
+ *
+ * Guessing between those two from totals alone is how a wrong fix gets built.
+ */
+export async function channelBreakdown(start: string, end: string): Promise<Array<{
+  date: string; channel: string;
+  ledgerOrders: number; ledgerRevenue: number;
+  geoOrders: number; geoRevenue: number;
+}>> {
+  const sql = getSql();
+  if (!sql) throw new Error("No database is configured.");
+
+  const rows = await sql`
+    WITH ledger AS (
+      SELECT date, channel, SUM(orders)::int AS orders, SUM(revenue)::float AS revenue
+      FROM commerce_daily
+      WHERE source = 'shopify' AND date BETWEEN ${start}::date AND ${end}::date
+      GROUP BY date, channel
+    ), geography AS (
+      SELECT date, channel, SUM(orders)::int AS orders, SUM(revenue)::float AS revenue
+      FROM order_geo_daily
+      WHERE source = 'shopify' AND date BETWEEN ${start}::date AND ${end}::date
+      GROUP BY date, channel
+    )
+    SELECT to_char(COALESCE(l.date, g.date), 'YYYY-MM-DD') AS day,
+           COALESCE(l.channel, g.channel) AS channel,
+           COALESCE(l.orders, 0) AS l_orders, COALESCE(l.revenue, 0) AS l_revenue,
+           COALESCE(g.orders, 0) AS g_orders, COALESCE(g.revenue, 0) AS g_revenue
+    FROM ledger l FULL JOIN geography g ON g.date = l.date AND g.channel = l.channel
+    ORDER BY 1, 2
+  `;
+
+  return rows.map((row) => ({
+    date: String(row.day), channel: String(row.channel ?? ""),
+    ledgerOrders: Number(row.l_orders) || 0, ledgerRevenue: round(Number(row.l_revenue) || 0),
+    geoOrders: Number(row.g_orders) || 0, geoRevenue: round(Number(row.g_revenue) || 0),
+  }));
+}
+
 export type CoverageMonth = {
   month: string;
   /** Dates whose rows pre-date the channel column, so the allowlist cannot reach them. */

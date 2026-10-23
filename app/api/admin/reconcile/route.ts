@@ -9,7 +9,9 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
-import { reconcile, compareScreens, channelCoverage } from "@/lib/insights/reconcile";
+import {
+  reconcile, compareScreens, channelCoverage, monthlyScreenAudit, channelBreakdown,
+} from "@/lib/insights/reconcile";
 import { isValidDate, daysBetween } from "@/lib/dashboard/range";
 
 export const dynamic = "force-dynamic";
@@ -34,6 +36,15 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    // Every month's two screens, from the store alone. No range limit: a survey
+    // whose job is to say which months deserve a fetch.
+    if (request.nextUrl.searchParams.get("audit") === "1") {
+      return NextResponse.json(
+        { ok: true, readOnly: true, audit: await monthlyScreenAudit() },
+        { headers: { "Cache-Control": "private, no-store" } },
+      );
+    }
+
     const start = String(request.nextUrl.searchParams.get("start") ?? "");
     const end = String(request.nextUrl.searchParams.get("end") ?? "");
     if (!isValidDate(start) || !isValidDate(end)) {
@@ -53,6 +64,15 @@ export async function GET(request: NextRequest) {
     // `screens` costs one query and no Shopify call, so it rides along: it
     // answers T-21's question (do two screens agree) while the body of the
     // report answers T-06's (does the store match Shopify).
+    // The channel-level view of both tables, for telling the failure shapes
+    // apart. Costs one more query and no fetch, so it rides along.
+    if (request.nextUrl.searchParams.get("breakdown") === "1") {
+      return NextResponse.json(
+        { ok: true, readOnly: true, breakdown: await channelBreakdown(start, end) },
+        { headers: { "Cache-Control": "private, no-store" } },
+      );
+    }
+
     const [report, screens] = await Promise.all([
       reconcile(start, end),
       compareScreens(start, end),
