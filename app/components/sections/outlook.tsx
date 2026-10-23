@@ -94,35 +94,35 @@ export function Outlook({ start, end }: { start: string; end: string }) {
         lives in its own panel below and is labelled as range-independent —
         tiles that never move while the date bar changes read as broken. */}
     <div className="metric-grid">
-      <Metric label="Selected period" value={yoy ? money(yoy.current.totals.revenue) : "—"}
+      <Metric label="Sales in this period" value={yoy ? money(yoy.current.totals.revenue) : "—"}
         note={yoy ? `${n(yoy.current.totals.orders)} orders · ${day(yoy.current.start)} – ${day(yoy.current.end)}` : ""} />
-      <Metric label={firstYear ? `vs ${firstYear.yearsBack} year back` : "vs last year"}
+      <Metric label={firstYear ? `Up or down vs ${firstYear.yearsBack} year${firstYear.yearsBack === 1 ? "" : "s"} ago` : "Compared with last year"}
         value={firstYear ? pct(firstYear.change!.revenue) : "—"}
-        note={firstYear ? `${money(firstYear.totals.revenue)} then · ${firstYear.alignment === "festival" ? "festival-aligned" : "same dates"}` : "no comparable prior year"} />
-      <Metric label="Orders change" value={firstYear ? pct(firstYear.change!.orders) : "—"}
-        note={firstYear ? `${n(firstYear.totals.orders)} then` : ""} />
-      <Metric label="Annual growth" value={data.annualGrowth === null ? "—" : pct(data.annualGrowth)}
-        note={data.annualGrowth === null ? "needs a comparable prior year" : "compounded over the span compared"} />
+        note={firstYear ? `${money(firstYear.totals.revenue)} back then · ${firstYear.alignment === "festival" ? "matched to the same festival" : "same dates on the calendar"}` : "we don\u2019t have enough of last year to compare"} />
+      <Metric label="Orders, up or down" value={firstYear ? pct(firstYear.change!.orders) : "—"}
+        note={firstYear ? `${n(firstYear.totals.orders)} orders back then` : ""} />
+      <Metric label="Growth per year" value={data.annualGrowth === null ? "—" : pct(data.annualGrowth)}
+        note={data.annualGrowth === null ? "needs a full earlier year to work this out" : "average yearly growth over the period compared"} />
     </div>
 
-    {yoy && <Panel title="This period, in other years"
-      subtitle={`${day(yoy.current.start)} – ${day(yoy.current.end)}${yoy.current.totals.daysWithData === 1 ? " — a single day, so read it as an anecdote" : ""}`}>
+    {yoy && <Panel title="The same dates in earlier years"
+      subtitle={`${day(yoy.current.start)} – ${day(yoy.current.end)}${yoy.current.totals.daysWithData === 1 ? " — one day only, so treat it as a story rather than a trend" : ""}`}>
       <div className="geo-toolbar">
-        <span>Align by</span>
+        <span>Match earlier years by</span>
         <button className={align === "festival" ? "active" : ""} onClick={() => setAlign("festival")}>Festival</button>
-        <button className={align === "calendar" ? "active" : ""} onClick={() => setAlign("calendar")}>Calendar date</button>
+        <button className={align === "calendar" ? "active" : ""} onClick={() => setAlign("calendar")}>Same date</button>
       </div>
       <div className="geo-toolbar">
-        <span>Compare with</span>
+        <span>Show me</span>
         {YEAR_CHOICES.map((v) => <button key={v} className={years.includes(v) ? "active" : ""}
           onClick={() => setYears((c) => c.includes(v) ? (c.length > 1 ? c.filter((y) => y !== v) : c) : [...c, v].sort((a, b) => a - b))}>
-          {v} year{v === 1 ? "" : "s"} back
+          {v} year{v === 1 ? "" : "s"} ago
         </button>)}
       </div>
 
       <div className="channel-table">
         <div className="table-row header">
-          <span>Period</span><span>Festivals</span><span>Revenue</span><span>Orders</span><span>Sessions</span><span>Coverage</span>
+          <span>Dates</span><span>Festivals then</span><span>Sales</span><span>Orders</span><span>Visits</span><span>Days we have</span>
         </div>
         <div className="table-row">
           <b>{day(yoy.current.start)} – {day(yoy.current.end)}</b>
@@ -133,7 +133,7 @@ export function Outlook({ start, end }: { start: string; end: string }) {
           <span>{Math.round(yoy.current.coverage * 100)}%</span>
         </div>
         {yoy.years.map((y) => <div className="table-row" key={y.yearsBack}>
-          <b>{day(y.start)} – {day(y.end)}<small> {y.yearsBack}y back</small></b>
+          <b>{day(y.start)} – {day(y.end)}<small> {y.yearsBack} year{y.yearsBack === 1 ? "" : "s"} ago</small></b>
           <span>{y.priorFestivals.join(", ") || "—"}</span>
           <span>{money(y.totals.revenue)}{y.comparable && <small> {pct(y.change!.revenue)}</small>}</span>
           <span>{n(y.totals.orders)}{y.comparable && <small> {pct(y.change!.orders)}</small>}</span>
@@ -146,26 +146,28 @@ export function Outlook({ start, end }: { start: string; end: string }) {
       {yoy.years.some((y) => y.alignment === "festival" && y.festival) && <div className="source-tag"><i />
         {yoy.years.filter((y) => y.festival).map((y) =>
           `${y.yearsBack}y back moved ${Math.abs(y.festival!.shiftDays)} days to meet ${y.festival!.name}`).join("; ")}
-        {" "}— Hindu festivals follow a lunar calendar and drift about eleven days a year, so the same
-        calendar date in two years is rarely the same kind of day.
+        {" "}— Indian festivals move by about eleven days each year, so the same date in two years is
+        rarely the same kind of day. Comparing last Diwali with an ordinary Wednesday this year would
+        make a normal week look like a collapse.
       </div>}
 
       {yoy.years.some((y) => !y.comparable) && <div className="source-tag"><i />
-        A year showing no percentages is one the data does not cover well enough. Comparing a partial
-        period against a whole one reports a collapse that did not happen.
+        A year with no percentage beside it is one we don’t have enough days for. Comparing ten days
+        of last November against a full thirty of this one would show a two-thirds drop that never
+        happened, so we show nothing instead of something wrong.
       </div>}
 
       {yoy.current.totals.daysWithData === 1 && <p className="muted">
-        One day against one day is an anecdote, not a trend: a single weekday difference or one
-        bulk order moves it entirely. Pick a week or a month to compare something stable.
+        One day against one day doesn’t tell you much — a different day of the week, or one large
+        order, changes it completely. Pick a week or a month for something you can rely on.
       </p>}
     </Panel>}
 
-    {recent.length > 0 && <Panel title="How the last days actually went"
-      subtitle="Each day scored against what the model expected of it, using only what was known before that day">
+    {recent.length > 0 && <Panel title="How recent days turned out"
+      subtitle="Each day compared with what we would have expected, using only what we knew before that day">
       <div className="channel-table">
         <div className="table-row header">
-          <span>Day</span><span>Festival</span><span>Actual</span><span>Expected</span><span>Gap</span><span>Reading</span>
+          <span>Day</span><span>Festival</span><span>What happened</span><span>What we expected</span><span>Difference</span><span>Verdict</span>
         </div>
         {[...recent].reverse().map((d) => <div className="table-row" key={d.date}>
           <b>{WEEKDAYS[d.weekday]} {day(d.date)}</b>
@@ -177,27 +179,29 @@ export function Outlook({ start, end }: { start: string; end: string }) {
         </div>)}
       </div>
       <p className="muted">
-        A day is only called above or below when it falls outside the ordinary range. Within the band
-        it is &ldquo;as expected&rdquo;, because the band exists so that normal variation is not reported as news.
+        A day is only called above or below when it lands outside the normal range. Anything inside
+        that range is &ldquo;as expected&rdquo; — sales move around a bit every day, and calling that news
+        would mean crying wolf constantly.
       </p>
     </Panel>}
 
     <Panel title={`What the next ${f.horizonDays} days should bring`}
-      subtitle="Projected from the latest data — this panel does not change with the date range above">
+      subtitle="Based on the most recent data — this part does not change when you change the dates above">
       <div className="geo-toolbar">
-        <span>Horizon</span>
+        <span>Look ahead</span>
         {HORIZONS.map((v) => <button key={v} className={horizon === v ? "active" : ""} onClick={() => setHorizon(v)}>{v} days</button>)}
       </div>
 
       <div className="live-today">
-        <span>Expected<b>{money(f.total.expected)}</b></span>
-        <span>Ordinary range<b>{money(f.total.low)} – {money(f.total.high)}</b></span>
-        <span>Same stretch last year<b>{f.lastYear === null ? "—" : money(f.lastYear)}</b></span>
-        <span>Basis<b>{f.basis === "seasonal" ? "Seasonal" : f.basis === "trailing" ? "Trailing" : "None"}</b></span>
+        <span>We expect<b>{money(f.total.expected)}</b></span>
+        <span>Normal range<b>{money(f.total.low)} – {money(f.total.high)}</b></span>
+        <span>Same days last year<b>{f.lastYear === null ? "—" : money(f.lastYear)}</b></span>
+        <span>Based on<b>{f.basis === "seasonal" ? "Last year\u2019s pattern" : f.basis === "trailing" ? "Recent weeks only" : "Nothing yet"}</b></span>
       </div>
 
       {f.basis === "trailing" && <div className="source-tag"><i />
-        No prior year to learn a season from, so these are trailing averages. They cannot know about November.
+        We don’t have last year to learn the seasonal pattern from, so these are just recent averages.
+        They have no way of knowing November is your busiest month.
       </div>}
 
       {/* Above the table on purpose. Fourteen rows of expected-and-range is a
@@ -208,23 +212,24 @@ export function Outlook({ start, end }: { start: string; end: string }) {
 
       <div className="channel-table">
         <div className="table-row header">
-          <span>Day</span><span>Festival</span><span>Expected</span><span>Ordinary range</span><span>Season</span><span>Backed by</span>
+          <span>Day</span><span>Festival</span><span>We expect</span><span>Normal range</span><span>Busier than usual?</span><span>Based on</span>
         </div>
         {f.days.map((d) => <div className="table-row" key={d.date}>
           <b>{WEEKDAYS[d.weekday]} {day(d.date)}</b>
           <span>{d.festival ?? "—"}</span>
           <span>{money(d.expected)}</span>
           <span>{money(d.low)} – {money(d.high)}</span>
-          <span>{d.seasonFactor === 1 ? "—" : `${d.seasonFactor.toFixed(2)}×`}</span>
-          <span>{d.observations ? `${d.observations} days` : "—"}</span>
+          <span>{d.seasonFactor === 1 ? "—" : `${d.seasonFactor.toFixed(1)}× a normal day`}</span>
+          <span>{d.observations ? `${d.observations} similar days last year` : "—"}</span>
         </div>)}
       </div>
 
       <p className="muted">
-        This knows the trailing level, the time of year, the weekday, and how this year compares with
-        last. It knows nothing about a campaign starting on Thursday or a price change, and will be
-        wrong whenever those happen — which is the use of it. A forecast earns its place because
-        departures from it are informative, not because it is right.
+        This is worked out from how you have been trading lately, what time of year it is, which day
+        of the week it falls on, and how this year compares with last. It knows nothing about a
+        campaign you start on Thursday or a price change — so it will be wrong whenever those happen.
+        That is the useful part: when a day lands well outside this, something real caused it, and
+        that is worth finding.
       </p>
     </Panel>
   </div>;

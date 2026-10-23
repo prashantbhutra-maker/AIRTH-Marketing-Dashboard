@@ -90,13 +90,13 @@ export function diagnoseCheckout(
       ...base,
       kind: "checkout-breakage",
       operational: true,
-      headline: "Checkout stopped converting — demand did not move",
+      headline: "People tried to buy and could not — this looks like a fault",
       detail:
-        `${day.carts.toLocaleString("en-IN")} carts opened against ${baseline.carts.toLocaleString("en-IN")} ` +
-        `on the baseline day, so the same number of people tried to buy. ` +
-        `Completion fell from ${rate(completionBase)} to ${rate(completionDay)} (${pct(completionRatio - 1)}). ` +
-        `That is a payment, delivery-check or checkout fault, not a marketing one — ` +
-        `the people arrived and could not finish.`,
+        `${day.carts.toLocaleString("en-IN")} people started checkout, against ` +
+        `${baseline.carts.toLocaleString("en-IN")} on the comparison day — so just as many wanted to buy. ` +
+        `But only ${rate(completionDay)} of them finished, against ${rate(completionBase)} normally. ` +
+        `Demand was fine; something stopped them paying. Check the payment gateway, the pincode or ` +
+        `delivery check, and the checkout itself before looking at any campaign.`,
     };
   }
 
@@ -105,12 +105,12 @@ export function diagnoseCheckout(
       ...base,
       kind: "demand-drop",
       operational: false,
-      headline: "Fewer people reached checkout — the checkout itself is fine",
+      headline: "Fewer people came to buy — checkout itself is working",
       detail:
-        `Carts fell ${pct(cartRatio - 1)}, from ${baseline.carts.toLocaleString("en-IN")} to ` +
-        `${day.carts.toLocaleString("en-IN")}, while completion held near ${rate(completionBase)}. ` +
-        `Everyone who started still finished at the usual rate, so this is upstream: ` +
-        `traffic, targeting or spend, not the funnel.`,
+        `${pct(cartRatio - 1)} fewer people started checkout — ${baseline.carts.toLocaleString("en-IN")} ` +
+        `down to ${day.carts.toLocaleString("en-IN")} — but those who did still bought at the usual ` +
+        `${rate(completionBase)}. Nothing is broken on the site. Fewer people arrived in the first ` +
+        `place, so look at traffic, targeting or ad spend.`,
     };
   }
 
@@ -119,12 +119,12 @@ export function diagnoseCheckout(
       ...base,
       kind: "demand-surge",
       operational: false,
-      headline: "More people reached checkout, converting at the usual rate",
+      headline: "More people came to buy, and bought at the usual rate",
       detail:
-        `Carts rose ${pct(cartRatio - 1)}, from ${baseline.carts.toLocaleString("en-IN")} to ` +
-        `${day.carts.toLocaleString("en-IN")}, with completion steady near ${rate(completionBase)}. ` +
-        `The funnel behaved normally and simply had more to work with — ` +
-        `whatever caused this happened before the checkout.`,
+        `${pct(cartRatio - 1)} more people started checkout — ${baseline.carts.toLocaleString("en-IN")} ` +
+        `up to ${day.carts.toLocaleString("en-IN")} — and they bought at the usual ${rate(completionBase)}. ` +
+        `The site behaved normally and simply had more people to serve. Whatever caused this happened ` +
+        `before anyone reached the checkout: an ad, a mention, or the weather.`,
     };
   }
 
@@ -133,12 +133,12 @@ export function diagnoseCheckout(
       ...base,
       kind: "conversion-gain",
       operational: false,
-      headline: "The same traffic converted far better",
+      headline: "The same number of people, but far more of them bought",
       detail:
-        `Carts were flat at ${day.carts.toLocaleString("en-IN")}, but completion rose from ` +
-        `${rate(completionBase)} to ${rate(completionDay)} (${pct(completionRatio - 1)}). ` +
-        `Worth finding out what changed at checkout — an offer, a payment method, a fixed bug — ` +
-        `because unlike traffic it costs nothing to keep.`,
+        `About the same number started checkout (${day.carts.toLocaleString("en-IN")}), but ` +
+        `${rate(completionDay)} of them finished against ${rate(completionBase)} normally. ` +
+        `Worth finding out what changed — an offer, a new payment option, a bug someone fixed — ` +
+        `because unlike buying more traffic, keeping this costs nothing.`,
     };
   }
 
@@ -146,9 +146,10 @@ export function diagnoseCheckout(
     ...base,
     kind: "mixed",
     operational: false,
-    headline: "Both intent and completion moved",
+    headline: "Both the number of buyers and the share who bought moved",
     detail:
-      `Carts ${pct(cartRatio - 1)} and completion ${completionRatio === null ? "unavailable" : pct(completionRatio - 1)}. ` +
-      `No single explanation accounts for this on its own.`,
+      `People starting checkout: ${pct(cartRatio - 1)}. Share of them who finished: ` +
+      `${completionRatio === null ? "not available" : pct(completionRatio - 1)}. ` +
+      `No single explanation covers both.`,
   };
 }

@@ -93,10 +93,10 @@ export function assessSpendMove(
     return {
       ...base,
       verdict: "earned",
-      headline: "Revenue rose on flat spend",
+      headline: "Sales rose without spending more",
       detail:
-        `${money(revenueDelta)} more revenue with spend unchanged at ${money(spend)} (${pct(spendRatio)}). ` +
-        `Nothing was bought here — whatever produced it is worth identifying, because it is free to repeat.`,
+        `${money(revenueDelta)} more in sales, with ad spend unchanged at ${money(spend)}. ` +
+        `You did not buy this day — so whatever caused it is worth finding, because repeating it costs nothing.`,
     };
   }
 
@@ -104,11 +104,11 @@ export function assessSpendMove(
     return {
       ...base,
       verdict: "cut-and-grew",
-      headline: "Revenue rose while spend fell",
+      headline: "Sales rose even though you spent less",
       detail:
-        `${money(revenueDelta)} more revenue on ${money(Math.abs(spendDelta))} less spend (${pct(spendRatio)}). ` +
-        `Either demand moved on its own or the spend that was cut was not working. ` +
-        `Both are worth knowing, and they call for opposite responses.`,
+        `${money(revenueDelta)} more in sales while spending ${money(Math.abs(spendDelta))} less. ` +
+        `Either demand rose on its own, or the ads you cut were not doing anything. Those call for ` +
+        `opposite decisions, so it is worth finding out which.`,
     };
   }
 
@@ -118,17 +118,15 @@ export function assessSpendMove(
       ...base,
       verdict: strong ? "bought-well" : "bought",
       headline: strong
-        ? `The extra spend returned ${incrementalRoas.toFixed(1)}x`
-        : `The extra spend returned only ${incrementalRoas.toFixed(1)}x`,
+        ? `Every extra ₹1 of ads brought back ₹${incrementalRoas.toFixed(1)}`
+        : `Every extra ₹1 of ads brought back only ₹${incrementalRoas.toFixed(1)}`,
       detail:
-        `${money(spendDelta)} of additional spend accompanied ${money(revenueDelta)} of additional revenue. ` +
+        `You spent ${money(spendDelta)} more and took ${money(revenueDelta)} more. ` +
         (strong
-          ? `The marginal rupee earned ${incrementalRoas.toFixed(1)}x, and ` +
-            `${Math.round((earnedShare ?? 0) * 100)}% of the rise is above what the extra spend cost. ` +
-            `This is a day worth repeating deliberately.`
-          : `The marginal rupee earned ${incrementalRoas.toFixed(1)}x. The day looks good in total while ` +
-            `the increment barely paid for itself — before calling this a win, check whether the same ` +
-            `money would do better somewhere else.`),
+          ? `${Math.round((earnedShare ?? 0) * 100)}% of the extra sales is profit above what the ads cost, ` +
+            `so this is a day worth repeating on purpose.`
+          : `The day looks good overall, but the extra spending barely paid for itself. Before treating ` +
+            `this as a win, ask whether that money would have done better somewhere else.`),
     };
   }
 
@@ -136,20 +134,20 @@ export function assessSpendMove(
     return {
       ...base,
       verdict: "spent-without-return",
-      headline: "Spend rose and revenue did not",
+      headline: "You spent more and sales did not follow",
       detail:
-        `${money(spendDelta)} more spend against ${money(revenueDelta)} of revenue movement. ` +
-        `Whatever the extra budget bought, it did not arrive as sales on this day — ` +
-        `worth separating a genuine failure from a lag before reacting.`,
+        `${money(spendDelta)} more spent, and sales moved by ${money(revenueDelta)}. ` +
+        `Whatever that budget bought did not turn into sales on this day. It may still arrive later, ` +
+        `so check the next few days before cutting anything.`,
     };
   }
 
   return {
     ...base,
     verdict: "unclear",
-    headline: "Spend and revenue moved together without a clean reading",
+    headline: "Spending and sales both moved, with no clear story",
     detail:
-      `Revenue ${money(revenueDelta)} against spend ${money(spendDelta)}. ` +
-      `No single description fits this combination.`,
+      `Sales moved ${money(revenueDelta)} and spending moved ${money(spendDelta)}. ` +
+      `No single explanation fits both.`,
   };
 }

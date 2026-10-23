@@ -288,11 +288,11 @@ function decomposeMechanics(day: Day, baseline: Day): Factor[] | null {
   if (!Number.isFinite(logTotal) || logTotal === 0) return null;
 
   const parts = [
-    { kind: "volume" as const, label: "Traffic", ratio: sessions1 / sessions0,
-      detail: `${sessions0.toLocaleString("en-IN")} to ${sessions1.toLocaleString("en-IN")} sessions` },
-    { kind: "conversion" as const, label: "Conversion rate", ratio: cvr1 / cvr0,
+    { kind: "volume" as const, label: "Visitors", ratio: sessions1 / sessions0,
+      detail: `${sessions0.toLocaleString("en-IN")} visits became ${sessions1.toLocaleString("en-IN")}` },
+    { kind: "conversion" as const, label: "Share of visitors who bought", ratio: cvr1 / cvr0,
       detail: `${(cvr0 * 100).toFixed(2)}% to ${(cvr1 * 100).toFixed(2)}%` },
-    { kind: "basket" as const, label: "Average order value", ratio: aov1 / aov0,
+    { kind: "basket" as const, label: "Average order size", ratio: aov1 / aov0,
       detail: `${money(aov0)} to ${money(aov1)}` },
   ];
 
@@ -374,10 +374,10 @@ export function explainSpike(spike: Spike, context: ExplainContext): SpikeExplan
   } else {
     factors.push({
       kind: "volume",
-      label: "Traffic and conversion split unavailable",
+      label: "Cannot tell visitors from conversion",
       detail:
-        "GA4 sessions are missing for one of these days, so the movement cannot be split " +
-        "between more visitors and better conversion.",
+        "Website visit numbers are missing for one of these days, so we cannot tell whether " +
+        "this came from more people arriving or more of them buying.",
       contribution: null,
       share: null,
       actionable: false,
@@ -410,8 +410,8 @@ export function explainSpike(spike: Spike, context: ExplainContext): SpikeExplan
       kind: "calendar",
       label: dayIsWeekend ? "Weekend versus weekday" : "Weekday versus weekend",
       detail:
-        `${WEEKDAYS[spike.weekday]} compared against ${WEEKDAYS[baselineWeekday]}. ` +
-        "Part of this gap is the normal weekly pattern, not something that changed.",
+        `This was a ${WEEKDAYS[spike.weekday]} compared against a ${WEEKDAYS[baselineWeekday]}. ` +
+        "Some of the difference is just the normal weekly rhythm, not anything that changed.",
       contribution: null,
       share: null,
       actionable: false,
@@ -441,16 +441,16 @@ export function explainSpike(spike: Spike, context: ExplainContext): SpikeExplan
     factors.push({
       kind: "season",
       label: seasonUp
-        ? `This time of year normally adds ${money(Math.abs(spike.seasonalLift))}`
-        : `This time of year is normally ${money(Math.abs(spike.seasonalLift))} quieter`,
+        ? `This time of year usually adds about ${money(Math.abs(spike.seasonalLift))}`
+        : `This time of year is usually about ${money(Math.abs(spike.seasonalLift))} quieter`,
       detail:
-        `Against a recent run rate of ${money(level)} a day, the calendar alone predicted ` +
-        `${money(spike.expected)}. The day brought ${money(spike.revenue)}, leaving ` +
-        `${money(Math.abs(spike.delta))} ${spike.delta >= 0 ? "above" : "below"} what the season explains. ` +
+        `You have been doing about ${money(level)} a day lately. On the time of year alone we would ` +
+        `have expected ${money(spike.expected)}. The day actually brought ${money(spike.revenue)} — ` +
+        `${money(Math.abs(spike.delta))} ${spike.delta >= 0 ? "more" : "less"} than the season on its own explains. ` +
         (spike.seasonFactor && spike.seasonFactor > 1.15
-          ? "Demand for air purifiers is seasonal, so a rise here is expected rather than earned — " +
-            "the part worth acting on is what is left after it."
-          : "The season is not doing much work here, so most of this movement is genuinely yours."),
+          ? "Air purifiers sell on the season, so a rise at this time of year is expected rather " +
+            "than earned. The part worth acting on is whatever is left over."
+          : "The time of year is not doing much here, so most of this is genuinely down to you."),
       contribution: null,
       share: null,
       actionable: false,

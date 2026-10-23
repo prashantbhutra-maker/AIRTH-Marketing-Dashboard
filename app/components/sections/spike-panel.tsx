@@ -44,8 +44,8 @@ function Comparisons({ season, trend }: { season: SpikeComparisonView | null; tr
   );
 
   return <div className="spike-comparisons">
-    {row("Against this time last year", "no prior year for this date yet", season)}
-    {row("Against the last two months", "fewer than four comparable days", trend)}
+    {row("Compared with the same time last year", "we don\u2019t have last year for this date yet", season)}
+    {row("Compared with the last two months", "fewer than four similar days to compare against", trend)}
   </div>;
 }
 
@@ -64,18 +64,18 @@ function SeasonSplit({ split }: { split: NonNullable<SpikeExplanationView["seaso
   const beat = split.beyondSeason >= 0;
 
   return <div className="season-split">
-    <p className="season-split-label">Season versus performance</p>
+    <p className="season-split-label">How much was the time of year, and how much was you</p>
     <div className="season-bar">
       <span className="from-season" style={{ width: `${(seasonSize / total) * 100}%` }} />
       <span className={beat ? "beyond" : "beyond negative"} style={{ width: `${(ownSize / total) * 100}%` }} />
     </div>
     <div className="season-legend">
-      <span><i className="from-season" />Normal for this time of year <b>{money(split.fromSeason)}</b></span>
+      <span><i className="from-season" />Expected at this time of year <b>{money(split.fromSeason)}</b></span>
       <span>
         <i className={beat ? "beyond" : "beyond negative"} />
-        {beat ? "Beyond the season" : "Short of the season"} <b>{money(Math.abs(split.beyondSeason))}</b>
+        {beat ? "Better than the season alone" : "Below what the season alone suggested"} <b>{money(Math.abs(split.beyondSeason))}</b>
       </span>
-      <span className="season-level">Recent run rate <b>{money(split.level)}</b> a day</span>
+      <span className="season-level">Your usual day lately <b>{money(split.level)}</b> a day</span>
     </div>
   </div>;
 }
@@ -88,8 +88,8 @@ export function SpikePanel({ spikes }: { spikes: SpikeExplanationView[] }) {
       const up = item.spike.direction === "spike";
       return <Panel
         key={item.spike.date}
-        title={`${dateLabel(item.spike.date)} — ${up ? "revenue spike" : "revenue slump"}`}
-        subtitle={`${money(item.spike.revenue)} against a typical ${money(item.spike.expected)} for ${item.seasonal ? "this time of year" : "that weekday"}`}
+        title={`${dateLabel(item.spike.date)} — ${up ? "a much better day than usual" : "a much worse day than usual"}`}
+        subtitle={`${money(item.spike.revenue)} on a day we would normally expect ${money(item.spike.expected)}, going by ${item.seasonal ? "this time of year" : "that day of the week"}`}
       >
         <p className="spike-headline">{item.headline}</p>
 
@@ -97,7 +97,7 @@ export function SpikePanel({ spikes }: { spikes: SpikeExplanationView[] }) {
             every line in the table below describes the fault rather than a
             finding — and the response is to page somebody, not to read on. */}
         {item.checkout && <div className={`spike-diagnosis${item.checkout.operational ? " urgent" : ""}`}>
-          <strong>{item.checkout.operational ? "Operational — check this first" : "Diagnosis"}</strong>
+          <strong>{item.checkout.operational ? "Check this first — it may be a fault" : "What kind of day this was"}</strong>
           <b>{item.checkout.headline}</b>
           <p>{item.checkout.detail}</p>
         </div>}
@@ -106,7 +106,7 @@ export function SpikePanel({ spikes }: { spikes: SpikeExplanationView[] }) {
             and reading it as a win is how a business congratulates itself for
             spending money. */}
         {item.spendMove && item.spendMove.verdict !== "unclear" && <div className="spike-diagnosis">
-          <strong>Paid or earned</strong>
+          <strong>Did you buy this, or earn it?</strong>
           <b>{item.spendMove.headline}</b>
           <p>{item.spendMove.detail}</p>
         </div>}
@@ -115,19 +115,19 @@ export function SpikePanel({ spikes }: { spikes: SpikeExplanationView[] }) {
         {item.seasonal && <SeasonSplit split={item.seasonal} />}
 
         <div className="channel-table">
-          <div className="table-row header"><span>Factor</span><span>What changed</span><span>Accounts for</span><span>Share</span><span>Repeatable</span><span /></div>
+          <div className="table-row header"><span>What moved</span><span>How it changed</span><span>Worth</span><span>Share of the day</span><span>Can you repeat it?</span><span /></div>
           {item.factors.map((factor, index) => <div className="table-row" key={`${factor.kind}-${index}`}>
             <span>{factor.label}</span>
             <span>{factor.detail}</span>
             <b className={(factor.contribution ?? 0) >= 0 ? undefined : "negative"}>{factor.contribution === null ? "—" : money(factor.contribution)}</b>
             <span>{share(factor.share)}</span>
-            <span>{factor.actionable ? "yes" : "no"}</span>
+            <span>{factor.actionable ? "Yes" : "Not directly"}</span>
             <span />
           </div>)}
         </div>
 
         {item.context.length > 0 && <>
-          <p className="spike-context-label">What else was happening that day</p>
+          <p className="spike-context-label">What else was in the news that day</p>
           <div className="news-list">{item.context.map((news) => <a key={news.url} href={news.url} target="_blank" rel="noreferrer noopener"><time>{news.state || "national"}</time>{news.title}<span>{news.coverage > 1 ? `${news.source} +${news.coverage - 1} more` : news.source}</span></a>)}</div>
         </>}
 

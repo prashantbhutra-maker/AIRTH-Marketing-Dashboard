@@ -84,10 +84,10 @@ export function SpikesScreen({
         note={spread && best ? best.date : "needs more than one day"} />
       <Metric label="Weakest day" value={spread && worst ? money(worst.revenue) : "—"}
         note={spread && worst ? worst.date : "needs more than one day"} />
-      <Metric label="Unusual days" value={String(inRange.length)} note={outside > 0 ? `${outside} more outside this range` : "in this range"} />
+      <Metric label="Days worth a look" value={String(inRange.length)} note={outside > 0 ? `${outside} more outside these dates` : "in these dates"} />
     </div>
 
-    <Panel title="Revenue and spend" subtitle="Hover any point to read that day exactly">
+    <Panel title="Revenue and spend" subtitle="Hover any point to see that day\u2019s exact figures">
       <LineChart rows={rows} series={[
         { key: "revenue", label: "Revenue", color: "#ededed" },
         { key: "spend", label: "Ad spend", color: "#818cf8" },
@@ -95,16 +95,16 @@ export function SpikesScreen({
     </Panel>
 
     <div className="two-col">
-      <Panel title="Orders and sessions" subtitle="Demand volume against traffic">
+      <Panel title="Orders and visits" subtitle="How many people came, and how many bought">
         <LineChart rows={rows} series={[
           { key: "orders", label: "Orders", color: "#45d483" },
-          { key: "sessions", label: "Sessions", color: "#52a8ff" },
+          { key: "sessions", label: "Visits", color: "#52a8ff" },
         ]} />
       </Panel>
-      <Panel title="Conversion and basket" subtitle="The two rates behind every revenue movement">
+      <Panel title="Conversion and order size" subtitle="Sales go up when more visitors buy, or when each buys more">
         <LineChart rows={rows} series={[
-          { key: "cvr", label: "CVR %", color: "#f3b950" },
-          { key: "aov", label: "AOV", color: "#ededed" },
+          { key: "cvr", label: "% who bought", color: "#f3b950" },
+          { key: "aov", label: "Average order", color: "#ededed" },
         ]} />
       </Panel>
     </div>
@@ -113,11 +113,11 @@ export function SpikesScreen({
 
     {spikesChecked && inRange.length === 0 && (
       <Unavailable
-        title={outside > 0 ? "No unusual days in this range" : "No unusual days found"}
+        title={outside > 0 ? "Nothing unusual in these dates" : "Nothing unusual found"}
         text={
           outside > 0
-            ? `Every day in the selected range sits within normal variation for its weekday. ${outside} unusual day${outside === 1 ? " was" : "s were"} found elsewhere in the loaded history — widen the range to see ${outside === 1 ? "it" : "them"}.`
-            : "Every day in the loaded history sits within normal variation for its weekday. A day is only judged once four comparable same-weekday days sit behind it, so this stays quiet rather than calling ordinary movement a spike."
+            ? `Every day in these dates traded about as well as that day of the week normally does. ${outside} day${outside === 1 ? "" : "s"} elsewhere in your history ${outside === 1 ? "was" : "were"} unusual \u2014 widen the dates to see ${outside === 1 ? "it" : "them"}.`
+            : "Every day so far traded about as well as that day of the week normally does. We only judge a day once there are at least four similar days behind it to compare against, so this screen stays quiet rather than calling an ordinary wobble a spike."
         }
       />
     )}
@@ -127,11 +127,11 @@ export function SpikesScreen({
         ordinary days furthest from expectation, which is where to look when
         there is nothing else to look at. */}
     {furthest.length > 0 && <Panel
-      title="Furthest from expectation"
-      subtitle="None of these cleared the bar for unusual — they are simply the days that came closest"
+      title="The days that came closest"
+      subtitle="Nothing here is unusual enough to investigate \u2014 these are just the days that differed most from what we expected"
     >
       <div className="channel-table">
-        <div className="table-row header"><span>Day</span><span>Revenue</span><span>Expected</span><span>Gap</span></div>
+        <div className="table-row header"><span>Day</span><span>Sales</span><span>What we expected</span><span>Difference</span></div>
         {furthest.map((entry) => <div className="table-row" key={entry.date}>
           <b>{entry.date}</b>
           <span>{money(entry.revenue)}</span>
@@ -144,11 +144,11 @@ export function SpikesScreen({
     </Panel>}
 
     {!spikesChecked && (
-      <Unavailable title="Looking for unusual days" text="Comparing each day against what that weekday normally earns." />
+      <Unavailable title="Looking for unusual days" text="Comparing each day against what that day of the week normally earns." />
     )}
 
     <p className="footnote">
-      Comparisons use a per-weekday baseline: Saturday is measured against other Saturdays, not against a flat average, so the normal weekly rhythm is not mistaken for a spike. Deviation uses median absolute deviation, which a handful of big days cannot inflate the way a standard deviation can.
+      Every day is compared with the same day of the week \u2014 Saturdays against other Saturdays, not against a flat average \u2014 so the normal weekly rhythm is not mistaken for something unusual. We also measure \u201cunusual\u201d in a way a handful of very large days cannot stretch, so one bulk order does not raise the bar for everything after it.
     </p>
   </div>;
 }

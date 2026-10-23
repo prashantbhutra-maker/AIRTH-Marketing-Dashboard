@@ -255,8 +255,9 @@ export function describeLead(lead: LeadLag): string {
   const when =
     lead.lag === 0 ? "the same day" : lead.lag === 1 ? "the next day" : `${lead.lag} days later`;
   return (
-    `In ${lead.zone}, days following worse-than-usual air saw orders beat their monthly ` +
-    `median ${Math.abs(lead.gapPoints).toFixed(0)} points more often, ${when}. ` +
-    `Measured across ${lead.observations} day-pairs within calendar months.`
+    `When the air in ${lead.zone} is worse than usual, orders there come in above average ` +
+    `${Math.abs(lead.gapPoints).toFixed(0)} times in every 100 more often ${when}. ` +
+    `Based on ${lead.observations} days, each compared only against other days in the same month ` +
+    `so that winter being both dirtier and busier cannot be mistaken for a link.`
   );
 }

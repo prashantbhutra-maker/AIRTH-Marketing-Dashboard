@@ -174,14 +174,15 @@ export async function GET(request: NextRequest) {
           ...explained.factors,
           ...evidence.slice(0, 3).map((item) => ({
             kind: "air-quality" as const,
-            label: `${item.zone} air was ${item.versusNormal.toFixed(1)}x its normal for the month`,
+            label: `Air in ${item.zone} was ${item.versusNormal.toFixed(1)}× worse than usual`,
             detail:
-              `PM2.5 averaged ${Math.round(item.pm25)} µg/m³${item.category ? ` (${item.category})` : ""}, against a ` +
-              `typical ${Math.round(item.pm25 / item.versusNormal)} for this time of year. ` +
-              `On days when this zone's air is worse than its monthly median, orders beat their own median ` +
-              `${item.effect ? `${item.effect.gapPoints.toFixed(0)} points more often` : "no more often"} than on cleaner days ` +
-              `(${item.effect?.observations ?? 0} days compared) — ${strengthOf(item.effect)}. ` +
-              "Shown because it coincided and because this zone has a measured response; not because it caused the movement.",
+              `Pollution averaged ${Math.round(item.pm25)} µg/m³${item.category ? ` — officially ${item.category.toLowerCase()}` : ""}, ` +
+              `against about ${Math.round(item.pm25 / item.versusNormal)} on a normal day this time of year. ` +
+              `Looking back over ${item.effect?.observations ?? 0} days here, when the air is worse than usual ` +
+              `${item.effect ? `orders are above average ${item.effect.gapPoints.toFixed(0)} times in every 100 more often` : "orders are no higher"} ` +
+              `than when it is clean — ${strengthOf(item.effect)}. ` +
+              "This is shown because it happened on the same day and because this area does respond to air quality. " +
+              "It is not proof that the air caused the sales.",
             contribution: null,
             share: null,
             actionable: false,
@@ -196,16 +197,16 @@ export async function GET(request: NextRequest) {
             .map((lead) => ({
               kind: "air-quality" as const,
               label: lead.lag === 0
-                ? `${lead.zone} responds to its air the same day`
-                : `${lead.zone} orders tend to follow its air by ${lead.lag} day${lead.lag === 1 ? "" : "s"}`,
+                ? `In ${lead.zone}, bad air shows up in orders the same day`
+                : `In ${lead.zone}, orders tend to rise about ${lead.lag} day${lead.lag === 1 ? "" : "s"} after the air turns bad`,
               detail:
                 `${describeLead(lead)} ` +
-                `Searched four lags and corrected the threshold for it, so this cleared a bar of ` +
-                `${lead.z.toFixed(1)} standard errors rather than the usual 2.0. ` +
+                `We tested a same-day response and one-, two- and three-day delays, and set a deliberately ` +
+                `high bar so that testing several does not throw up a result by luck. This cleared it. ` +
                 (lead.lag > 0
-                  ? `Today's reading for this zone is therefore worth watching: the response, if it comes, ` +
-                    `arrives about ${lead.lag} day${lead.lag === 1 ? "" : "s"} later.`
-                  : `There is no warning window here — the response is immediate.`),
+                  ? `So today's air reading for this area is worth watching: if orders follow, they should ` +
+                    `arrive in about ${lead.lag} day${lead.lag === 1 ? "" : "s"} — which is time enough to put budget behind it.`
+                  : `There is no early warning here — if it happens, it happens the same day.`),
               contribution: null,
               share: null,
               actionable: lead.lag > 0,

@@ -227,10 +227,10 @@ export async function aqiEvidenceFor(date: string, effects: Map<string, ZoneEffe
  * numbers support and no more.
  */
 export function strengthOf(effect: ZoneEffect | null): string {
-  if (!effect) return "not measured";
-  if (effect.z >= 2.6) return "consistent in this zone's history";
-  if (effect.z >= 1.96) return "probable, not conclusive";
-  if (effect.z >= MIN_Z) return "suggestive only";
-  if (effect.z <= -MIN_Z) return "runs the other way here";
-  return "indistinguishable from noise";
+  if (!effect) return "not enough history here to tell";
+  if (effect.z >= 2.6) return "this has held up consistently here";
+  if (effect.z >= 1.96) return "probably real, but not proven";
+  if (effect.z >= MIN_Z) return "a hint, nothing more";
+  if (effect.z <= -MIN_Z) return "here it actually works the other way round";
+  return "no clearer than random chance";
 }
