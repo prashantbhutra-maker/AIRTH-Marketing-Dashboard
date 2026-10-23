@@ -24,6 +24,7 @@ import { syncCommerce } from "@/lib/sync/commerce";
 import { syncAnalytics } from "@/lib/sync/analytics";
 import { syncAds } from "@/lib/sync/ads";
 import { syncAirQuality } from "@/lib/sync/air-quality";
+import { syncZoneAirResponse } from "@/lib/sync/zone-air-response";
 import { daysBetween, isValidDate } from "@/lib/dashboard/range";
 
 export const dynamic = "force-dynamic";
@@ -37,6 +38,16 @@ const CONNECTORS = {
   analytics: syncAnalytics,
   ads: syncAds,
   "air-quality": syncAirQuality,
+  /**
+   * The start date is deliberately ignored.
+   *
+   * Every other connector fetches a window. This one measures a relationship
+   * over everything stored, so a window is meaningless to it — asking for
+   * "October" would produce an October-only measurement that then overwrote
+   * the two-year one. The end date is honoured, because it is what the stored
+   * row records as the window it covers.
+   */
+  "zone-air-response": (_start: string, end: string) => syncZoneAirResponse(end),
 } as const;
 
 type Connector = keyof typeof CONNECTORS;

@@ -18,7 +18,7 @@ import { detectSpikes, explainSpike, type Spike } from "@/lib/insights/spikes";
 import { summariseCampaigns } from "@/lib/metrics/campaigns";
 import { aqiEffectByZone, aqiEvidenceFor, strengthOf } from "@/lib/insights/external-signals";
 import { leadLagByZone, describeLead } from "@/lib/insights/aqi-lead-lag";
-import { airQuality, checkoutFunnel, ordersByZone } from "@/lib/sources/postgres";
+import { airQuality, checkoutFunnel, ordersByZone, zoneLeads } from "@/lib/sources/postgres";
 import { AIR_ZONES } from "@/lib/metrics/air-zones";
 import type { Day } from "@/lib/dashboard/types";
 
@@ -120,8 +120,19 @@ export async function GET(request: NextRequest) {
     // Each zone's characteristic lag between bad air and orders, measured over
     // everything stored rather than over the window being shown — a lead is a
     // property of the zone, not of the days currently on screen.
+    //
+    // Which is exactly why it is read and not measured here. The measurement
+    // loads every air reading and every zone-day of orders and runs four tests
+    // per zone; it used to do that in front of this page for every reader, to
+    // arrive at the same answer each time. It now runs once a day in the sync.
+    //
+    // The fallback stays for a database whose sync has not run since the table
+    // arrived. It is the old slow path, and it is better than telling the
+    // reader no zone leads when the truth is that nobody has looked yet.
     const leads = earliest && latest
       ? await (async () => {
+          const stored = await zoneLeads().catch(() => new Map());
+          if (stored.size) return stored;
           const [air, zoneOrders] = await Promise.all([
             airQuality("2000-01-01", latest).catch(() => ({ rows: [] })),
             ordersByZone("2000-01-01", latest, AIR_ZONES.map((z) => ({ zone: z.zone, cities: z.cities }))).catch(() => []),

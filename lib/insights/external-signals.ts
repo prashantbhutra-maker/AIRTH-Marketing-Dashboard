@@ -82,9 +82,33 @@ export async function aqiEffectByZone(): Promise<Map<string, ZoneEffect>> {
   const sql = getSql();
   if (!sql) return new Map();
 
-  // Computed here rather than in SQL. The zone a city belongs to lives in
-  // TypeScript — an order arrives from "South West Delhi" and the reading
-  // covers Delhi — and duplicating that mapping into a query would give two
+  // Read from the daily measurement when it is there, which is the ordinary
+  // case. This used to compute itself on every page load, out of the whole of
+  // two tables, before the spike tracker could render a single row.
+  const stored = await sql`
+    SELECT zone, gap_points, z, observations FROM zone_air_response WHERE observations > 0
+  `.catch(() => []);
+  if (stored.length) {
+    return new Map(
+      stored.map((row) => [
+        String(row.zone),
+        {
+          zone: String(row.zone),
+          gapPoints: Number(row.gap_points) || 0,
+          z: Number(row.z) || 0,
+          observations: Number(row.observations) || 0,
+        },
+      ]),
+    );
+  }
+
+  // Nothing stored yet — a fresh deploy before the first sync, or a database
+  // that has not taken the migration. Measured here instead, which is slow and
+  // correct, rather than reporting no relationship anywhere.
+  //
+  // Computed in TypeScript rather than in SQL. The zone a city belongs to lives
+  // here — an order arrives from "South West Delhi" and the reading covers
+  // Delhi — and duplicating that mapping into a query would give two
   // definitions of the same thing, which is how they drift apart.
   const [air, orders] = await Promise.all([
     sql`SELECT to_char(date, 'YYYY-MM-DD') AS date, zone, pm25_mean FROM air_quality_daily WHERE pm25_mean IS NOT NULL`,
@@ -96,12 +120,41 @@ export async function aqiEffectByZone(): Promise<Map<string, ZoneEffect>> {
         FROM geo_daily_counted WHERE counted AND orders > 0 GROUP BY 1, 2`,
   ]);
 
-  const ordersByZoneDay = new Map<string, number>();
+  const zoneDays: ZoneDayOrders[] = [];
   for (const raw of orders) {
     const row = raw as { date: string; city: string; orders: number };
     const zone = zoneForCity(row.city);
     if (!zone) continue;
-    const key = `${zone.zone}|${row.date}`;
+    zoneDays.push({ date: row.date, zone: zone.zone, orders: Number(row.orders) || 0 });
+  }
+
+  return zoneEffects(
+    zoneDays,
+    (air as Array<{ date: string; zone: string; pm25_mean: number }>).map((row) => ({
+      date: row.date,
+      zone: row.zone,
+      pm25: Number(row.pm25_mean),
+    })),
+  );
+}
+
+export type ZoneDayOrders = { date: string; zone: string; orders: number };
+export type ZoneReading = { date: string; zone: string; pm25: number };
+
+/**
+ * The same-day air-quality effect per zone, from data already in hand.
+ *
+ * Split out of the function above so the daily sync can compute it from the
+ * rows it has already loaded, instead of every reader loading them again. The
+ * arithmetic is untouched: the boundary moved, the method did not.
+ */
+export function zoneEffects(
+  orders: ZoneDayOrders[],
+  readings: ZoneReading[],
+): Map<string, ZoneEffect> {
+  const ordersByZoneDay = new Map<string, number>();
+  for (const row of orders) {
+    const key = `${row.zone}|${row.date}`;
     ordersByZoneDay.set(key, (ordersByZoneDay.get(key) ?? 0) + (Number(row.orders) || 0));
   }
 
@@ -109,12 +162,11 @@ export async function aqiEffectByZone(): Promise<Map<string, ZoneEffect>> {
   // others in its own month, so "both rise in November" cannot pass itself off
   // as a relationship. Without this control Mumbai reads +16 points; with it, +6.
   const buckets = new Map<string, Array<{ pm: number; orders: number }>>();
-  for (const raw of air) {
-    const row = raw as { date: string; zone: string; pm25_mean: number };
+  for (const row of readings) {
     const key = `${row.zone}|${row.date.slice(0, 7)}`;
     const entry = buckets.get(key) ?? [];
     entry.push({
-      pm: Number(row.pm25_mean),
+      pm: row.pm25,
       orders: ordersByZoneDay.get(`${row.zone}|${row.date}`) ?? 0,
     });
     buckets.set(key, entry);

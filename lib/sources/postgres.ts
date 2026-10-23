@@ -20,6 +20,7 @@ import type {
 import type { OrderGeoRow } from "@/lib/metrics/order-geography";
 import type { FunnelDay } from "@/lib/metrics/checkout-funnel";
 import type { AirQualityRow } from "@/lib/metrics/air-quality";
+import type { LeadLag } from "@/lib/insights/aqi-lead-lag";
 import { REPORTING_TIME_ZONE } from "@/lib/metrics/range";
 
 const num = (value: unknown) => Number(value) || 0;
@@ -535,6 +536,46 @@ export async function newsFreshness(): Promise<string | null> {
   if (!sql) return null;
   const rows = await sql`SELECT MAX(fetched_at) AS last FROM news_items`;
   return rows[0]?.last ? new Date(rows[0].last as string).toISOString() : null;
+}
+
+/**
+ * Each zone's measured lead between bad air and orders, as last computed.
+ *
+ * Read rather than measured. The measurement loads every air reading and every
+ * zone-day of orders stored — deliberately unbounded, because a lead is a
+ * property of a zone over years — and then runs four statistical tests per
+ * zone. Doing that on the request path put the whole of it in front of the
+ * spike tracker's first row, for every reader, to produce the same answer each
+ * time.
+ *
+ * Returns an empty map when nothing has been computed yet, which is the signal
+ * for the caller to measure it the slow way rather than claim no zone leads.
+ */
+export async function zoneLeads(): Promise<Map<string, LeadLag>> {
+  const sql = getSql();
+  if (!sql) return new Map();
+  try {
+    const rows = await sql`
+      SELECT zone, lag, lag_gap_points, lag_z, lag_observations, lags_searched
+      FROM zone_air_response
+      WHERE lag IS NOT NULL
+    `;
+    return new Map(
+      rows.map((row) => [
+        String(row.zone),
+        {
+          zone: String(row.zone),
+          lag: Number(row.lag) || 0,
+          gapPoints: Number(row.lag_gap_points) || 0,
+          z: Number(row.lag_z) || 0,
+          observations: Number(row.lag_observations) || 0,
+          lagsSearched: Number(row.lags_searched) || 0,
+        },
+      ]),
+    );
+  } catch {
+    return new Map();
+  }
 }
 
 /**

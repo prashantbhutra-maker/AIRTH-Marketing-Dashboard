@@ -631,3 +631,55 @@ CREATE TABLE IF NOT EXISTS sync_state (
   consecutive_failures  integer     NOT NULL DEFAULT 0,
   last_error            text
 );
+
+-- ---------------------------------------------------------------------------
+-- How each zone's orders respond to its air, measured once a day.
+--
+-- Both figures used to be computed on every page load of the spike tracker.
+-- That meant reading the whole of air_quality_daily and the whole of
+-- geo_daily — unbounded by any date range, because a zone's response is drawn
+-- from everything stored, not from the days on screen — and then running 108
+-- statistical tests in JavaScript before the first pixel. It is the single
+-- most expensive thing the dashboard did, it produced the same answer every
+-- time, and it ran again for every reader.
+--
+-- It is a property of a zone measured over years. It changes when a day of
+-- data arrives, which is once a day, so it is computed in the sync and read
+-- from here.
+--
+-- Both the same-day effect and the best lag live in one row because they are
+-- two readings of one relationship, computed from the same two inputs. Split
+-- across two tables they could be written at different times and disagree
+-- about which days they had seen.
+CREATE TABLE IF NOT EXISTS zone_air_response (
+  zone              text        PRIMARY KEY,
+  -- Same-day: were orders above their monthly median more often when the air
+  -- was worse? Controlled within calendar month.
+  gap_points        numeric(7,2) NOT NULL DEFAULT 0,
+  z                 numeric(7,2) NOT NULL DEFAULT 0,
+  observations      integer      NOT NULL DEFAULT 0,
+  -- The lag that fitted best, and null when no lag cleared the corrected bar.
+  -- Null is a result, not a gap: most zones have no measurable lead, and
+  -- storing zero would read as "responds the same day".
+  lag               integer,
+  lag_gap_points    numeric(7,2),
+  lag_z             numeric(7,2),
+  lag_observations  integer,
+  lags_searched     integer,
+  -- The window the measurement covers, so a stale row can be recognised as
+  -- stale rather than merely believed.
+  measured_through  date,
+  computed_at       timestamptz NOT NULL DEFAULT now()
+);
+
+-- air_quality_daily is keyed (date, zone), which serves "what was the air on
+-- this date" and not "this zone's whole history" — the shape every one of
+-- these measurements needs.
+CREATE INDEX IF NOT EXISTS air_quality_daily_zone_idx ON air_quality_daily (zone, date);
+
+-- The zone measurements join order geography on lower(city), so the planner
+-- needs an index on that expression. Without it the join is a sequential scan
+-- over every row the table holds, which is the two years the measurement is
+-- deliberately drawn from.
+CREATE INDEX IF NOT EXISTS order_geo_daily_lower_city_idx ON order_geo_daily (lower(city), date);
+CREATE INDEX IF NOT EXISTS geo_daily_lower_city_idx ON geo_daily (lower(city), date);

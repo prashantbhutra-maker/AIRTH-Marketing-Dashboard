@@ -17,6 +17,11 @@ import {
   type AirQualityRow,
 } from "../lib/metrics/air-quality.ts";
 import { AIR_ZONES, categoryForPm25, zoneForCity } from "../lib/metrics/air-zones.ts";
+import {
+  zoneEffects,
+  type ZoneDayOrders,
+  type ZoneReading,
+} from "../lib/insights/external-signals.ts";
 
 const ZONE = process.env.TZ ?? "(unset)";
 
@@ -154,4 +159,56 @@ test(`[${ZONE}] no two zones share a name`, () => {
   // silently overwrite one zone's readings with another's.
   const names = AIR_ZONES.map((zone) => zone.zone);
   assert.equal(new Set(names).size, names.length);
+});
+
+test(`[${ZONE}] the zone effect is judged inside each calendar month, not across the year`, () => {
+  // The control that makes the whole measurement meaningful, and it could not
+  // be tested until the computation was separated from its database read.
+  //
+  // Here air and orders both rise from June to December and have no
+  // relationship at all inside any single month. Compared across the year that
+  // reads as a strong effect; compared within each month it reads as nothing,
+  // which is the truth.
+  const readings: ZoneReading[] = [];
+  const orders: ZoneDayOrders[] = [];
+  for (let month = 6; month <= 12; month++) {
+    for (let day = 1; day <= 28; day++) {
+      const date = `2025-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+      // Season: both climb together through the year.
+      const seasonAir = month * 10;
+      const seasonOrders = month * 4;
+      // Within the month the two are independent by construction: the air is
+      // worse in the first fortnight, and the busy days are the even ones, so
+      // exactly half of each fortnight is busy.
+      readings.push({ date, zone: "Delhi", pm25: seasonAir + (day <= 14 ? 20 : 0) });
+      orders.push({ date, zone: "Delhi", orders: seasonOrders + (day % 2 === 0 ? 8 : 0) });
+    }
+  }
+
+  const effect = zoneEffects(orders, readings).get("Delhi");
+  assert.ok(effect, "the zone has enough days to be measured");
+  assert.ok(
+    Math.abs(effect.z) < 2,
+    `a seasonal trend must not read as an effect — got z = ${effect.z.toFixed(2)}`,
+  );
+});
+
+test(`[${ZONE}] a real within-month effect is still found`, () => {
+  // The other direction, so the test above cannot be satisfied by a function
+  // that always reports nothing.
+  const readings: ZoneReading[] = [];
+  const orders: ZoneDayOrders[] = [];
+  for (let month = 1; month <= 12; month++) {
+    for (let day = 1; day <= 28; day++) {
+      const date = `2025-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+      const bad = day % 2 === 1;
+      readings.push({ date, zone: "Delhi", pm25: bad ? 180 : 40 });
+      orders.push({ date, zone: "Delhi", orders: bad ? 30 : 10 });
+    }
+  }
+
+  const effect = zoneEffects(orders, readings).get("Delhi");
+  assert.ok(effect, "the zone has enough days to be measured");
+  assert.ok(effect.gapPoints > 50, `expected a large gap, got ${effect.gapPoints.toFixed(1)}`);
+  assert.ok(effect.z > 2, `expected it to clear the bar, got z = ${effect.z.toFixed(2)}`);
 });

@@ -23,6 +23,20 @@ const CONNECTORS = [
   { id: "analytics", label: "Sessions and geography", note: "GA4" },
   { id: "ads", label: "Ad spend", note: "Meta and Google" },
   { id: "air-quality", label: "Air quality", note: "PM2.5 by city zone" },
+  {
+    id: "zone-air-response",
+    label: "Air-quality effect on sales",
+    note: "measured over all history, runs once",
+    /**
+     * Not a window, so the month loop does not apply.
+     *
+     * This measures a relationship across everything stored. Run month by
+     * month it would do the full two-year computation twelve times for a year
+     * of months and store the same answer twelve times — slower, and with
+     * nothing to show for it.
+     */
+    wholeHistory: true,
+  },
 ] as const;
 
 /** Every month from `from` to `to`, as first/last day pairs. */
@@ -62,7 +76,15 @@ export function Maintenance() {
   const append = useCallback((line: string) => setLog((prev) => [line, ...prev].slice(0, 16)), []);
 
   const run = useCallback(async () => {
-    const windows = months(from, to);
+    // One pass for anything measured over all history, rather than one per
+    // month. The end date is still taken from the range, because that is what
+    // the stored measurement records as the window it covers.
+    const wholeHistory = CONNECTORS.some(
+      (item) => item.id === connector && "wholeHistory" in item && item.wholeHistory,
+    );
+    const windows = wholeHistory
+      ? months(to, to)
+      : months(from, to);
     if (!windows.length) { append("That range covers no months."); return; }
 
     stop.current = false;
@@ -102,7 +124,11 @@ export function Maintenance() {
       setDone((value) => value + 1);
     }
 
-    append(`Finished. ${written.toLocaleString("en-IN")} rows across ${windows.length} months.`);
+    append(
+      wholeHistory
+        ? `Finished. ${written.toLocaleString("en-IN")} zones measured over all stored history.`
+        : `Finished. ${written.toLocaleString("en-IN")} rows across ${windows.length} months.`,
+    );
     setPhase("done");
   }, [connector, from, to, append]);
 

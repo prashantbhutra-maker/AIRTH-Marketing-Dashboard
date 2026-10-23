@@ -18,6 +18,7 @@ import { syncCommerce } from "@/lib/sync/commerce";
 import { syncAnalytics } from "@/lib/sync/analytics";
 import { syncAds } from "@/lib/sync/ads";
 import { syncAirQuality } from "@/lib/sync/air-quality";
+import { syncZoneAirResponse } from "@/lib/sync/zone-air-response";
 import { syncRealtime } from "@/lib/sync/analytics";
 import { claimSync, releaseSync } from "@/lib/sync/coordination";
 import { FRESHNESS_JOB } from "@/lib/sync/ensure-fresh";
@@ -97,6 +98,11 @@ export async function GET(request: NextRequest) {
     // Reanalysis revises recent readings, so the same trailing window applies.
     step("air-quality", () => syncAirQuality(startDate, endDate)),
   ]);
+  // After commerce and air quality, because it measures one against the other.
+  // Run before them it would measure yesterday's data and store today's date
+  // against it, which is worse than being a day behind: it would look current.
+  await step("zone-air-response", () => syncZoneAirResponse(endDate));
+
   await step("realtime", () => syncRealtime());
 
   // Commerce is the one that must work; the rest are enrichment. Recording
