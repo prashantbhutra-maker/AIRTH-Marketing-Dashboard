@@ -202,6 +202,19 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   }
 
   // ---------------------------------------------------- official commerce
+  //
+  // Cleared on a successful fetch, before anything is written. The ledger
+  // keys on (date, source), so a day that still produces a row corrects
+  // itself — but a day whose every order turned out to be offline produces no
+  // row at all, and the old inflated one would survive untouched. That day is
+  // precisely the one this is for.
+  if (shiprocketResult.status === "fulfilled") {
+    await clearRange(sql, "commerce_daily", startDate, endDate, { column: "source", value: "shiprocket" });
+  }
+  if (shopifyResult.status === "fulfilled") {
+    await clearRange(sql, "commerce_daily", startDate, endDate, { column: "source", value: "shopify" });
+  }
+
   if (shiprocketOrders.length > 0) {
     const byDate = new Map<string, {
       orders: number; revenue: number;
@@ -312,8 +325,10 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   // Shopify first, matching revenue's provenance. It also reaches much further
   // back: Shiprocket's orders endpoint serves only the most recent few hundred.
   const geoSource = shopifyOrders.length > 0 ? shopifyOrders : shiprocketOrders;
-  if (geoSource.length > 0) {
+  if (shopifyResult.status === "fulfilled" || shiprocketResult.status === "fulfilled") {
     await clearCommerceColumns("geo_daily");
+  }
+  if (geoSource.length > 0) {
     const byPlace = new Map<string, { date: string; state: string; city: string; orders: number; revenue: number }>();
     for (const order of geoSource) {
       if (order.cancelled) continue;
@@ -413,21 +428,32 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   // ₹10 lakh offline order sat untouched in the geography table and carried
   // the day's average order value to ₹67,900.
   //
-  // Guarded on having something to write: clearing and then failing to fetch
-  // would delete a day that was previously fine.
-  if (shiprocketOrders.length > 0) {
+  // Guarded on the fetch having succeeded, not on it having returned rows.
+  //
+  // Those are different questions and the difference is the whole bug. A range
+  // where every order came through the admin tool has no online orders left
+  // after filtering, so a row-count guard would skip the clear and leave the
+  // excluded orders sitting there — permanently, since no later sync would
+  // ever produce a row to overwrite them. Exactly the days this exists to fix.
+  //
+  // A failed fetch still skips the clear, which is the protection that guard
+  // was reaching for: deleting a day and then failing to refill it would turn
+  // an outage into data loss.
+  if (shiprocketResult.status === "fulfilled") {
     await clearRange(sql, "order_geo_daily", startDate, endDate, { column: "source", value: "shiprocket" });
     rowsWritten += await writeOrderGeography("shiprocket", shiprocketOrders);
   }
-  if (shopifyOrders.length > 0) {
+  if (shopifyResult.status === "fulfilled") {
     await clearRange(sql, "order_geo_daily", startDate, endDate, { column: "source", value: "shopify" });
     rowsWritten += await writeOrderGeography("shopify", shopifyOrders);
   }
 
   // ------------------------------------------------------- traffic orders
   // Same pattern: orders and revenue by source/medium here, sessions from GA4.
-  if (shopifyOrders.length > 0) {
+  if (shopifyResult.status === "fulfilled") {
     await clearCommerceColumns("traffic_daily");
+  }
+  if (shopifyOrders.length > 0) {
     const byChannel = new Map<
       string,
       { date: string; source: string; medium: string; campaign: string; orders: number; revenue: number }
