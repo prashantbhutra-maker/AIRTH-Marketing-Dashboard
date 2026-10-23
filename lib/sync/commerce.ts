@@ -290,6 +290,21 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
     });
   }
 
+  /**
+   * Zeroes the commerce half of a table the GA4 sync also writes to.
+   *
+   * geo_daily and traffic_daily carry sessions from analytics and orders from
+   * here. Deleting the rows would take the sessions with them, so the order
+   * columns are zeroed instead and then rewritten — which has the same effect
+   * for a place that no longer has orders, without destroying the other half.
+   */
+  const clearCommerceColumns = async (table: "geo_daily" | "traffic_daily") => {
+    await sql.query(
+      `UPDATE ${table} SET orders = 0, revenue = 0 WHERE date BETWEEN $1::date AND $2::date`,
+      [startDate, endDate],
+    );
+  };
+
   // -------------------------------------------------------- geography
   // Orders and revenue by city. Sessions are filled in separately by the GA4
   // sync, which is why this updates only the order columns and leaves sessions
@@ -298,6 +313,7 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   // back: Shiprocket's orders endpoint serves only the most recent few hundred.
   const geoSource = shopifyOrders.length > 0 ? shopifyOrders : shiprocketOrders;
   if (geoSource.length > 0) {
+    await clearCommerceColumns("geo_daily");
     const byPlace = new Map<string, { date: string; state: string; city: string; orders: number; revenue: number }>();
     for (const order of geoSource) {
       if (order.cancelled) continue;
@@ -388,12 +404,30 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
     });
   };
 
-  rowsWritten += await writeOrderGeography("shiprocket", shiprocketOrders);
-  rowsWritten += await writeOrderGeography("shopify", shopifyOrders);
+  // Cleared before reloading, because an upsert cannot express a deletion.
+  //
+  // order_geo_daily holds one row per pincode per day, so an order that used
+  // to be counted and is now excluded leaves its row behind with nothing to
+  // overwrite it. That is exactly what happened: commerce_daily keys on
+  // (date, source) and was corrected by the next write, while a single
+  // ₹10 lakh offline order sat untouched in the geography table and carried
+  // the day's average order value to ₹67,900.
+  //
+  // Guarded on having something to write: clearing and then failing to fetch
+  // would delete a day that was previously fine.
+  if (shiprocketOrders.length > 0) {
+    await clearRange(sql, "order_geo_daily", startDate, endDate, { column: "source", value: "shiprocket" });
+    rowsWritten += await writeOrderGeography("shiprocket", shiprocketOrders);
+  }
+  if (shopifyOrders.length > 0) {
+    await clearRange(sql, "order_geo_daily", startDate, endDate, { column: "source", value: "shopify" });
+    rowsWritten += await writeOrderGeography("shopify", shopifyOrders);
+  }
 
   // ------------------------------------------------------- traffic orders
   // Same pattern: orders and revenue by source/medium here, sessions from GA4.
   if (shopifyOrders.length > 0) {
+    await clearCommerceColumns("traffic_daily");
     const byChannel = new Map<
       string,
       { date: string; source: string; medium: string; campaign: string; orders: number; revenue: number }
