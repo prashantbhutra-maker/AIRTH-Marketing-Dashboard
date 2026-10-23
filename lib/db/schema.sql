@@ -360,7 +360,7 @@ CREATE TABLE IF NOT EXISTS sync_runs (
   connector     text        NOT NULL,
   started_at    timestamptz NOT NULL DEFAULT now(),
   finished_at   timestamptz,
-  status        text        NOT NULL DEFAULT 'running',  -- running | ok | partial | failed
+  status        text        NOT NULL DEFAULT 'running',  -- running | ok | partial | failed | skipped
   rows_written  integer     NOT NULL DEFAULT 0,
   duration_ms   integer,
   error         text

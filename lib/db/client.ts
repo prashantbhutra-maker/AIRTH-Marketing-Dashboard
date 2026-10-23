@@ -54,10 +54,15 @@ export function requireSql(): SqlClient {
 export async function recordSync<T>(
   connector: string,
   /**
-   * `skipped` means nothing ran — another writer held the lease — so no run is
-   * recorded at all. Marking it 'ok' would tell the Data health screen the
-   * connector reported when it did not, and marking it 'failed' would say it
-   * broke when it was simply queued. The previous run stays the truth.
+   * `skipped` means nothing ran — another writer held the lease.
+   *
+   * Recorded as its own status rather than deleted. Marking it 'ok' would tell
+   * the Data health screen the connector reported when it did not, and
+   * 'failed' would say it broke when it was merely queued — but erasing it
+   * loses the operational history, and "why did nothing happen at 07:00" is
+   * exactly the question that history answers. latestSyncRuns skips these when
+   * deciding whether a connector is reporting, so the row is visible without
+   * being mistaken for the connector's state.
    */
   work: () => Promise<{ result: T; rowsWritten: number; skipped?: boolean }>,
 ): Promise<T> {
@@ -78,8 +83,12 @@ export async function recordSync<T>(
   try {
     const { result, rowsWritten, skipped } = await work();
     if (skipped) {
-      // Remove the row this call opened: there is no run to report.
-      await sql`DELETE FROM sync_runs WHERE id = ${id}`;
+      await sql`
+        UPDATE sync_runs
+        SET status = 'skipped', finished_at = now(), rows_written = 0,
+            duration_ms = ${Date.now() - startedAt}
+        WHERE id = ${id}
+      `;
       return result;
     }
     await sql`
@@ -127,6 +136,11 @@ export async function latestSyncRuns(): Promise<SyncStatus[]> {
       -- the one the schedule runs on, and a viewer's may be anything at all.
       EXTRACT(EPOCH FROM (now() - started_at)) / 3600 AS age_hours
     FROM sync_runs
+    -- A skipped run is kept for history but is not this connector's state: it
+    -- means another writer held the lease, not that this connector failed or
+    -- succeeded. Taking it as the latest status would show a healthy connector
+    -- as down for as long as a backfill runs.
+    WHERE status <> 'skipped'
     ORDER BY connector, started_at DESC
   `;
   return rows.map((row) => ({

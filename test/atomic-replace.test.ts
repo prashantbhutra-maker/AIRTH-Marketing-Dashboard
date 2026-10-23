@@ -467,8 +467,15 @@ test(`[${ZONE}] a skipped run is recorded as no run at all`, async (t) => {
   const source = readFileSync(new URL("../lib/db/client.ts", import.meta.url), "utf8");
   assert.match(
     source,
-    /if \(skipped\) \{[\s\S]*?DELETE FROM sync_runs WHERE id = \$\{id\}/,
-    "recordSync must remove its own row when the work reports a skip",
+    /if \(skipped\) \{[\s\S]*?SET status = 'skipped'/,
+    "recordSync must mark its row skipped rather than ok",
+  );
+  // Kept for history, but not mistaken for the connector's state: without the
+  // exclusion a healthy connector reads as down for as long as a backfill runs.
+  assert.match(
+    source,
+    /WHERE status <> 'skipped'[\s\S]*?ORDER BY connector, started_at DESC/,
+    "latestSyncRuns must ignore skipped runs when deciding connector state",
   );
 
   // And every caller must pass the flag through, or the deletion never fires.
@@ -511,4 +518,31 @@ test(`[${ZONE}] every route that can hold the lease is bounded well below it`, (
       `${file} runs up to ${seconds}s against a ${LEASE_MINUTES}min lease — too little margin`,
     );
   }
+});
+
+test(`[${ZONE}] a skipped repair is not stuck, only briefly throttled`, () => {
+  // Checked rather than assumed, because a repair that cannot retry leaves the
+  // drift warning on screen with nothing coming to clear it.
+  const repair = readFileSync(new URL("../lib/sync/repair-geography.ts", import.meta.url), "utf8");
+
+  // The in-process guard must clear on every path, including a skip, or this
+  // instance refuses to try again until it is recycled.
+  assert.match(
+    repair,
+    /\.finally\(\(\) => \{\s*store\.__airthRepairInflight = undefined;/,
+    "the in-flight guard must clear in a finally",
+  );
+
+  // And the database claim must be time-limited, so the next attempt comes on
+  // its own rather than waiting for someone to notice.
+  const interval = /const MIN_INTERVAL_MINUTES = (\d+)/.exec(repair);
+  assert.ok(interval, "the retry interval must be declared");
+  assert.ok(
+    Number(interval[1]) <= 10,
+    `a skipped repair retries after ${interval[1]} minutes — too long to call self-healing`,
+  );
+
+  // A skip must not be released as a success: that would reset the failure
+  // count and record a repair that never happened.
+  assert.match(repair, /outcome\.skipped \? undefined : releaseSync\(job, true\)/);
 });
