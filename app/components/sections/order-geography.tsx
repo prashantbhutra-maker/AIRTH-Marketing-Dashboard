@@ -15,6 +15,7 @@ type Mismatch = {
 type Payload = {
   available: boolean;
   mismatch?: Mismatch;
+  repair?: "started" | "in-progress" | "too-wide" | "throttled" | "unavailable" | null;
   coverage?: Coverage;
   source?: "shopify" | "shiprocket";
   totals: { orders: number; revenue: number; aov: number; cancelled: number; returned: number };
@@ -22,7 +23,7 @@ type Payload = {
   cities: OrderGeoSummary[];
   pincodes: OrderGeoSummary[];
 };
-const EMPTY: Payload = { available: false, coverage: null, mismatch: null, source: "shopify", totals: { orders: 0, revenue: 0, aov: 0, cancelled: 0, returned: 0 }, states: [], cities: [], pincodes: [] };
+const EMPTY: Payload = { available: false, coverage: null, mismatch: null, repair: null, source: "shopify", totals: { orders: 0, revenue: 0, aov: 0, cancelled: 0, returned: 0 }, states: [], cities: [], pincodes: [] };
 
 export function OrderGeography({ start, end }: { start: string; end: string }) {
   const [rank, setRank] = useState<OrderGeoRank>("orders");
@@ -77,13 +78,19 @@ export function OrderGeography({ start, end }: { start: string; end: string }) {
         implausible average. These two screens read different tables, and only
         the ledger corrects itself when an order stops qualifying. */}
     {data.mismatch && <div className="notice warn">
-      <strong>These figures disagree with the Overview.</strong>{" "}
+      <strong>These figures are being corrected.</strong>{" "}
       This page shows {data.mismatch.here.orders.toLocaleString("en-IN")} orders worth{" "}
       {money(data.mismatch.here.revenue)}; the Overview shows{" "}
       {data.mismatch.ledger.orders.toLocaleString("en-IN")} worth {money(data.mismatch.ledger.revenue)} for
-      the same dates. The Overview is the one to trust. This page is rebuilt from a separate table, so
-      a day that was synced before an order was excluded can keep the old figure until that range is
-      re-fetched — Maintenance → Orders and revenue, covering these dates.
+      the same dates. The Overview is the one to trust.
+      {" "}
+      {data.repair === "started" || data.repair === "in-progress"
+        ? "These dates are being re-fetched now — wait a moment and press ↻ above."
+        : data.repair === "too-wide"
+          ? "This range is too long to mend on the spot; open a month or two at a time and it will fix itself, or re-fetch it from Maintenance."
+          : data.repair === "throttled"
+            ? "A repair of these dates ran very recently. Press ↻ in a minute."
+            : "Re-fetch these dates from Maintenance → Orders and revenue."}
     </div>}
 
     <Panel

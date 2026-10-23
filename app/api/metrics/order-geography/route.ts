@@ -2,9 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { resolveRange } from "@/lib/metrics/range";
 import { orderGeography, commerceTotals } from "@/lib/sources/postgres";
+import { repairGeography } from "@/lib/sync/repair-geography";
 import { summariseOrderGeo, type OrderGeoRank } from "@/lib/metrics/order-geography";
 
 export const dynamic = "force-dynamic";
+/** A repair runs a real Shopify crawl; the default ten seconds is too tight. */
+export const maxDuration = 60;
 
 export async function GET(request: NextRequest) {
   const denied = await requireSession();
@@ -48,9 +51,17 @@ export async function GET(request: NextRequest) {
           }
         : null;
 
+    // Repair on sight rather than asking for a backfill.
+    //
+    // Every previous fix for this ended in "now go and re-run the backfill",
+    // and a re-sync run before the fix deployed looks exactly like one run
+    // after. The page can tell it is stale, so it should mend itself.
+    const repair = mismatch ? await repairGeography(start, end).catch(() => "unavailable" as const) : null;
+
     return NextResponse.json({
       ok: true, range: { start, end }, rank, coverage, source, available: rows.length > 0,
       mismatch,
+      repair,
       totals: { ...totals, aov: totals.orders ? totals.revenue / totals.orders : 0 },
       states: summariseOrderGeo(rows, "state", rank),
       cities: summariseOrderGeo(rows, "city", rank),
