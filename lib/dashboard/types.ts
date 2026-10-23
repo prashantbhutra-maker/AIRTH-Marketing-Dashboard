@@ -10,6 +10,8 @@ export type Channel = {
 
 export type Day = {
   date: string;
+  /** 'shopify' | 'shiprocket' | 'none' — which source the day's figures came from. */
+  revenueSource?: string;
   revenue: number;
   orders: number;
   sessions: number;

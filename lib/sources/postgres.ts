@@ -64,6 +64,11 @@ export async function daily(days: number): Promise<Day[]> {
       date: dateKey(row.date),
       revenue,
       orders,
+      // Which system the day's revenue came from. The rollup has always
+      // decided this per day and no screen could see it, so a day where
+      // Shopify failed and Shiprocket stood in — the two differ by about
+      // 2.5% — was indistinguishable from a real movement.
+      revenueSource: String(row.revenue_source ?? "none"),
       sessions,
       spend: num(row.spend),
       cancelled: num(row.cancelled),

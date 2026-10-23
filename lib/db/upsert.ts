@@ -276,12 +276,28 @@ export async function replaceRange(
   // is. The sync then reports failed, which is what makes this visible rather
   // than merely survivable.
   if (!allowEmptyReplacement && inRange.length === 0) {
-    const existing = await sql.query(
+    const answer: unknown = await sql.query(
       `SELECT count(*)::int AS n FROM ${table} ` +
       `WHERE ${dateColumn} BETWEEN $1::date AND $2::date${scopeSql}`,
       rangeParams,
     );
-    const held = Number(existing[0]?.n) || 0;
+
+    // Read defensively, and fail closed.
+    //
+    // Neon's client resolves to the rows themselves; a test double once
+    // resolved to { rows } instead, the count read as undefined, and the guard
+    // quietly let the deletion through — it disabled itself exactly when it
+    // was needed. A protection that depends on guessing a response shape is
+    // not a protection, so an unreadable count refuses the write rather than
+    // assuming the range is empty.
+    const rows = Array.isArray(answer) ? answer : (answer as { rows?: unknown })?.rows;
+    const held = Array.isArray(rows) ? Number((rows[0] as { n?: unknown } | undefined)?.n) : NaN;
+    if (!Number.isFinite(held)) {
+      throw new Error(
+        `Could not read the current row count for ${table} between ${startDate} and ${endDate}, ` +
+        `so refusing to replace it with an empty result.`,
+      );
+    }
     if (held > 0) {
       throw new Error(
         `Refusing to replace ${held} existing ${table} row(s) between ${startDate} and ${endDate}` +

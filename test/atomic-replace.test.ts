@@ -255,3 +255,35 @@ test(`[${ZONE}] partitions cover the range with no gap and no overlap`, async (t
   assert.deepEqual(stored[0], { d: "2026-09-01", orders: 1 });
   assert.deepEqual(stored[39], { d: "2026-10-10", orders: 40 });
 });
+
+test(`[${ZONE}] an unreadable row count refuses the write rather than assuming empty`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // Fail closed. The guard once disabled itself because a client resolved to
+  // { rows } instead of the rows — the count read as undefined and the
+  // deletion went through. Any shape it cannot read must now stop the write.
+  const blind = {
+    query: async () => ({ unexpected: true }),
+    transaction: async () => { throw new Error("must never reach the transaction"); },
+  } as unknown as SqlClient;
+
+  await assert.rejects(
+    replaceRange(blind, {
+      table: "commerce_daily", columns: COLUMNS, conflict: ["date", "source", "channel"],
+      rows: [],
+      startDate: "2026-10-01", endDate: "2026-10-03",
+      scope: { column: "source", value: "shopify" },
+    }),
+    /Could not read the current row count/,
+  );
+});
+
+test(`[${ZONE}] the Shopify sync never opts out of the guard`, () => {
+  // allowEmptyReplacement exists for a deliberate clear from Maintenance. If it
+  // ever appears on the commerce path it would silently restore the behaviour
+  // this was added to stop, so the absence is asserted rather than assumed.
+  const sync = readFileSync(new URL("../lib/sync/commerce.ts", import.meta.url), "utf8");
+  assert.ok(
+    !/allowEmptyReplacement/.test(sync),
+    "lib/sync/commerce.ts must not opt out of the empty-replacement guard",
+  );
+});
