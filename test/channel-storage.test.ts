@@ -162,3 +162,32 @@ test(`[${ZONE}] the rollup filters with FILTER, not with WHERE`, () => {
     `expected every summed column of both sources to be filtered, found ${filters.length}`,
   );
 });
+
+test(`[${ZONE}] every range-reloading sync clears before it writes`, () => {
+  // An upsert cannot express a deletion, so a table reloaded for a range must
+  // be cleared first or a row that no longer qualifies survives with nothing to
+  // overwrite it. The analytics sync had three upserts and no clears at all: a
+  // city that dropped below GA4's reporting threshold kept the session count it
+  // had the last time it was above it, permanently.
+  const analytics = read("lib/sync/analytics.ts");
+  for (const table of ["geo_daily", "traffic_daily"]) {
+    assert.match(
+      analytics,
+      new RegExp(`clearSharedColumns\\(sql, "${table}", startDate, endDate, \\["sessions"\\]\\)`),
+      `the analytics sync writes ${table} without retiring its own sessions first`,
+    );
+  }
+
+  // And the clears must be guarded on the fetch, not on the row count. A range
+  // that legitimately returns nothing would otherwise skip its clear and keep
+  // whatever it held before — which is exactly the day the clear exists for.
+  const commerce = read("lib/sync/commerce.ts");
+  for (const clear of [...commerce.matchAll(/await clear(?:Range|CommerceRows)\(/g)]) {
+    const before = commerce.slice(0, clear.index);
+    const guard = before.slice(before.lastIndexOf("if ("));
+    assert.ok(
+      /status === "fulfilled"/.test(guard),
+      "a commerce clear is not guarded on the fetch having succeeded",
+    );
+  }
+});

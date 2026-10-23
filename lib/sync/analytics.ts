@@ -10,7 +10,7 @@
  */
 
 import { requireSql } from "@/lib/db/client";
-import { upsert } from "@/lib/db/upsert";
+import { upsert, clearSharedColumns, dropEmptyRows } from "@/lib/db/upsert";
 import { canonicalCity, canonicalState } from "@/lib/metrics/place";
 import * as ga4 from "@/lib/connectors/ga4";
 
@@ -75,6 +75,17 @@ export async function syncAnalytics(startDate: string, endDate: string): Promise
       byPlace.set(key, entry);
     }
 
+    // Cleared before the reload, because an upsert cannot express a deletion.
+    //
+    // Three upserts here and, until now, no clears: a city that stopped having
+    // sessions kept the count it had when it last did, for good. GA4's own
+    // geography shifts constantly — it reassigns a city, or drops one below its
+    // reporting threshold — so these rows do not merely go stale, they
+    // accumulate. Guarded on the fetch having succeeded rather than on it
+    // having returned rows, the same way the commerce clears are: a range
+    // zeroed and then not refilled turns an outage into data loss.
+    await clearSharedColumns(sql, "geo_daily", startDate, endDate, ["sessions"]);
+
     // One statement, not one per row. At ~3,600 rows the per-row version made
     // ~3,600 round trips and could not finish inside a function timeout.
     geoRows = await upsert(sql, {
@@ -89,6 +100,7 @@ export async function syncAnalytics(startDate: string, endDate: string): Promise
       ]),
     });
     rowsWritten += geoRows;
+    await dropEmptyRows(sql, "geo_daily", startDate, endDate, ["sessions", "orders", "revenue"]);
   } else {
     warnings.push(`GA4 geography: ${geoResult.reason}`);
   }
@@ -116,6 +128,8 @@ export async function syncAnalytics(startDate: string, endDate: string): Promise
       byChannel.set(key, entry);
     }
 
+    await clearSharedColumns(sql, "traffic_daily", startDate, endDate, ["sessions"]);
+
     trafficRows = await upsert(sql, {
       table: "traffic_daily",
       columns: ["date", "source", "medium", "campaign", "landing_page", "channel", "sessions"],
@@ -127,6 +141,7 @@ export async function syncAnalytics(startDate: string, endDate: string): Promise
       ]),
     });
     rowsWritten += trafficRows;
+    await dropEmptyRows(sql, "traffic_daily", startDate, endDate, ["sessions", "orders", "revenue"]);
   } else {
     warnings.push(`GA4 traffic: ${trafficResult.reason}`);
   }

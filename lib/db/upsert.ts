@@ -110,3 +110,70 @@ export async function clearRange(
   }
   await sql.query(`DELETE FROM ${table} WHERE date BETWEEN $1::date AND $2::date`, [startDate, endDate]);
 }
+
+/**
+ * Zeroes one sync's columns on a row two syncs share, before it rewrites them.
+ *
+ * geo_daily and traffic_daily hold GA4 sessions and commerce orders. The
+ * channel is part of the key now, so the two mostly write separate rows — but
+ * the rows written before that was true carry both halves at channel = '', and
+ * those are counted as they stand. A sync reloading a range must retire its own
+ * half of them or the range is counted twice: once on the legacy row and once
+ * on the new one.
+ *
+ * Deliberately not a delete. Deleting the legacy row would take the other
+ * sync's half with it, and that half may be years of history nothing is about
+ * to refetch.
+ */
+export async function clearSharedColumns(
+  sql: SqlClient,
+  table: string,
+  startDate: string,
+  endDate: string,
+  columns: string[],
+): Promise<void> {
+  if (columns.length === 0) return;
+  // Names are from the call sites in this repo, never from input, but a table
+  // or column name cannot be a bound parameter — so they are checked rather
+  // than trusted.
+  for (const name of [table, ...columns]) {
+    if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`Unsafe identifier: ${name}`);
+  }
+  const assignments = columns.map((column) => `${column} = 0`).join(", ");
+  const changed = columns.map((column) => `${column} <> 0`).join(" OR ");
+  await sql.query(
+    `UPDATE ${table} SET ${assignments}
+      WHERE channel = '' AND (${changed}) AND date BETWEEN $1::date AND $2::date`,
+    [startDate, endDate],
+  );
+}
+
+/**
+ * Removes rows left holding nothing after a reload.
+ *
+ * A place that stopped having sessions and never had orders, or a UTM that
+ * stopped appearing, leaves a row of zeroes behind. They are harmless to a sum
+ * and not harmless to everything else: they widen every scan, they appear in a
+ * "cities with no orders" list as though someone had visited, and they make a
+ * table's row count a poor signal of whether a sync did anything.
+ *
+ * Run after the write, not before. Before, it would delete the rows the write
+ * is about to refresh and gain nothing.
+ */
+export async function dropEmptyRows(
+  sql: SqlClient,
+  table: string,
+  startDate: string,
+  endDate: string,
+  columns: string[],
+): Promise<void> {
+  if (columns.length === 0) return;
+  for (const name of [table, ...columns]) {
+    if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`Unsafe identifier: ${name}`);
+  }
+  const empty = columns.map((column) => `${column} = 0`).join(" AND ");
+  await sql.query(
+    `DELETE FROM ${table} WHERE ${empty} AND date BETWEEN $1::date AND $2::date`,
+    [startDate, endDate],
+  );
+}

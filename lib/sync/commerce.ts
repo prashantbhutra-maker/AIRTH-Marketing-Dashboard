@@ -7,7 +7,7 @@
  */
 
 import { requireSql } from "@/lib/db/client";
-import { upsert, clearRange } from "@/lib/db/upsert";
+import { upsert, clearRange, clearSharedColumns, dropEmptyRows } from "@/lib/db/upsert";
 import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
 import { isPaidFrom } from "@/lib/metrics/attribution";
@@ -374,12 +374,7 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
       `DELETE FROM ${table} WHERE channel <> '' AND date BETWEEN $1::date AND $2::date`,
       [startDate, endDate],
     );
-    await sql.query(
-      `UPDATE ${table} SET orders = 0, revenue = 0
-        WHERE channel = '' AND (orders <> 0 OR revenue <> 0)
-          AND date BETWEEN $1::date AND $2::date`,
-      [startDate, endDate],
-    );
+    await clearSharedColumns(sql, table, startDate, endDate, ["orders", "revenue"]);
   };
 
   // -------------------------------------------------------- geography
@@ -430,6 +425,7 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
         entry.date, entry.state, entry.city, entry.channel, entry.orders, entry.revenue,
       ]),
     });
+    await dropEmptyRows(sql, "geo_daily", startDate, endDate, ["sessions", "orders", "revenue"]);
   }
 
   // ----------------------------------------------- Shiprocket order geography
@@ -580,6 +576,7 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
         entry.orders, entry.revenue,
       ]),
     });
+    await dropEmptyRows(sql, "traffic_daily", startDate, endDate, ["sessions", "orders", "revenue"]);
   }
 
   return {
