@@ -66,7 +66,10 @@ export async function repairGeography(start: string, end: string): Promise<Repai
   if (!(await claimSync(job, MIN_INTERVAL_MINUTES))) return "throttled";
 
   store.__airthRepairInflight = syncCommerce(start, end)
-    .then(() => releaseSync(job, true))
+    // A skipped repair is not a completed one. Releasing it as successful
+    // would reset the failure count and record a success for work that never
+    // ran, while the drift it was called for is still there.
+    .then((outcome) => (outcome.skipped ? undefined : releaseSync(job, true)))
     .catch(async (error) => {
       console.error("[repair-geography]", error);
       await releaseSync(job, false, error);

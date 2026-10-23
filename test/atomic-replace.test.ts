@@ -457,3 +457,58 @@ test(`[${ZONE}] the test client matches the real Neon client's surface`, async (
     assert.equal(typeof (sql as unknown as Record<string, unknown>)[member], "function", `double.${member}`);
   }
 });
+
+test(`[${ZONE}] a skipped run is recorded as no run at all`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // The check the audit asked for: a skip must never reach any screen as a
+  // completed refresh. recordSync opens a 'running' row before the work and
+  // marked it 'ok' on return regardless — so a queued sync would have shown on
+  // Data health as a connector that reported successfully.
+  const source = readFileSync(new URL("../lib/db/client.ts", import.meta.url), "utf8");
+  assert.match(
+    source,
+    /if \(skipped\) \{[\s\S]*?DELETE FROM sync_runs WHERE id = \$\{id\}/,
+    "recordSync must remove its own row when the work reports a skip",
+  );
+
+  // And every caller must pass the flag through, or the deletion never fires.
+  for (const [file, needle] of [
+    ["../app/api/cron/all/route.ts", /skipped: true/],
+    ["../app/api/cron/commerce/route.ts", /skipped: busy/],
+  ] as const) {
+    const text = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.match(text, needle, `${file} must tell recordSync about a skip`);
+  }
+
+  // The repair path records into sync_state rather than sync_runs, and must
+  // not mark a skipped repair successful.
+  const repair = readFileSync(new URL("../lib/sync/repair-geography.ts", import.meta.url), "utf8");
+  assert.match(
+    repair,
+    /outcome\.skipped \? undefined : releaseSync\(job, true\)/,
+    "a skipped repair must not be released as a success",
+  );
+});
+
+test(`[${ZONE}] every route that can hold the lease is bounded well below it`, () => {
+  // The lease is five minutes and there is no write fencing, so the guarantee
+  // rests on the platform killing a holder first. If any of these ever loses
+  // its maxDuration, or gains one above the lease, that guarantee is gone.
+  const LEASE_MINUTES = 5;
+  for (const file of [
+    "../app/api/cron/all/route.ts",
+    "../app/api/cron/commerce/route.ts",
+    "../app/api/admin/backfill/route.ts",
+    "../app/api/metrics/daily/route.ts",
+    "../app/api/metrics/order-geography/route.ts",
+  ]) {
+    const text = readFileSync(new URL(file, import.meta.url), "utf8");
+    const found = /export const maxDuration = (\d+)/.exec(text);
+    assert.ok(found, `${file} must declare maxDuration — the default would be unbounded by this check`);
+    const seconds = Number(found[1]);
+    assert.ok(
+      seconds * 3 <= LEASE_MINUTES * 60,
+      `${file} runs up to ${seconds}s against a ${LEASE_MINUTES}min lease — too little margin`,
+    );
+  }
+});

@@ -53,7 +53,13 @@ export function requireSql(): SqlClient {
  */
 export async function recordSync<T>(
   connector: string,
-  work: () => Promise<{ result: T; rowsWritten: number }>,
+  /**
+   * `skipped` means nothing ran — another writer held the lease — so no run is
+   * recorded at all. Marking it 'ok' would tell the Data health screen the
+   * connector reported when it did not, and marking it 'failed' would say it
+   * broke when it was simply queued. The previous run stays the truth.
+   */
+  work: () => Promise<{ result: T; rowsWritten: number; skipped?: boolean }>,
 ): Promise<T> {
   const sql = getSql();
   const startedAt = Date.now();
@@ -70,7 +76,12 @@ export async function recordSync<T>(
   const id = (inserted[0] as { id: number }).id;
 
   try {
-    const { result, rowsWritten } = await work();
+    const { result, rowsWritten, skipped } = await work();
+    if (skipped) {
+      // Remove the row this call opened: there is no run to report.
+      await sql`DELETE FROM sync_runs WHERE id = ${id}`;
+      return result;
+    }
     await sql`
       UPDATE sync_runs
       SET status = 'ok',

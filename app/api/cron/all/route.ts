@@ -78,7 +78,10 @@ export async function GET(request: NextRequest) {
         // and the next scheduled run picks it up.
         if (result?.skipped) {
           skipped.add(name);
-          return { result, rowsWritten: 0 };
+          // Passed on, so recordSync writes no run at all. Without it the Data
+          // health screen would read a queued sync as a connector that
+          // reported successfully.
+          return { result, rowsWritten: 0, skipped: true };
         }
 
         // Raised after the writes, so Shopify's rows are kept and the run is
