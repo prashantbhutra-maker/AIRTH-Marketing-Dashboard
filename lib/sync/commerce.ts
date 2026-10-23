@@ -7,7 +7,7 @@
  */
 
 import { requireSql } from "@/lib/db/client";
-import { upsert, clearRange, clearSharedColumns, dropEmptyRows } from "@/lib/db/upsert";
+import { upsert, clearRange, replaceRange, clearSharedColumns, dropEmptyRows } from "@/lib/db/upsert";
 import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
 import { isPaidFrom } from "@/lib/metrics/attribution";
@@ -236,9 +236,10 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   if (shiprocketResult.status === "fulfilled") {
     await clearRange(sql, "commerce_daily", startDate, endDate, { column: "source", value: "shiprocket" });
   }
-  if (shopifyResult.status === "fulfilled") {
-    await clearRange(sql, "commerce_daily", startDate, endDate, { column: "source", value: "shopify" });
-  }
+  // Shopify's clear is no longer here: replaceRange does it in the same
+  // transaction as the write, so the range can never be left emptied by a
+  // write that failed after the delete. Shiprocket still uses the old pair
+  // until this one has proven itself on a real sync.
 
   if (shiprocketOrders.length > 0) {
     const byDate = new Map<string, {
@@ -304,7 +305,11 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   // not the other. Stored, the exclusion is a predicate the next page load
   // applies — and a mistake in the list costs a row in sales_channels rather
   // than a backfill.
-  if (shopifyAll.length > 0) {
+  //
+  // Written whenever Shopify answered, not only when it returned rows: a range
+  // whose every order stopped qualifying must still have its old rows cleared,
+  // and replaceRange's delete covers the whole range for exactly that reason.
+  if (shopifyResult.status === "fulfilled") {
     const byDateChannel = new Map<string, {
       date: string; channel: string;
       orders: number; revenue: number; cancelled: number; cancelledRevenue: number;
@@ -331,8 +336,11 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
       byDateChannel.set(rowKey, entry);
     }
 
-    rowsWritten += await upsert(sql, {
+    rowsWritten += await replaceRange(sql, {
       table: "commerce_daily",
+      startDate,
+      endDate,
+      scope: { column: "source", value: "shopify" },
       columns: [
         "date", "source", "channel", "orders", "revenue",
         "cancelled", "cancelled_revenue", "returned", "returned_revenue",

@@ -177,3 +177,159 @@ export async function dropEmptyRows(
     [startDate, endDate],
   );
 }
+
+/** One day earlier, on a YYYY-MM-DD string. Local to avoid a metrics import from the db layer. */
+function previousDay(date: string): string {
+  const [y, m, d] = date.split("-").map(Number);
+  const at = new Date(Date.UTC(y, m - 1, d - 1));
+  return at.toISOString().slice(0, 10);
+}
+
+export type ReplaceRangeOptions = UpsertOptions & {
+  startDate: string;
+  endDate: string;
+  /** Narrows the delete, e.g. { column: "source", value: "shopify" }. */
+  scope?: { column: string; value: string };
+  /** The date column, for a table that does not call it `date`. */
+  dateColumn?: string;
+};
+
+/**
+ * Replaces a date range atomically, one date boundary at a time.
+ *
+ * This supersedes calling clearRange() and then upsert(). Those were separate
+ * HTTP requests, each its own implicit transaction, and upsert() issues several
+ * of them when a range is large — so a failure after the delete and partway
+ * through the inserts destroyed the range with nothing to put back. The guard
+ * that already existed protects against a failed *fetch*; nothing protected
+ * against a failed *write*.
+ *
+ * Partitioned by date rather than wrapped whole, because Neon's HTTP transaction
+ * puts every statement into one request body: a year-long backfill would be
+ * hundreds of thousands of bound parameters in a single request, and would fail
+ * wholesale rather than degrade. The property that actually matters is not that
+ * a whole sync is atomic — it is that **no single date is ever half-written**. A
+ * partition that fails leaves its dates holding their previous complete data,
+ * which is stale and correct rather than partial and wrong.
+ *
+ * The delete covers the full calendar range, including dates with no incoming
+ * rows. That is deliberate and is the behaviour clearRange() had: a date whose
+ * orders all stopped qualifying has to lose its old row, and an upsert cannot
+ * express a deletion.
+ */
+export async function replaceRange(
+  sql: SqlClient,
+  options: ReplaceRangeOptions,
+): Promise<number> {
+  const {
+    table, columns, conflict, rows, touchColumn = "synced_at", updateColumns,
+    startDate, endDate, scope, dateColumn = "date",
+  } = options;
+
+  // Identifiers come from call sites in this repo, never from input — but a
+  // table name cannot be a bound parameter, so they are checked, not trusted.
+  for (const name of [table, dateColumn, ...columns, ...(scope ? [scope.column] : [])]) {
+    if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`Unsafe identifier: ${name}`);
+  }
+
+  const dateAt = columns.indexOf(dateColumn);
+  if (dateAt === -1) {
+    // Without the date in the row there is no way to partition, and silently
+    // falling back to the non-atomic path would defeat the point of this.
+    throw new Error(`${table}: rows must carry ${dateColumn} to be replaced atomically`);
+  }
+
+  // Rows outside the requested range are written without being cleared, which
+  // is exactly what the clearRange + upsert pair did. Shopify's search window
+  // is deliberately wider than the range, so a few orders land a day either
+  // side; tightening that here would silently move numbers, which is a
+  // separate decision from making the write atomic.
+  const inRange = rows.filter((row) => {
+    const date = String(row[dateAt]);
+    return date >= startDate && date <= endDate;
+  });
+  const outsideRange = rows.filter((row) => {
+    const date = String(row[dateAt]);
+    return date < startDate || date > endDate;
+  });
+
+  const updatable = (updateColumns ?? columns).filter(
+    (column) => !conflict.includes(column) && column !== touchColumn,
+  );
+  const setClause = [
+    ...updatable.map((column) => `${column} = EXCLUDED.${column}`),
+    ...(touchColumn && !columns.includes(touchColumn) ? [`${touchColumn} = now()`] : []),
+  ].join(", ");
+
+  const insertFor = (chunk: UpsertOptions["rows"]) => {
+    const values: Array<string | number | boolean | null> = [];
+    const placeholders = chunk
+      .map((row) => `(${row.map((value) => { values.push(value); return `$${values.length}`; }).join(", ")})`)
+      .join(", ");
+    const text =
+      `INSERT INTO ${table} (${columns.join(", ")}) VALUES ${placeholders} ` +
+      `ON CONFLICT (${conflict.join(", ")}) ` +
+      (setClause ? `DO UPDATE SET ${setClause}` : "DO NOTHING");
+    return { text, values };
+  };
+
+  const byDate = new Map<string, UpsertOptions["rows"]>();
+  for (const row of inRange) {
+    const date = String(row[dateAt]);
+    const bucket = byDate.get(date);
+    if (bucket) bucket.push(row);
+    else byDate.set(date, [row]);
+  }
+
+  // Contiguous sub-ranges closed at a date boundary, once the next date would
+  // push the transaction past the budget. A single date that exceeds it on its
+  // own still goes in one transaction: splitting a date is the thing this
+  // exists to prevent, and an oversized request fails safely — the transaction
+  // aborts and that date keeps what it had.
+  const partitions: Array<{ from: string; to: string; rows: UpsertOptions["rows"] }> = [];
+  let from = startDate;
+  let carried: UpsertOptions["rows"] = [];
+  for (const date of [...byDate.keys()].sort()) {
+    const next = byDate.get(date)!;
+    if (carried.length && (carried.length + next.length) * columns.length > MAX_PARAMS) {
+      partitions.push({ from, to: previousDay(date), rows: carried });
+      from = date;
+      carried = [];
+    }
+    carried = carried.concat(next);
+  }
+  // The tail always runs to endDate, so dates after the last row are cleared.
+  partitions.push({ from, to: endDate, rows: carried });
+
+  const deleteSql =
+    `DELETE FROM ${table} WHERE ${dateColumn} BETWEEN $1::date AND $2::date` +
+    (scope ? ` AND ${scope.column} = $3` : "");
+
+  let written = 0;
+  for (const partition of partitions) {
+    const perChunk = Math.max(1, Math.floor(MAX_PARAMS / columns.length));
+    // One request, one transaction: the delete and every insert for these
+    // dates commit together or not at all.
+    await sql.transaction((txn) => {
+      const queries = [
+        txn.query(
+          deleteSql,
+          scope ? [partition.from, partition.to, scope.value] : [partition.from, partition.to],
+        ),
+      ];
+      for (let at = 0; at < partition.rows.length; at += perChunk) {
+        const { text, values } = insertFor(partition.rows.slice(at, at + perChunk));
+        queries.push(txn.query(text, values));
+      }
+      return queries;
+    });
+    written += partition.rows.length;
+  }
+
+  // Outside the cleared range, so plain upserts — same as before.
+  if (outsideRange.length) {
+    written += await upsert(sql, { ...options, rows: outsideRange });
+  }
+
+  return written;
+}
