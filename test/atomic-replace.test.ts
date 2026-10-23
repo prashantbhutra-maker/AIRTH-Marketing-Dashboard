@@ -546,3 +546,30 @@ test(`[${ZONE}] a skipped repair is not stuck, only briefly throttled`, () => {
   // count and record a repair that never happened.
   assert.match(repair, /outcome\.skipped \? undefined : releaseSync\(job, true\)/);
 });
+
+test(`[${ZONE}] the geography write is as atomic as the ledger's`, () => {
+  // Stage B re-syncs twenty-two months. Before this, the geography half was
+  // clearRange() then upsert() — two requests, the delete committed before the
+  // write began — so a failure between them left the range empty rather than
+  // merely stale. That is a worse outcome than the drift being repaired.
+  const sync = readFileSync(new URL("../lib/sync/commerce.ts", import.meta.url), "utf8");
+
+  assert.ok(
+    !/clearRange\(sql, "order_geo_daily"/.test(sync),
+    "order_geo_daily must not be cleared separately from its write",
+  );
+  assert.match(
+    sync,
+    /return replaceRange\(sql, \{\s*table: "order_geo_daily"/,
+    "the geography write must go through replaceRange",
+  );
+  // Scoped to the source being written, so a Shopify repair cannot delete
+  // Shiprocket's rows for the same dates.
+  assert.match(sync, /scope: \{ column: "source", value: source \}/);
+
+  // And the early return on an empty result had to go with it: a range that
+  // legitimately has no orders still needs its old rows cleared, and the
+  // empty-replacement guard is what tells that apart from a short fetch.
+  const fn = sync.slice(sync.indexOf("const writeOrderGeography"), sync.indexOf("// ------------------------------------------------------- traffic orders"));
+  assert.ok(!/if \(orders\.length === 0\) return 0;/.test(fn), "no early return past the clear");
+});

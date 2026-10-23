@@ -562,8 +562,6 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
       revenue: number; refunded?: number; cancelled: boolean; returned?: boolean;
     }>,
   ) => {
-    if (orders.length === 0) return 0;
-
     const byOrderPlace = new Map<string, {
       date: string; state: string; city: string; pincode: string; channel: string;
       orders: number; revenue: number; cancelled: number; cancelledRevenue: number;
@@ -605,8 +603,27 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
       byOrderPlace.set(placeKey, entry);
     }
 
-    return upsert(sql, {
+    /*
+     * Atomic per date, exactly as the ledger is.
+     *
+     * This was clearRange() followed by upsert() — two requests, each its own
+     * transaction, with the delete committed before the write began. A failure
+     * between them left the range empty: not drifted, gone. That is a worse
+     * outcome than the drift Stage B exists to repair, and Stage B would have
+     * run twenty-two months through it.
+     *
+     * replaceRange puts the delete and the inserts for a set of dates in one
+     * transaction, so a failed month leaves its dates holding the rows they
+     * already had. The empty-replacement guard comes with it, which is why the
+     * early return on no orders is gone: a range that legitimately has none
+     * still needs its old rows cleared, and the guard is what tells that apart
+     * from a fetch that came back short.
+     */
+    return replaceRange(sql, {
       table: "order_geo_daily",
+      startDate,
+      endDate,
+      scope: { column: "source", value: source },
       columns: [
         "date", "source", "state", "city", "pincode", "channel", "orders", "revenue",
         "cancelled", "cancelled_revenue", "returned", "returned_revenue",
@@ -641,11 +658,11 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
   // was reaching for: deleting a day and then failing to refill it would turn
   // an outage into data loss.
   if (shiprocketResult.status === "fulfilled") {
-    await clearRange(sql, "order_geo_daily", startDate, endDate, { column: "source", value: "shiprocket" });
+    // The clear now happens inside replaceRange, in the same transaction as
+    // the write, so there is no window where this range is empty.
     rowsWritten += await writeOrderGeography("shiprocket", shiprocketOrders);
   }
   if (shopifyResult.status === "fulfilled") {
-    await clearRange(sql, "order_geo_daily", startDate, endDate, { column: "source", value: "shopify" });
     // All of them, tagged. The exclusion is now the reader's to apply.
     rowsWritten += await writeOrderGeography("shopify", shopifyAll);
   }
