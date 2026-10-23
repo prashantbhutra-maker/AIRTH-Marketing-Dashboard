@@ -130,6 +130,10 @@ test(`[${ZONE}] the coverage survey costs no Shopify call and has no range limit
   // history by design, and capping it would defeat the purpose.
   const route = read("app/api/admin/reconcile/route.ts");
   const coverageAt = route.indexOf('coverage") === "1"');
-  const capAt = route.indexOf("MAX_WINDOW_DAYS");
-  assert.ok(coverageAt > 0 && coverageAt < capAt, "the survey must return before the range check");
+  // Against the check, not the declaration: the constant is defined at the top
+  // of the file, so matching its first occurrence compares the survey to a
+  // line that has nothing to do with enforcement.
+  const capAt = route.indexOf("if (span > MAX_WINDOW_DAYS)");
+  assert.ok(coverageAt > 0 && capAt > 0);
+  assert.ok(coverageAt < capAt, "the survey must return before the range check");
 });
