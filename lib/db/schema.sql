@@ -36,6 +36,29 @@ CREATE TABLE IF NOT EXISTS commerce_daily (
   PRIMARY KEY (date, source)
 );
 
+-- Moved up from further down this file, where it used to sit.
+--
+-- daily_rollup and commerce_daily_counted both read these columns, and both
+-- are created above the point these were added — so the schema could not
+-- build a database from scratch at all. It only ever worked because every
+-- database it had been run against already had the columns from an earlier
+-- version, which hid the ordering for as long as nobody needed a new
+-- environment. A view expands `SELECT c.*` once, when it is created, so a
+-- column added after it is invisible to it until something recreates it.
+-- What a cancellation removed, not merely that one happened.
+--
+-- COD orders are confirmed by phone the next day and a share of them are
+-- cancelled on that call. Revenue already excludes them, so the daily total was
+-- correct — but the amount withdrawn was nowhere on the screen, and in August
+-- that was Rs 2.49L against Rs 8.17L kept: a quarter of gross, invisible.
+--
+-- The figure has to come from Shiprocket. Shopify reports a cancelled order's
+-- current total as zero, so it can say that one was cancelled and not what it
+-- was worth.
+ALTER TABLE commerce_daily ADD COLUMN IF NOT EXISTS cancelled_revenue numeric(14,2) NOT NULL DEFAULT 0;
+ALTER TABLE commerce_daily ADD COLUMN IF NOT EXISTS returned_revenue numeric(14,2) NOT NULL DEFAULT 0;
+
+
 CREATE TABLE IF NOT EXISTS sessions_daily (
   date        date        NOT NULL PRIMARY KEY,
   sessions    bigint      NOT NULL DEFAULT 0,
@@ -551,19 +574,6 @@ ALTER TABLE news_items ADD COLUMN IF NOT EXISTS story_key text;
 -- are cleared rather than backfilled. News is re-crawled continuously; nothing
 -- of value is lost.
 DELETE FROM news_items WHERE story_key IS NULL;
-
--- What a cancellation removed, not merely that one happened.
---
--- COD orders are confirmed by phone the next day and a share of them are
--- cancelled on that call. Revenue already excludes them, so the daily total was
--- correct — but the amount withdrawn was nowhere on the screen, and in August
--- that was Rs 2.49L against Rs 8.17L kept: a quarter of gross, invisible.
---
--- The figure has to come from Shiprocket. Shopify reports a cancelled order's
--- current total as zero, so it can say that one was cancelled and not what it
--- was worth.
-ALTER TABLE commerce_daily ADD COLUMN IF NOT EXISTS cancelled_revenue numeric(14,2) NOT NULL DEFAULT 0;
-ALTER TABLE commerce_daily ADD COLUMN IF NOT EXISTS returned_revenue numeric(14,2) NOT NULL DEFAULT 0;
 
 -- The identity of a news row is the story, not the article that carried it.
 --
