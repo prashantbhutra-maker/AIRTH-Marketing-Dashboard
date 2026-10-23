@@ -140,16 +140,26 @@ async function accessToken(): Promise<string> {
  * Shopify signals throttling with a 200 response containing an errors array,
  * so the generic HTTP retry never sees it. Detected and retried here instead.
  */
-async function graphql(variables: Record<string, unknown>): Promise<OrdersResponse> {
+/**
+ * One GraphQL call, with Shopify's throttling handled once.
+ *
+ * Generic over the response and taking the document as an argument, so a
+ * second query — the order count — reuses the same token handling, retry and
+ * error check rather than growing a parallel copy of them that drifts.
+ */
+async function graphql<T extends { errors?: Array<{ message?: string }> } = OrdersResponse>(
+  variables: Record<string, unknown>,
+  document: string = ORDERS_QUERY,
+): Promise<T> {
   const token = await accessToken();
 
   for (let attempt = 1; attempt <= 4; attempt++) {
-    const body = await requestJson<OrdersResponse>({
+    const body = await requestJson<T>({
       platform: "shopify",
       url: `https://${storeDomain()}/admin/api/${API_VERSION}/graphql.json`,
       method: "POST",
       headers: { "X-Shopify-Access-Token": token },
-      body: { query: ORDERS_QUERY, variables },
+      body: { query: document, variables },
       timeoutMs: 30_000,
       attempts: 2,
     });
@@ -262,8 +272,58 @@ export type NormalisedOrder = {
  * trimmed after conversion. Querying the exact range instead silently drops the
  * first few hours of each day.
  */
+/**
+ * Shopify's own count of orders in a window, as an independent check.
+ *
+ * `ordersCount` answers the one question pagination cannot answer about
+ * itself: how many orders should have come back. A fetch that stops early
+ * still looks well formed, and comparing its total against our own stored
+ * total only says the two disagree — not which is wrong.
+ *
+ * `precision` is the whole point and is returned rather than assumed. Shopify
+ * caps the count (10,000 by default) and a filtered count is not guaranteed
+ * exact, so anything other than EXACT is a hint, not a verdict. The caller is
+ * expected to treat it that way.
+ *
+ * Uses the same `query` string as fetchOrders, so the two cover identical
+ * boundaries. A count over a different window would be worse than no count:
+ * it would look authoritative and disagree for a reason that is not a fault.
+ */
+/**
+ * The window both the fetch and the count run over.
+ *
+ * Deliberately a day early and two days late: orders are filed by their
+ * Asia/Kolkata calendar date, and a UTC-bounded search would drop the ones
+ * either side of midnight. Shared so a count can never be taken over a
+ * different window than the fetch it is checking.
+ */
+function ordersSearch(startDate: string, endDate: string): string {
+  return `created_at:>='${shiftDays(startDate, -1)}' created_at:<'${shiftDays(endDate, 2)}'`;
+}
+
+export async function fetchOrderCount(
+  startDate: string,
+  endDate: string,
+): Promise<{ count: number; precision: string; search: string }> {
+  const search = ordersSearch(startDate, endDate);
+  const body = await graphql<{
+    errors?: Array<{ message?: string }>;
+    data?: { ordersCount?: { count?: number; precision?: string } };
+  }>(
+    { search },
+    `query OrderCount($search: String) {
+       ordersCount(query: $search) { count precision }
+     }`,
+  );
+  const result = body.data?.ordersCount;
+  if (!result || typeof result.count !== "number") {
+    throw new Error("Shopify returned no ordersCount.");
+  }
+  return { count: result.count, precision: String(result.precision ?? "UNKNOWN"), search };
+}
+
 export async function fetchOrders(startDate: string, endDate: string): Promise<NormalisedOrder[]> {
-  const search = `created_at:>='${shiftDays(startDate, -1)}' created_at:<'${shiftDays(endDate, 2)}'`;
+  const search = ordersSearch(startDate, endDate);
   // Keyed by id. Cursor pagination is stable under inserts, unlike Shiprocket's
   // offset pages — but a duplicate here would inflate revenue just as silently,
   // and the guard costs nothing.

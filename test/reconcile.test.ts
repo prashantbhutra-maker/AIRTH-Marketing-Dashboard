@@ -1,0 +1,111 @@
+/**
+ * The reconciliation must never write.
+ *
+ * Its whole value is that it can be pointed at production and the worst it can
+ * do is take time. That is a property of the code, not an intention, so it is
+ * asserted against the source: a future edit that reaches for syncCommerce
+ * because it is convenient would turn a diagnostic into a backfill.
+ */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readFileSync } from "node:fs";
+
+const ZONE = process.env.TZ ?? "(unset)";
+const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+
+test(`[${ZONE}] the reconciliation contains no write of any kind`, () => {
+  const source = read("lib/insights/reconcile.ts");
+
+  for (const forbidden of [
+    "upsert(", "replaceRange(", "clearRange(", "clearSharedColumns(", "dropEmptyRows(",
+    "syncCommerce(", "acquireLease(", "INSERT ", "UPDATE ", "DELETE ",
+  ]) {
+    assert.ok(
+      !source.includes(forbidden),
+      `reconcile.ts must not contain ${forbidden.trim()} — it is read-only by construction`,
+    );
+  }
+
+  // It must reach the connector directly. Going through the sync would clear
+  // and rewrite the very range it is supposed to be observing.
+  assert.match(source, /shopify\.fetchOrders\(/);
+  assert.ok(!source.includes('from "@/lib/sync/'), "it must not import the sync layer at all");
+});
+
+test(`[${ZONE}] the endpoint is GET-only and bounded`, () => {
+  const route = read("app/api/admin/reconcile/route.ts");
+  assert.match(route, /export async function GET/);
+  assert.ok(!/export async function POST/.test(route), "a POST would imply it fixes what it finds");
+  assert.match(route, /requireSession/);
+  assert.match(route, /MAX_WINDOW_DAYS/, "an unbounded window would be stopped mid-fetch");
+});
+
+test(`[${ZONE}] Shopify's count is only conclusive at exact precision`, () => {
+  const source = read("lib/insights/reconcile.ts");
+  // Shopify caps counts and does not guarantee exactness on a filtered query,
+  // so anything else has to be a hint. Treating it as a verdict would turn a
+  // documented approximation into a false discrepancy.
+  assert.match(source, /conclusive: counted\.precision === "EXACT"/);
+  assert.match(source, /not exact — treat it as corroboration rather than a verdict/);
+});
+
+test(`[${ZONE}] the count and the fetch run over the same window`, () => {
+  // A count over a different span would look authoritative and disagree for a
+  // reason that is not a fault.
+  const connector = read("lib/connectors/shopify.ts");
+  const uses = [...connector.matchAll(/ordersSearch\(startDate, endDate\)/g)];
+  assert.equal(uses.length, 2, "both fetchOrders and fetchOrderCount must use the shared window");
+});
+
+test(`[${ZONE}] no customer information is read or returned`, () => {
+  const source = read("lib/insights/reconcile.ts");
+  // Checked against the code, not the prose: the comments discuss these words
+  // precisely because the file avoids them, and a naive scan would flag the
+  // explanation rather than a use.
+  const code = source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split("\n")
+    .map((line) => line.replace(/\/\/.*$/, ""))
+    .join("\n");
+
+  // Order names like "#17592" are references, not people. Anything that could
+  // identify a customer must not appear.
+  for (const field of ["email", "phone", "firstName", "lastName", "address1", "customer."]) {
+    assert.ok(!code.includes(field), `reconcile.ts must not touch ${field}`);
+  }
+  assert.match(source, /A reference, not a person/);
+});
+
+test(`[${ZONE}] Shiprocket fallback dates are reported, not counted as discrepancies`, () => {
+  const source = read("lib/insights/reconcile.ts");
+  // A date the dashboard shows from Shiprocket will differ from Shopify for a
+  // reason that is not a fault, and reading it as one would bury the real gaps.
+  assert.match(source, /revenue_source = 'shiprocket'/);
+  assert.match(source, /a source difference, not a Shopify discrepancy/);
+});
+
+test(`[${ZONE}] discrepancies are candidates, never confirmed`, () => {
+  const source = read("lib/insights/reconcile.ts");
+  // The store holds daily totals per channel and no order references, so when
+  // a date is one order short there is no way to say which order is missing.
+  // Naming them would invent a precision the data cannot carry.
+  assert.ok(!source.includes("unaccountedOrders"), "nothing may claim an order is unaccounted for");
+  assert.match(source, /possibleDiscrepancies/);
+  assert.match(source, /Candidates, never confirmed/);
+  assert.match(source, /candidates: inRange/, "candidates must be every order on the date, not a guess");
+});
+
+test(`[${ZONE}] the screen comparison costs no Shopify call`, () => {
+  const source = read("lib/insights/reconcile.ts");
+  const start = source.indexOf("export async function compareScreens");
+  const end = source.indexOf("export async function reconcile");
+  const body = start < end ? source.slice(start, end) : source.slice(start);
+  // T-21 must stay cheap enough to run continuously. A fetch in here would
+  // make an invariant into an audit.
+  assert.ok(!body.includes("shopify."), "compareScreens must not call the connector");
+  assert.match(body, /commerce_daily_counted[\s\S]*order_geo_daily_counted/);
+  // A date in one table and not the other is the loudest disagreement there
+  // is; an inner join would silently drop it.
+  assert.match(body, /FULL JOIN/);
+});
