@@ -108,6 +108,51 @@ const round = (value: number) => Math.round(value * 100) / 100;
  * No Shopify call and no range limit: this is a survey, and its job is to say
  * which months deserve a fetch rather than to fetch them all.
  */
+export async function affectedDates(): Promise<Array<{
+  date: string; orderGap: number; revenueGap: number; shape: string;
+}>> {
+  const sql = getSql();
+  if (!sql) throw new Error("No database is configured.");
+
+  const rows = await sql`
+    WITH ledger AS (
+      SELECT date, SUM(orders)::int AS orders, SUM(revenue)::float AS revenue
+      FROM commerce_daily_counted WHERE source = 'shopify' AND counted GROUP BY date
+    ), geography AS (
+      SELECT date, SUM(orders)::int AS orders, SUM(revenue)::float AS revenue
+      FROM order_geo_daily_counted WHERE source = 'shopify' AND counted GROUP BY date
+    )
+    SELECT to_char(COALESCE(l.date, g.date), 'YYYY-MM-DD') AS day,
+           COALESCE(g.orders, 0) - COALESCE(l.orders, 0)   AS order_gap,
+           COALESCE(g.revenue, 0) - COALESCE(l.revenue, 0) AS revenue_gap
+    FROM ledger l FULL JOIN geography g ON g.date = l.date
+    WHERE COALESCE(g.orders, 0) <> COALESCE(l.orders, 0)
+       OR abs(COALESCE(g.revenue, 0) - COALESCE(l.revenue, 0)) > 1
+    ORDER BY 1
+  `;
+
+  return rows.map((row) => {
+    const orderGap = Number(row.order_gap) || 0;
+    const revenueGap = round(Number(row.revenue_gap) || 0);
+    /*
+     * Classified, so a third mechanism cannot hide inside a total.
+     *
+     * Duplicates move the order count upward and carry revenue with them. The
+     * gross-of-refunds era leaves counts exact and only inflates money. Any
+     * other combination — geography short of the ledger, or money missing —
+     * is neither, and has to be looked at rather than swept into a batch with
+     * the two that are understood.
+     */
+    const shape =
+      orderGap > 0 && revenueGap > 0 ? "duplicate rows"
+      : orderGap === 0 && revenueGap > 0 ? "revenue gross of refunds"
+      : orderGap < 0 ? "geography missing orders"
+      : revenueGap < 0 ? "geography missing revenue"
+      : "unexplained";
+    return { date: String(row.day), orderGap, revenueGap, shape };
+  });
+}
+
 export async function monthlyScreenAudit(): Promise<Array<{
   month: string;
   ledgerOrders: number; ledgerRevenue: number;

@@ -10,7 +10,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import {
-  reconcile, compareScreens, channelCoverage, monthlyScreenAudit, channelBreakdown,
+  reconcile, compareScreens, channelCoverage, monthlyScreenAudit, channelBreakdown, affectedDates,
 } from "@/lib/insights/reconcile";
 import { isValidDate, daysBetween } from "@/lib/dashboard/range";
 
@@ -39,8 +39,13 @@ export async function GET(request: NextRequest) {
     // Every month's two screens, from the store alone. No range limit: a survey
     // whose job is to say which months deserve a fetch.
     if (request.nextUrl.searchParams.get("audit") === "1") {
+      const detail = request.nextUrl.searchParams.get("detail") === "1";
       return NextResponse.json(
-        { ok: true, readOnly: true, audit: await monthlyScreenAudit() },
+        {
+          ok: true, readOnly: true,
+          audit: await monthlyScreenAudit(),
+          ...(detail ? { dates: await affectedDates() } : {}),
+        },
         { headers: { "Cache-Control": "private, no-store" } },
       );
     }
