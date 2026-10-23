@@ -94,11 +94,29 @@ export async function POST(request: NextRequest) {
     const began = Date.now();
     const result = await recordSync(`backfill:${connector}`, async () => {
       const outcome = (await CONNECTORS[connector](start, end)) as
-        { rowsWritten?: number; warnings?: string[] };
+        { rowsWritten?: number; warnings?: string[]; skipped?: boolean };
       return { result: outcome, rowsWritten: Number(outcome?.rowsWritten) || 0 };
     });
 
-    const outcome = result as { rowsWritten?: number; warnings?: string[] };
+    const outcome = result as { rowsWritten?: number; warnings?: string[]; skipped?: boolean };
+
+    // Said plainly rather than reported as a zero-row success. Maintenance
+    // walks a range month by month, so a silent "0 rows" would look like a
+    // month with no data and the operator would move on past it.
+    if (outcome?.skipped) {
+      return NextResponse.json(
+        {
+          ok: false,
+          connector,
+          range: { start, end },
+          skipped: true,
+          error:
+            "Another sync is already writing this data, so nothing was fetched. " +
+            "Nothing was lost — wait a moment and run this month again.",
+        },
+        { status: 409 },
+      );
+    }
 
     return NextResponse.json({
       ok: true,

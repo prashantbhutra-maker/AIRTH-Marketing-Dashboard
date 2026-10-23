@@ -13,6 +13,7 @@ import * as shopify from "@/lib/connectors/shopify";
 import { isPaidFrom } from "@/lib/metrics/attribution";
 import { allowedChannelNames, normaliseChannel } from "@/lib/metrics/sales-channel";
 import { salesChannels } from "@/lib/sources/postgres";
+import { acquireLease, releaseLease } from "./coordination";
 import { canonicalCity, canonicalState } from "@/lib/metrics/place";
 
 export type CommerceSyncResult = {
@@ -28,6 +29,15 @@ export type CommerceSyncResult = {
    * a clean success.
    */
   officialFailed: boolean;
+  /**
+   * Another run held the lease, so this one did nothing.
+   *
+   * Reported rather than thrown. A caller that treats it as a failure backs
+   * off progressively, so a long backfill would push the dashboard's own
+   * refresh out to over an hour — punishing the reader for a sync that was
+   * working correctly.
+   */
+  skipped?: boolean;
 };
 
 /**
@@ -81,7 +91,79 @@ export function attributionFromOrders(
   return attribution;
 }
 
+/** One name for every commerce writer, so they all queue behind each other. */
+const COMMERCE_LEASE = "commerce-write";
+
+/**
+ * Long enough to cover a real sync, short enough that a crash costs a wait.
+ *
+ * Nothing here can run past the route's maxDuration of 60 seconds, so five
+ * minutes is several times the longest possible holder. A function killed
+ * mid-sync frees the lease by expiry rather than blocking every later run.
+ */
+const LEASE_MINUTES = 5;
+
+/**
+ * Syncs commerce, with every writer queued behind one lease.
+ *
+ * The lease lives here rather than at the call sites because there are four of
+ * them — the nightly cron, the dashboard's pull-on-read, the geography
+ * self-repair and the manual backfill — and the one that mattered had no
+ * coordination at all. Put at the entrance, none of them can forget it, and a
+ * fifth added later inherits it.
+ *
+ * claimSync does not do this and never did. It asks whether a run was
+ * *started* recently, which stops a stampede; once its interval passes a
+ * second run may begin while the first is still writing, and cron/all claims
+ * with an interval of zero. Two runs over the same dates no longer corrupt a
+ * row — each date is replaced atomically — but they do fetch twice and can
+ * leave one table written from one run and another from the other, which is
+ * precisely the drift the geography screen reports.
+ *
+ * ---------------------------------------------------------------------------
+ * The limitation, stated rather than discovered later
+ *
+ * This lock is global to commerce, not scoped to a date range. A backfill of
+ * January blocks a nightly sync of this week even though the two ranges never
+ * meet. That is deliberate: range locking needs an overlap predicate, a second
+ * table and a story for partial overlap, and the problem it would solve — two
+ * writers, disjoint dates, at the same moment — needs a second person running
+ * a backfill while the cron fires. Backfills are run by hand from Maintenance,
+ * a month at a time, each under a minute. A blocked run says so and is retried.
+ *
+ * Range scoping is the upgrade if that ever becomes a real cost. It is not one
+ * now, and a simple lock that is obviously correct beats a clever one that is
+ * only probably correct.
+ *
+ * Also scoped to commerce alone. syncAnalytics writes the sessions half of
+ * geo_daily and traffic_daily, and syncAds writes the platform tables; neither
+ * takes this lease. They do not collide — analytics owns channel = '' rows and
+ * different columns, ads owns different tables entirely — but if a future
+ * change has them write the same rows as commerce, they will need to join this
+ * lease rather than rely on that separation holding.
+ */
 export async function syncCommerce(startDate: string, endDate: string): Promise<CommerceSyncResult> {
+  // A database problem throws out of here rather than looking like a skip.
+  const lease = await acquireLease(COMMERCE_LEASE, LEASE_MINUTES);
+  if (!lease) {
+    return {
+      rowsWritten: 0, shiprocketOrders: 0, shopifyOrders: 0, officialFailed: false, skipped: true,
+      warnings: [
+        "Another commerce sync is already running, so this one did nothing. " +
+        "Nothing was written and nothing was lost; the data is as the other run leaves it.",
+      ],
+    };
+  }
+  try {
+    return await runCommerceSync(startDate, endDate);
+  } finally {
+    // Always, including on a throw: a lease kept after a failure would block
+    // every later run until it expired.
+    await releaseLease(lease);
+  }
+}
+
+async function runCommerceSync(startDate: string, endDate: string): Promise<CommerceSyncResult> {
   const sql = requireSql();
   const warnings: string[] = [];
   let rowsWritten = 0;

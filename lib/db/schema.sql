@@ -741,3 +741,23 @@ CREATE INDEX IF NOT EXISTS air_quality_daily_zone_idx ON air_quality_daily (zone
 -- deliberately drawn from.
 CREATE INDEX IF NOT EXISTS order_geo_daily_lower_city_idx ON order_geo_daily (lower(city), date);
 CREATE INDEX IF NOT EXISTS geo_daily_lower_city_idx ON geo_daily (lower(city), date);
+
+-- A lease, as distinct from a throttle.
+--
+-- last_attempt_at answers "was one started recently", which stops a stampede
+-- and nothing else: once the interval passes a second run may start while the
+-- first is still going, and cron/all claims with an interval of zero, so it
+-- excludes nothing at all. There has never been mutual exclusion here.
+--
+-- held_until answers "is one running now". A caller takes it for a bounded
+-- period and clears it on the way out; if the function is killed the lease
+-- expires on its own, so a crash costs a short wait rather than a stuck job.
+ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS held_until timestamptz;
+
+-- Who holds it, so only that holder can let go.
+--
+-- held_until alone is not mutual exclusion. If A's lease expires while A is
+-- still working, B takes it — and A, finishing later, would clear a lease it
+-- no longer owns and let C in beside B. A release that does not prove
+-- ownership can hand the lock to two writers at once.
+ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS held_by text;

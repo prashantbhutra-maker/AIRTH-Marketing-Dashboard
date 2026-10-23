@@ -36,7 +36,18 @@ let unavailable = "";
  * rolled back.
  */
 function adapt(instance: NonNullable<typeof db>): SqlClient {
-  const client = {
+  // Callable as a tagged template, because the real client is. Implementing
+  // only .query() and .transaction() made every tagged-template call throw,
+  // which the caller's try/catch turned into a quiet `false` — the second time
+  // a gap between this fake and the real driver hid the behaviour under test.
+  const tagged = async (strings: TemplateStringsArray, ...params: unknown[]) => {
+    const text = strings.reduce(
+      (acc, part, i) => acc + part + (i < params.length ? `$${i + 1}` : ""),
+      "",
+    );
+    return (await instance.query(text, params)).rows;
+  };
+  const client = Object.assign(tagged, {
     // Neon's sql.query() with arrayMode:false, fullResults:false resolves to the
     // ROWS, not to a result object. Returning PGlite's { rows } here made a
     // count read as undefined and silently disabled the empty-replacement
@@ -57,7 +68,7 @@ function adapt(instance: NonNullable<typeof db>): SqlClient {
       }
       return [];
     },
-  };
+  });
   return client as unknown as SqlClient;
 }
 
@@ -286,4 +297,163 @@ test(`[${ZONE}] the Shopify sync never opts out of the guard`, () => {
     !/allowEmptyReplacement/.test(sync),
     "lib/sync/commerce.ts must not opt out of the empty-replacement guard",
   );
+});
+
+// ───────────────────────────────────────────────────────────── T-04: the lease
+
+const lease = async () => await import("../lib/sync/coordination.ts");
+
+test(`[${ZONE}] ten simultaneous attempts produce exactly one holder`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // Ten serverless instances arriving together, which is the shape that got
+  // the Shiprocket account blocked in the first place.
+  const { acquireLease, releaseLease } = await lease();
+  await db!.exec(`DELETE FROM sync_state WHERE job = 'L1'`);
+
+  const held = (await Promise.all(
+    Array.from({ length: 10 }, () => acquireLease("L1", 5, sql)),
+  )).filter(Boolean);
+  assert.equal(held.length, 1, "exactly one caller may win");
+
+  assert.equal(await acquireLease("L1", 5, sql), null, "still held");
+  await releaseLease(held[0]!, sql);
+  const next = await acquireLease("L1", 5, sql);
+  assert.ok(next, "freed, so the next caller wins");
+  await releaseLease(next, sql);
+});
+
+test(`[${ZONE}] an expired lease can be taken by someone else`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // A function killed mid-sync never reaches its release, so the lease has to
+  // lapse on its own or that job is blocked until somebody notices.
+  const { acquireLease } = await lease();
+  await db!.exec(`DELETE FROM sync_state WHERE job = 'L2'`);
+  assert.ok(await acquireLease("L2", 5, sql));
+  assert.equal(await acquireLease("L2", 5, sql), null, "held");
+  await db!.exec(`UPDATE sync_state SET held_until = now() - interval '1 minute' WHERE job = 'L2'`);
+  assert.ok(await acquireLease("L2", 5, sql), "an expired lease must be takeable");
+});
+
+test(`[${ZONE}] a previous owner cannot release the new owner's lease`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // The bug this token exists for, stated as a test.
+  //
+  // A's lease lapses while A is still working. B takes it. A then finishes and
+  // calls release. Without a token that clears B's lease and C starts beside
+  // B — two writers, from a lock that looked held the whole time.
+  const { acquireLease, releaseLease } = await lease();
+  await db!.exec(`DELETE FROM sync_state WHERE job = 'L3'`);
+
+  const a = await acquireLease("L3", 5, sql);
+  assert.ok(a);
+  await db!.exec(`UPDATE sync_state SET held_until = now() - interval '1 minute' WHERE job = 'L3'`);
+  const b = await acquireLease("L3", 5, sql);
+  assert.ok(b, "B takes the expired lease");
+
+  await releaseLease(a, sql);                       // A, finishing late
+  assert.equal(await acquireLease("L3", 5, sql), null,
+    "B must still hold it — A's release must be a no-op");
+
+  await releaseLease(b, sql);                       // the real owner
+  const c = await acquireLease("L3", 5, sql);
+  assert.ok(c, "once B lets go, the next caller wins");
+  await releaseLease(c, sql);
+});
+
+test(`[${ZONE}] a database failure is an error, not a skip`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // The two conditions must stay distinguishable. A blocked run is reported as
+  // skipped and leaves freshness alone; a database outage has to surface as a
+  // failure, or an unreachable database reads as a tidy "nothing to do".
+  const { acquireLease } = await lease();
+  const broken = Object.assign(
+    async () => { throw new Error("connection refused"); },
+    { query: async () => { throw new Error("connection refused"); } },
+  ) as unknown as SqlClient;
+
+  await assert.rejects(() => acquireLease("L4", 5, broken), /connection refused/);
+});
+
+test(`[${ZONE}] releasing never throws, because it runs in a finally`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // Throwing here would replace whatever real error sent us into the finally.
+  // The lease expires anyway, so the cost of a failed release is a wait.
+  const { releaseLease } = await lease();
+  const broken = Object.assign(
+    async () => { throw new Error("connection refused"); },
+    { query: async () => { throw new Error("connection refused"); } },
+  ) as unknown as SqlClient;
+
+  await releaseLease({ job: "L5", token: "x" }, broken);   // must not throw
+});
+
+test(`[${ZONE}] the lease is freed when the work throws`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // syncCommerce releases in a finally. Modelled here because the real one
+  // needs Shopify credentials; the property under test is the finally, not
+  // the sync.
+  const { acquireLease, releaseLease } = await lease();
+  await db!.exec(`DELETE FROM sync_state WHERE job = 'L6'`);
+
+  const held = await acquireLease("L6", 5, sql);
+  assert.ok(held);
+  await assert.rejects(async () => {
+    try { throw new Error("sync blew up"); } finally { await releaseLease(held, sql); }
+  }, /sync blew up/);
+
+  const after = await acquireLease("L6", 5, sql);
+  assert.ok(after, "a failed run must not leave the lease held");
+  await releaseLease(after, sql);
+});
+
+test(`[${ZONE}] a skipped run can be retried immediately once the holder lets go`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // A skip is not a failure, so nothing backs off. The moment the holder
+  // finishes, the next attempt succeeds.
+  const { acquireLease, releaseLease } = await lease();
+  await db!.exec(`DELETE FROM sync_state WHERE job = 'L7'`);
+  const first = await acquireLease("L7", 5, sql);
+  assert.ok(first);
+  assert.equal(await acquireLease("L7", 5, sql), null, "skipped");
+  assert.equal(await acquireLease("L7", 5, sql), null, "still skipped, no backoff applied");
+  await releaseLease(first, sql);
+  const retry = await acquireLease("L7", 5, sql);
+  assert.ok(retry, "retried immediately after release");
+  await releaseLease(retry, sql);
+});
+
+test(`[${ZONE}] the lease columns apply to a populated database`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // The migration runs against a sync_state that already holds rows from
+  // every job this system has ever run.
+  await db!.exec(`
+    INSERT INTO sync_state (job, last_attempt_at, last_success_at, consecutive_failures)
+    VALUES ('legacy-job', now() - interval '2 hours', now() - interval '2 hours', 3)
+    ON CONFLICT (job) DO NOTHING`);
+  for (const statement of schema) await db!.exec(statement);
+
+  const row = (await db!.query(
+    `SELECT consecutive_failures, held_until, held_by FROM sync_state WHERE job = 'legacy-job'`,
+  )).rows[0];
+  assert.equal(row.consecutive_failures, 3, "existing state must survive the migration");
+  assert.equal(row.held_until, null, "and start unheld");
+  assert.equal(row.held_by, null);
+});
+
+test(`[${ZONE}] the test client matches the real Neon client's surface`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // Twice now a gap between this double and the real driver hid the behaviour
+  // under test — first a { rows } wrapper, then a client that was not callable
+  // as a tagged template. Both failed open. So the shapes are compared
+  // directly, against a real client built from a dummy URL (constructing one
+  // opens no connection).
+  const { neon } = await import("@neondatabase/serverless");
+  const real = neon("postgresql://u:p@example.neon.tech/db");
+
+  assert.equal(typeof real, "function", "the real client is callable");
+  assert.equal(typeof sql, "function", "so the double must be too");
+  for (const member of ["query", "transaction"] as const) {
+    assert.equal(typeof (real as unknown as Record<string, unknown>)[member], "function", `real.${member}`);
+    assert.equal(typeof (sql as unknown as Record<string, unknown>)[member], "function", `double.${member}`);
+  }
 });

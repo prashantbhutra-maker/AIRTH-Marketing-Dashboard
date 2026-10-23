@@ -63,11 +63,16 @@ const store = globalThis as typeof globalThis & { __airthFreshInflight?: Promise
  * Throws if commerce fails, so the caller records a failure and backs off —
  * silently swallowing everything would let a broken connector look healthy.
  */
-async function runRefresh(): Promise<void> {
+async function runRefresh(): Promise<boolean> {
   const endDate = today();
   const startDate = shiftDays(endDate, -(REFRESH_DAYS - 1));
 
-  await syncCommerce(startDate, endDate);
+  const commerce = await syncCommerce(startDate, endDate);
+  // Another writer holds the lease. Not a success — nothing was fetched — and
+  // not a failure either: recording one would back the next attempt off
+  // progressively, so a long backfill would push the dashboard's own refresh
+  // out past an hour for no reason.
+  if (commerce.skipped) return false;
 
   const results = await Promise.allSettled([
     syncAnalytics(startDate, endDate),
@@ -76,6 +81,7 @@ async function runRefresh(): Promise<void> {
   for (const result of results) {
     if (result.status === "rejected") console.error("[freshness]", result.reason);
   }
+  return true;
 }
 
 /**
@@ -117,7 +123,7 @@ function schedule(): void {
       if (!(await claimSync(FRESHNESS_JOB, MIN_INTERVAL_MINUTES))) return;
 
       store.__airthFreshInflight = runRefresh()
-        .then(() => releaseSync(FRESHNESS_JOB, true))
+        .then((did) => (did ? releaseSync(FRESHNESS_JOB, true) : undefined))
         .catch(async (error) => {
           console.error("[freshness] refresh failed:", error);
           await releaseSync(FRESHNESS_JOB, false, error);

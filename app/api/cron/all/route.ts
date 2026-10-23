@@ -57,6 +57,7 @@ export async function GET(request: NextRequest) {
   await claimSync(FRESHNESS_JOB, 0);
 
   const outcome: Record<string, string> = {};
+  const skipped = new Set<string>();
   let anyFailed = false;
 
   // Recorded per connector, exactly as the individual cron routes do.
@@ -70,7 +71,15 @@ export async function GET(request: NextRequest) {
     try {
       await recordSync(name, async () => {
         const result = (await work()) as
-          { rowsWritten?: number; officialFailed?: boolean; warnings?: string[] } | undefined;
+          { rowsWritten?: number; officialFailed?: boolean; warnings?: string[]; skipped?: boolean } | undefined;
+
+        // Another writer held the lease. Nothing ran, so this is neither a
+        // success to record nor a failure to back off from — it is reported
+        // and the next scheduled run picks it up.
+        if (result?.skipped) {
+          skipped.add(name);
+          return { result, rowsWritten: 0 };
+        }
 
         // Raised after the writes, so Shopify's rows are kept and the run is
         // still marked failed. A sync whose source of truth did not answer has
@@ -81,7 +90,7 @@ export async function GET(request: NextRequest) {
         }
         return { result, rowsWritten: Number(result?.rowsWritten) || 0 };
       });
-      outcome[name] = "ok";
+      outcome[name] = skipped.has(name) ? "skipped — another run holds the lease" : "ok";
     } catch (error) {
       anyFailed = true;
       outcome[name] = error instanceof Error ? error.message.slice(0, 200) : "failed";
@@ -108,7 +117,11 @@ export async function GET(request: NextRequest) {
   // Commerce is the one that must work; the rest are enrichment. Recording
   // success on a partial run keeps the dashboard from re-syncing every visit
   // just because one optional platform is down.
-  await releaseSync(FRESHNESS_JOB, outcome.commerce === "ok", outcome.commerce);
+  // Freshness is left untouched when commerce was skipped: marking it fresh
+  // would be a lie, and marking it failed would back off a sync that is fine.
+  if (!skipped.has("commerce")) {
+    await releaseSync(FRESHNESS_JOB, outcome.commerce === "ok", outcome.commerce);
+  }
 
   return NextResponse.json({
     ok: !anyFailed,

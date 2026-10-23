@@ -10,7 +10,8 @@
  * share, so it is the only place this can be decided.
  */
 
-import { getSql } from "@/lib/db/client";
+import { randomUUID } from "node:crypto";
+import { getSql, type SqlClient } from "@/lib/db/client";
 
 export type SyncHealth = {
   job: string;
@@ -32,8 +33,12 @@ export type SyncHealth = {
  * Failures back off progressively — a platform outage should not be retried
  * every few seconds by every visitor.
  */
-export async function claimSync(job: string, minIntervalMinutes: number): Promise<boolean> {
-  const sql = getSql();
+export async function claimSync(
+  job: string,
+  minIntervalMinutes: number,
+  client: SqlClient | null = getSql(),
+): Promise<boolean> {
+  const sql = client;
   if (!sql) return false;
 
   try {
@@ -54,6 +59,87 @@ export async function claimSync(job: string, minIntervalMinutes: number): Promis
   } catch (error) {
     console.error(`[sync] could not claim ${job}:`, error);
     return false;
+  }
+}
+
+/** Proof of ownership. Only the holder of this token may release the lease. */
+export type Lease = { job: string; token: string };
+
+/**
+ * Takes an exclusive lease, or returns null because someone else holds it.
+ *
+ * Different question from claimSync, which asks whether one was *started*
+ * recently. Measured, that excludes nobody at an interval of zero — which is
+ * how cron/all calls it — and after the interval passes it lets a second run
+ * begin while the first is still writing.
+ *
+ * ---------------------------------------------------------------------------
+ * Why a token and not just an expiry
+ *
+ * A TTL alone is not mutual exclusion. If A's lease expires while A is still
+ * working, B takes it; A then finishes, clears the lease it no longer owns,
+ * and C starts alongside B. Two writers, from a lock that looked held
+ * throughout. The token makes a release prove ownership, so a late A is a
+ * no-op rather than a door opener.
+ *
+ * It does not, by itself, stop a late A from *writing*. Nothing in the
+ * database can: fencing every write against the token would mean threading it
+ * through every statement. What stops it is the margin — the platform
+ * terminates these functions at maxDuration, sixty seconds, and the lease runs
+ * five minutes, so a holder is killed long before its lease lapses. Should
+ * that ever fail, T-03 keeps the damage to last-writer-wins staleness rather
+ * than a half-written date.
+ *
+ * Throws on a database problem rather than returning null. "Someone else holds
+ * it" and "the database did not answer" are different conditions and the
+ * caller must be able to tell them apart: the first is a skip, the second is a
+ * failure.
+ */
+export async function acquireLease(
+  job: string,
+  leaseMinutes: number,
+  // Injected only by the tests, which run this against a real Postgres rather
+  // than a stand-in — the whole behaviour is in the SQL, so a stand-in would
+  // be testing a mock's idea of a conditional write.
+  client: SqlClient | null = getSql(),
+): Promise<Lease | null> {
+  if (!client) throw new Error("No database is configured, so no lease can be taken.");
+  const token = randomUUID();
+  // Deliberately unguarded: a failure here propagates. Swallowing it into a
+  // null would report a database outage as an orderly skip.
+  const rows = await client`
+    INSERT INTO sync_state (job, held_until, held_by)
+    VALUES (${job}, now() + (${leaseMinutes}::int * interval '1 minute'), ${token})
+    ON CONFLICT (job) DO UPDATE
+      SET held_until = now() + (${leaseMinutes}::int * interval '1 minute'),
+          held_by = ${token}
+      -- Only when nobody holds it, or the holder's lease has run out. The
+      -- condition is part of the write, so two callers arriving together
+      -- cannot both win.
+      WHERE sync_state.held_until IS NULL OR sync_state.held_until < now()
+    RETURNING job
+  `;
+  return rows.length > 0 ? { job, token } : null;
+}
+
+/**
+ * Frees a lease, but only if this caller still owns it.
+ *
+ * Never throws. It runs in a finally, where throwing would replace whatever
+ * real error sent us there — and a lease that fails to clear expires on its
+ * own, so the cost is a wait rather than a stuck job.
+ */
+export async function releaseLease(
+  lease: Lease,
+  client: SqlClient | null = getSql(),
+): Promise<void> {
+  if (!client) return;
+  try {
+    await client`
+      UPDATE sync_state SET held_until = NULL, held_by = NULL
+      WHERE job = ${lease.job} AND held_by = ${lease.token}`;
+  } catch (error) {
+    console.error(`[sync] could not free the lease on ${lease.job}:`, error);
   }
 }
 
