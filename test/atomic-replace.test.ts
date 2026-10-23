@@ -37,7 +37,13 @@ let unavailable = "";
  */
 function adapt(instance: NonNullable<typeof db>): SqlClient {
   const client = {
-    query: (text: string, params?: unknown[]) => instance.query(text, params ?? []),
+    // Neon's sql.query() with arrayMode:false, fullResults:false resolves to the
+    // ROWS, not to a result object. Returning PGlite's { rows } here made a
+    // count read as undefined and silently disabled the empty-replacement
+    // guard — a fake that does not match the real client hides exactly the bug
+    // it was built to catch.
+    query: async (text: string, params?: unknown[]) =>
+      (await instance.query(text, params ?? [])).rows,
     transaction: async (build: (txn: unknown) => Array<{ text: string; params: unknown[] }>) => {
       const txn = { query: (text: string, params?: unknown[]) => ({ text, params: params ?? [] }) };
       const queries = build(txn);
@@ -165,16 +171,57 @@ test(`[${ZONE}] the scope keeps other sources out of it`, async (t) => {
   assert.deepEqual(shiprocket, [{ orders: 7 }], "Shiprocket's row must be untouched");
 });
 
-test(`[${ZONE}] an empty result still clears the range`, async (t) => {
+test(`[${ZONE}] an empty result will not wipe a populated range`, async (t) => {
   if (unavailable) return t.skip(unavailable);
-  // The distinction that cost a commit: a day whose every order stopped
-  // qualifying produces no rows, and its old row must still go.
+  // The case a transaction cannot help with. Shopify can answer with HTTP 200,
+  // no GraphQL errors, and nothing in `nodes` — a dropped array, or a missing
+  // `pageInfo` that ends pagination on the first page. The delete then commits
+  // perfectly atomically and the history is gone.
+  //
+  // Before this guard the old clearRange + upsert pair did exactly that, and
+  // so did replaceRange: both were gated on the fetch succeeding, not on it
+  // returning anything.
+  await seed();
+  const before = await checksum();
+
+  await assert.rejects(
+    replaceRange(sql!, {
+      table: "commerce_daily", columns: COLUMNS, conflict: ["date", "source", "channel"],
+      rows: [],
+      startDate: "2026-10-01", endDate: "2026-10-03",
+      scope: { column: "source", value: "shopify" },
+    }),
+    /Refusing to replace 3 existing commerce_daily row/,
+  );
+  assert.equal(await checksum(), before, "the populated days must survive");
+});
+
+test(`[${ZONE}] an empty result over an empty range is not an error`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // The false positive to avoid: a genuinely quiet period, or a backfill of
+  // dates before the store existed. Nothing is held, so nothing is at risk and
+  // the guard must not fire.
+  await db!.exec(`DELETE FROM commerce_daily`);
+  const written = await replaceRange(sql!, {
+    table: "commerce_daily", columns: COLUMNS, conflict: ["date", "source", "channel"],
+    rows: [],
+    startDate: "2024-01-01", endDate: "2024-01-31",
+    scope: { column: "source", value: "shopify" },
+  });
+  assert.equal(written, 0);
+});
+
+test(`[${ZONE}] a deliberate empty replacement is still possible`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // The escape hatch, so the guard is a default and not a wall. Maintenance
+  // needs this to clear a range that really should be empty.
   await seed();
   await replaceRange(sql!, {
     table: "commerce_daily", columns: COLUMNS, conflict: ["date", "source", "channel"],
     rows: [],
     startDate: "2026-10-01", endDate: "2026-10-03",
     scope: { column: "source", value: "shopify" },
+    allowEmptyReplacement: true,
   });
   const left = (await db!.query(`SELECT count(*)::int AS n FROM commerce_daily WHERE source='shopify'`)).rows;
   assert.deepEqual(left, [{ n: 0 }]);

@@ -192,6 +192,20 @@ export type ReplaceRangeOptions = UpsertOptions & {
   scope?: { column: string; value: string };
   /** The date column, for a table that does not call it `date`. */
   dateColumn?: string;
+  /**
+   * Permit replacing populated dates with nothing.
+   *
+   * Off by default, and that default is the point. A transaction guarantees
+   * the SQL is all-or-nothing; it says nothing about whether the rows being
+   * committed are right. An upstream that answers successfully with an empty
+   * result — a dropped `nodes` array, a missing `pageInfo` that ends
+   * pagination early — produces a perfectly atomic deletion of real history.
+   *
+   * So replacing existing rows with none is refused unless a caller says it
+   * means it. A range that was already empty is unaffected, which is what
+   * keeps a genuinely quiet period from tripping this.
+   */
+  allowEmptyReplacement?: boolean;
 };
 
 /**
@@ -223,7 +237,7 @@ export async function replaceRange(
 ): Promise<number> {
   const {
     table, columns, conflict, rows, touchColumn = "synced_at", updateColumns,
-    startDate, endDate, scope, dateColumn = "date",
+    startDate, endDate, scope, dateColumn = "date", allowEmptyReplacement = false,
   } = options;
 
   // Identifiers come from call sites in this repo, never from input — but a
@@ -252,6 +266,31 @@ export async function replaceRange(
     const date = String(row[dateAt]);
     return date < startDate || date > endDate;
   });
+
+  const scopeSql = scope ? ` AND ${scope.column} = $3` : "";
+  const rangeParams = scope ? [startDate, endDate, scope.value] : [startDate, endDate];
+
+  // Nothing to write, over dates that currently hold something. Checked before
+  // the transaction opens, because a non-interactive transaction cannot branch
+  // on a result — and because refusing to start is the clearest failure there
+  // is. The sync then reports failed, which is what makes this visible rather
+  // than merely survivable.
+  if (!allowEmptyReplacement && inRange.length === 0) {
+    const existing = await sql.query(
+      `SELECT count(*)::int AS n FROM ${table} ` +
+      `WHERE ${dateColumn} BETWEEN $1::date AND $2::date${scopeSql}`,
+      rangeParams,
+    );
+    const held = Number(existing[0]?.n) || 0;
+    if (held > 0) {
+      throw new Error(
+        `Refusing to replace ${held} existing ${table} row(s) between ${startDate} and ${endDate}` +
+        `${scope ? ` for ${scope.column}=${scope.value}` : ""} with an empty result. ` +
+        `The source answered without error and returned nothing, which is far more often a ` +
+        `truncated response than a real absence of data. Pass allowEmptyReplacement if it is real.`,
+      );
+    }
+  }
 
   const updatable = (updateColumns ?? columns).filter(
     (column) => !conflict.includes(column) && column !== touchColumn,
@@ -302,8 +341,7 @@ export async function replaceRange(
   partitions.push({ from, to: endDate, rows: carried });
 
   const deleteSql =
-    `DELETE FROM ${table} WHERE ${dateColumn} BETWEEN $1::date AND $2::date` +
-    (scope ? ` AND ${scope.column} = $3` : "");
+    `DELETE FROM ${table} WHERE ${dateColumn} BETWEEN $1::date AND $2::date${scopeSql}`;
 
   let written = 0;
   for (const partition of partitions) {
