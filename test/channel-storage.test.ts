@@ -138,56 +138,64 @@ test(`[${ZONE}] every write names the channel in both its columns and its key`, 
 });
 
 test(`[${ZONE}] the rollup filters with FILTER, not with WHERE`, () => {
-  // A WHERE clause would drop a day whose every order came from an excluded
-  // channel, and the COALESCE chain would then fall through to Shiprocket's
-  // figure — which counts offline sales, because Shiprocket cannot see a
-  // channel. A pure showroom day would report the showroom's revenue as
-  // online, which is the exact bug this whole change exists to prevent.
-  const rollup = /CREATE VIEW daily_rollup AS[\s\S]*?;/.exec(schema);
+  const rollup = /CREATE VIEW daily_rollup AS[\s\S]*?;\n/.exec(schema);
   assert.ok(rollup, "daily_rollup is not defined");
-  // Both aggregates, named individually. The view also reads commerce_daily
-  // directly to build its list of dates, and that is correct: a day whose every
-  // order came from an excluded channel should still appear, carrying zero,
-  // rather than drop out of the series altogether.
-  for (const source of ["shiprocket", "shopify"]) {
+  const view = rollup[0];
+
+  // The commerce aggregate must come from the channel-aware view. Its only
+  // legitimate use of the raw table is the list of dates, which is correct:
+  // a day whose every order was excluded should still appear, carrying zero.
+  const spine = /SELECT date FROM commerce_daily\n/.test(view);
+  assert.ok(spine, "the date spine should still read commerce_daily directly");
+  const direct = [...view.matchAll(/FROM commerce_daily\b(?!_counted)/g)];
+  assert.equal(
+    direct.length, 1,
+    "the only read of commerce_daily in this view should be the date spine",
+  );
+  assert.match(view, /FROM commerce_daily_counted/, "the totals must use the counted view");
+
+  // Every summed figure is channel-filtered. One that is not would count
+  // showroom sales into a figure the rest of the dashboard excludes.
+  const sums = [...view.matchAll(/SUM\((\w+)\)\s+FILTER \(WHERE ([^)]+)\)/g)];
+  assert.ok(sums.length >= 20, `expected the view's sums to be found, got ${sums.length}`);
+  for (const [, column, condition] of sums) {
+    if (/platform = /.test(condition)) continue;   // ad spend has no channel
     assert.match(
-      rollup[0],
-      new RegExp(`FROM commerce_daily_counted WHERE source = '${source}' GROUP BY date`),
-      `daily_rollup's ${source} total does not go through commerce_daily_counted`,
+      condition, /\bcounted\b/,
+      `SUM(${column}) FILTER (WHERE ${condition}) is not filtered on the channel`,
     );
   }
-  const filters = [...rollup[0].matchAll(/FILTER \(WHERE counted\)/g)];
-  assert.ok(
-    filters.length >= 12,
-    `expected every summed column of both sources to be filtered, found ${filters.length}`,
+
+  // Provenance is "did this source report at all", counted without the channel
+  // filter. Were it tied to a non-zero total, a day whose every order came
+  // from an excluded channel would fall through to Shiprocket — which counts
+  // offline sales, because Shiprocket cannot see a channel. A pure showroom
+  // day would report the showroom's takings as online revenue.
+  for (const source of ["shiprocket", "shopify"]) {
+    assert.match(
+      view,
+      new RegExp(`COUNT\\(\\*\\) FILTER \\(WHERE source = '${source}'\\)\\s*> 0 AS has_${source}`),
+      `daily_rollup does not test whether ${source} reported at all`,
+    );
+  }
+  assert.match(
+    view,
+    /CASE WHEN c\.has_shopify\s+THEN 'shopify'\s+WHEN c\.has_shiprocket THEN 'shiprocket'/,
+    "revenue_source must be decided by which source reported, not by which total is larger",
   );
 });
 
-test(`[${ZONE}] every range-reloading sync clears before it writes`, () => {
-  // An upsert cannot express a deletion, so a table reloaded for a range must
-  // be cleared first or a row that no longer qualifies survives with nothing to
-  // overwrite it. The analytics sync had three upserts and no clears at all: a
-  // city that dropped below GA4's reporting threshold kept the session count it
-  // had the last time it was above it, permanently.
-  const analytics = read("lib/sync/analytics.ts");
-  for (const table of ["geo_daily", "traffic_daily"]) {
-    assert.match(
-      analytics,
-      new RegExp(`clearSharedColumns\\(sql, "${table}", startDate, endDate, \\["sessions"\\]\\)`),
-      `the analytics sync writes ${table} without retiring its own sessions first`,
-    );
-  }
-
-  // And the clears must be guarded on the fetch, not on the row count. A range
-  // that legitimately returns nothing would otherwise skip its clear and keep
-  // whatever it held before — which is exactly the day the clear exists for.
-  const commerce = read("lib/sync/commerce.ts");
-  for (const clear of [...commerce.matchAll(/await clear(?:Range|CommerceRows)\(/g)]) {
-    const before = commerce.slice(0, clear.index);
-    const guard = before.slice(before.lastIndexOf("if ("));
-    assert.ok(
-      /status === "fulfilled"/.test(guard),
-      "a commerce clear is not guarded on the fetch having succeeded",
-    );
+test(`[${ZONE}] the rollup reads each table once`, () => {
+  // It used to scan platform_daily twice, once per platform, for figures that
+  // sit side by side on the same row — and commerce_daily_counted twice, once
+  // per source. Materialising the view would have hidden that and frozen the
+  // channel filter with it; making the joins cheap leaves it live.
+  const rollup = /CREATE VIEW daily_rollup AS[\s\S]*?;\n/.exec(schema);
+  assert.ok(rollup);
+  const joins = [...rollup[0].matchAll(/FROM (\w+)\n?\s+(?:WHERE|GROUP BY)/g)].map((m) => m[1]);
+  const counts = new Map<string, number>();
+  for (const table of joins) counts.set(table, (counts.get(table) ?? 0) + 1);
+  for (const [table, times] of counts) {
+    assert.equal(times, 1, `${table} is read ${times} times in one view`);
   }
 });

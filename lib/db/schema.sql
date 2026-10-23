@@ -338,12 +338,30 @@ CREATE INDEX IF NOT EXISTS sync_runs_connector_idx ON sync_runs (connector, star
 -- so the overview screen is a single indexed scan rather than six queries.
 -- Dropped first: CREATE OR REPLACE cannot reorder or rename a view's columns,
 -- and this definition adds revenue_source. A view holds no data, so this is safe.
-DROP VIEW IF EXISTS daily_rollup;
-
+--
+-- ---------------------------------------------------------------------------
+-- Why this is a view and not a materialised one
+--
+-- Materialising it was the obvious next step and it is the wrong one. The
+-- commerce side reads commerce_daily_counted, whose whole purpose is that
+-- editing sales_channels changes every screen on the next page load. A
+-- materialised copy would freeze that until something refreshed it, which is
+-- precisely the behaviour the channel column was added to remove.
+--
+-- A staleness check would reconcile the two, and on Neon over HTTP each query
+-- is its own request — so the extra round trip to ask whether the copy is
+-- current costs more than the joins it would save. Fewer round trips beats
+-- cheaper queries here, and this is already one round trip.
+--
+-- So the joins were made cheaper instead. Five scans became three: both
+-- commerce sources come out of one pass over commerce_daily_counted, and both
+-- ad platforms out of one pass over platform_daily, which is the largest table
+-- involved and was being read twice. Nothing is cached and nothing can go
+-- stale.
 CREATE VIEW daily_rollup AS
 SELECT
   d.date,
-  -- Shopify is the official source of orders and revenue, preferred rather
+  -- Shopify is the designated source of orders and revenue, preferred rather
   -- than required: when it has no row for a date Shiprocket stands in, so an
   -- outage degrades the number's provenance instead of reporting zero revenue
   -- on a day that plainly had sales. revenue_source says which was used.
@@ -353,82 +371,101 @@ SELECT
   -- Shopify, and those orders reach Shiprocket carrying the integration's
   -- name rather than the channel's — so Shiprocket cannot tell a showroom
   -- sale from a website one, and its revenue figure includes both.
-  COALESCE(sh.orders,  sr.orders,  0)   AS orders,
-  COALESCE(sh.revenue, sr.revenue, 0)   AS revenue,
-  CASE
-    WHEN sh.date IS NOT NULL THEN 'shopify'
-    WHEN sr.date IS NOT NULL THEN 'shiprocket'
-    ELSE 'none'
-  END                                   AS revenue_source,
+  --
+  -- The test is whether Shopify has a row at all, not whether its total is
+  -- above zero. A day whose every order came from an excluded channel has a
+  -- Shopify row and a qualifying total of zero, and zero is the answer; were
+  -- it to fall through to Shiprocket, a pure showroom day would report the
+  -- showroom's takings as online revenue.
+  CASE WHEN c.has_shopify    THEN c.shopify_orders
+       WHEN c.has_shiprocket THEN c.shiprocket_orders
+       ELSE 0 END                             AS orders,
+  CASE WHEN c.has_shopify    THEN c.shopify_revenue
+       WHEN c.has_shiprocket THEN c.shiprocket_revenue
+       ELSE 0 END                             AS revenue,
+  CASE WHEN c.has_shopify    THEN 'shopify'
+       WHEN c.has_shiprocket THEN 'shiprocket'
+       ELSE 'none' END                        AS revenue_source,
   -- Cancellations follow revenue's provenance. Shopify now supplies the value
   -- as well as the count: it zeroes a cancelled order's current total, so the
   -- amount is taken from the total as placed. Previously only Shiprocket knew
   -- what a cancellation was worth.
-  COALESCE(sh.cancelled, sr.cancelled, 0)                      AS cancelled,
-  COALESCE(sh.cancelled_revenue, sr.cancelled_revenue, 0)      AS cancelled_revenue,
+  CASE WHEN c.has_shopify    THEN c.shopify_cancelled
+       WHEN c.has_shiprocket THEN c.shiprocket_cancelled
+       ELSE 0 END                             AS cancelled,
+  CASE WHEN c.has_shopify    THEN c.shopify_cancelled_revenue
+       WHEN c.has_shiprocket THEN c.shiprocket_cancelled_revenue
+       ELSE 0 END                             AS cancelled_revenue,
   -- Returns and RTO stay with Shiprocket, which is the only system that sees
   -- what happened to a parcel after it shipped.
-  COALESCE(sr.returned, 0)                                     AS returned,
-  COALESCE(sr.returned_revenue, 0)                             AS returned_revenue,
-  COALESCE(s.sessions, 0)                                      AS sessions,
-  COALESCE(meta.spend, 0) + COALESCE(google.spend, 0)          AS spend,
-  COALESCE(meta.spend, 0)                                      AS meta_spend,
-  COALESCE(meta.verified_revenue, 0)                           AS meta_verified_revenue,
-  COALESCE(meta.verified_orders, 0)                            AS meta_verified_orders,
-  COALESCE(meta.clicks, 0)                                     AS meta_clicks,
-  COALESCE(meta.impressions, 0)                                AS meta_impressions,
-  COALESCE(google.spend, 0)                                    AS google_spend,
-  COALESCE(google.verified_revenue, 0)                         AS google_verified_revenue,
-  COALESCE(google.verified_orders, 0)                          AS google_verified_orders,
-  COALESCE(google.clicks, 0)                                   AS google_clicks,
-  COALESCE(google.impressions, 0)                              AS google_impressions
+  COALESCE(c.shiprocket_returned, 0)          AS returned,
+  COALESCE(c.shiprocket_returned_revenue, 0)  AS returned_revenue,
+  COALESCE(s.sessions, 0)                     AS sessions,
+  COALESCE(a.meta_spend, 0) + COALESCE(a.google_spend, 0) AS spend,
+  COALESCE(a.meta_spend, 0)                   AS meta_spend,
+  COALESCE(a.meta_verified_revenue, 0)        AS meta_verified_revenue,
+  COALESCE(a.meta_verified_orders, 0)         AS meta_verified_orders,
+  COALESCE(a.meta_clicks, 0)                  AS meta_clicks,
+  COALESCE(a.meta_impressions, 0)             AS meta_impressions,
+  COALESCE(a.google_spend, 0)                 AS google_spend,
+  COALESCE(a.google_verified_revenue, 0)      AS google_verified_revenue,
+  COALESCE(a.google_verified_orders, 0)       AS google_verified_orders,
+  COALESCE(a.google_clicks, 0)                AS google_clicks,
+  COALESCE(a.google_impressions, 0)           AS google_impressions
 FROM (
   SELECT date FROM commerce_daily
   UNION SELECT date FROM sessions_daily
   UNION SELECT date FROM platform_daily
 ) d
--- One row per day per channel now, so these are aggregates rather than
--- one-to-one joins, and the channel filter is applied by FILTER rather than
--- by WHERE.
+-- Both commerce sources in one pass.
 --
--- FILTER matters: WHERE would drop a day whose every order came from an
--- excluded channel, and the COALESCE chain above would then fall through to
--- Shiprocket's figure for that day — which counts offline sales, because
--- Shiprocket cannot see a channel. A pure showroom day would report the
--- showroom's revenue as online. FILTER keeps the day present with the
--- qualifying total, which on such a day is zero, and that is the truth.
+-- The channel filter is applied by FILTER rather than by WHERE, so a day whose
+-- every order came from an excluded channel keeps its row and reports zero
+-- instead of disappearing and letting the provenance fall through to a source
+-- that cannot see a channel.
+--
+-- `has_` is a plain COUNT with no channel filter: it answers "did this source
+-- report at all", which is a different question from "did any of it count",
+-- and conflating the two is what the paragraph above is about.
 LEFT JOIN (
   SELECT date,
-         COALESCE(SUM(orders)            FILTER (WHERE counted), 0) AS orders,
-         COALESCE(SUM(revenue)           FILTER (WHERE counted), 0) AS revenue,
-         COALESCE(SUM(cancelled)         FILTER (WHERE counted), 0) AS cancelled,
-         COALESCE(SUM(cancelled_revenue) FILTER (WHERE counted), 0) AS cancelled_revenue,
-         COALESCE(SUM(returned)          FILTER (WHERE counted), 0) AS returned,
-         COALESCE(SUM(returned_revenue)  FILTER (WHERE counted), 0) AS returned_revenue
-  FROM commerce_daily_counted WHERE source = 'shiprocket' GROUP BY date
-) sr ON sr.date = d.date
-LEFT JOIN (
-  SELECT date,
-         COALESCE(SUM(orders)            FILTER (WHERE counted), 0) AS orders,
-         COALESCE(SUM(revenue)           FILTER (WHERE counted), 0) AS revenue,
-         COALESCE(SUM(cancelled)         FILTER (WHERE counted), 0) AS cancelled,
-         COALESCE(SUM(cancelled_revenue) FILTER (WHERE counted), 0) AS cancelled_revenue,
-         COALESCE(SUM(returned)          FILTER (WHERE counted), 0) AS returned,
-         COALESCE(SUM(returned_revenue)  FILTER (WHERE counted), 0) AS returned_revenue
-  FROM commerce_daily_counted WHERE source = 'shopify' GROUP BY date
-) sh ON sh.date = d.date
+         COUNT(*) FILTER (WHERE source = 'shiprocket') > 0 AS has_shiprocket,
+         COUNT(*) FILTER (WHERE source = 'shopify')    > 0 AS has_shopify,
+         COALESCE(SUM(orders)            FILTER (WHERE source = 'shiprocket' AND counted), 0) AS shiprocket_orders,
+         COALESCE(SUM(revenue)           FILTER (WHERE source = 'shiprocket' AND counted), 0) AS shiprocket_revenue,
+         COALESCE(SUM(cancelled)         FILTER (WHERE source = 'shiprocket' AND counted), 0) AS shiprocket_cancelled,
+         COALESCE(SUM(cancelled_revenue) FILTER (WHERE source = 'shiprocket' AND counted), 0) AS shiprocket_cancelled_revenue,
+         COALESCE(SUM(returned)          FILTER (WHERE source = 'shiprocket' AND counted), 0) AS shiprocket_returned,
+         COALESCE(SUM(returned_revenue)  FILTER (WHERE source = 'shiprocket' AND counted), 0) AS shiprocket_returned_revenue,
+         COALESCE(SUM(orders)            FILTER (WHERE source = 'shopify' AND counted), 0) AS shopify_orders,
+         COALESCE(SUM(revenue)           FILTER (WHERE source = 'shopify' AND counted), 0) AS shopify_revenue,
+         COALESCE(SUM(cancelled)         FILTER (WHERE source = 'shopify' AND counted), 0) AS shopify_cancelled,
+         COALESCE(SUM(cancelled_revenue) FILTER (WHERE source = 'shopify' AND counted), 0) AS shopify_cancelled_revenue
+  FROM commerce_daily_counted
+  WHERE source IN ('shiprocket', 'shopify')
+  GROUP BY date
+) c ON c.date = d.date
 LEFT JOIN sessions_daily s
   ON s.date = d.date
+-- Both ad platforms in one pass. platform_daily is the largest table this view
+-- touches and it was being scanned twice, once per platform, for figures that
+-- sit side by side on the same row.
 LEFT JOIN (
-  SELECT date, SUM(spend) spend, SUM(verified_revenue) verified_revenue,
-         SUM(verified_orders) verified_orders, SUM(clicks) clicks, SUM(impressions) impressions
-  FROM platform_daily WHERE platform = 'meta' GROUP BY date
-) meta ON meta.date = d.date
-LEFT JOIN (
-  SELECT date, SUM(spend) spend, SUM(verified_revenue) verified_revenue,
-         SUM(verified_orders) verified_orders, SUM(clicks) clicks, SUM(impressions) impressions
-  FROM platform_daily WHERE platform = 'google' GROUP BY date
-) google ON google.date = d.date;
+  SELECT date,
+         SUM(spend)            FILTER (WHERE platform = 'meta')   AS meta_spend,
+         SUM(verified_revenue) FILTER (WHERE platform = 'meta')   AS meta_verified_revenue,
+         SUM(verified_orders)  FILTER (WHERE platform = 'meta')   AS meta_verified_orders,
+         SUM(clicks)           FILTER (WHERE platform = 'meta')   AS meta_clicks,
+         SUM(impressions)      FILTER (WHERE platform = 'meta')   AS meta_impressions,
+         SUM(spend)            FILTER (WHERE platform = 'google') AS google_spend,
+         SUM(verified_revenue) FILTER (WHERE platform = 'google') AS google_verified_revenue,
+         SUM(verified_orders)  FILTER (WHERE platform = 'google') AS google_verified_orders,
+         SUM(clicks)           FILTER (WHERE platform = 'google') AS google_clicks,
+         SUM(impressions)      FILTER (WHERE platform = 'google') AS google_impressions
+  FROM platform_daily
+  WHERE platform IN ('meta', 'google')
+  GROUP BY date
+) a ON a.date = d.date;
 
 -- Regional ad delivery, by location of presence — where people actually were
 -- when they saw the ad, not where the campaign was configured to target.
