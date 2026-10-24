@@ -135,7 +135,7 @@ async function newPath(instance: Db, start: string, end: string) {
       state: String(row.state ?? ""),
       city: Number(row.state_level) === 1 ? "" : String(row.city ?? ""),
       sessions, orders, revenue,
-      cvr: sessions ? (orders / sessions) * 100 : 0,
+      cvr: null,
       aov: orders ? revenue / orders : 0,
     };
     if (Number(row.state_level) === 1) states.push(entry);
@@ -184,7 +184,10 @@ test(`[${ZONE}] every place totals identically`, async (t) => {
         Math.abs(newEntry.revenue - oldEntry.revenue) < 0.005,
         `${label} ${key}: revenue ${newEntry.revenue} vs ${oldEntry.revenue}`,
       );
-      assert.ok(Math.abs(newEntry.cvr - oldEntry.cvr) < 1e-9, `${label} ${key}: cvr`);
+      // Both null under T-22. Asserted as equal rather than skipped, so the
+      // day one of them starts computing a rate again, this fails.
+      assert.equal(newEntry.cvr, oldEntry.cvr, `${label} ${key}: cvr`);
+      assert.equal(newEntry.cvr, null, `${label} ${key}: cvr must stay withheld`);
       assert.ok(Math.abs(newEntry.aov - oldEntry.aov) < 0.005, `${label} ${key}: aov`);
     }
   }
@@ -296,4 +299,27 @@ test(`[${ZONE}] the realtime poll is not faster than the data it polls for`, () 
     !/refreshes every 10 seconds/i.test(overview),
     "the panel must not claim a 10-second refresh when the snapshot is held for 45",
   );
+});
+
+test(`[${ZONE}] the SQL rollup must not resurrect the withheld per-place rate`, () => {
+  // This branch was cut before T-22 withheld the per-place conversion rate.
+  // The rebase onto it merged with no conflict and no warning, because
+  // `number` satisfies `number | null` — so geoByPlace carried on computing
+  // orders/sessions for a city while lib/metrics/geo.ts was returning null for
+  // the same thing. A faster query that quietly reinstates a withdrawn metric
+  // is worse than the slow one it replaced.
+  const source = readFileSync(new URL("../lib/sources/postgres.ts", import.meta.url), "utf8");
+  const fn = source.slice(
+    source.indexOf("export async function geoByPlace"),
+    source.indexOf("export async function geo("),
+  );
+  assert.match(fn, /cvr: null/, "geoByPlace must withhold cvr");
+  assert.ok(
+    !/cvr: sessions \?/.test(fn),
+    "and must not derive it from sessions, whatever the type permits",
+  );
+
+  // The two paths have to agree, so neither can drift back on its own.
+  const rollup = readFileSync(new URL("../lib/metrics/geo.ts", import.meta.url), "utf8");
+  assert.match(rollup, /cvr: null/, "summariseGeo must withhold it too");
 });

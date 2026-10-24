@@ -194,9 +194,17 @@ export async function sourceStatus(): Promise<SourceStatus[]> {
  * real value and cannot be told from a grouping NULL by inspection.
  *
  * The arithmetic is deliberately the same arithmetic. sessions, orders and
- * revenue are the same sums over the same filtered rows; cvr and aov are
- * derived in TypeScript by the same expressions summariseGeo() used, so there
- * is one definition of each and it is the one that was there before.
+ * revenue are the same sums over the same filtered rows, and aov is derived by
+ * the same expression summariseGeo() used, so there is one definition of it
+ * and it is the one that was there before.
+ *
+ * cvr is null, as it is in summariseGeo. A place's orders are keyed by
+ * delivery address and its sessions by visitor location, so the ratio is not a
+ * conversion rate — see lib/metrics/geo.ts. This function was written on a
+ * branch cut before that landed and computed the rate; the rebase merged
+ * cleanly and silently brought it back, because `number` still satisfies
+ * `number | null`. A faster query that reintroduces a withdrawn metric is not
+ * a faster query, so there is a test pinning this.
  *
  * One difference, declared rather than discovered: revenue is summed as
  * numeric and cast once, where the old path cast each date's subtotal to float
@@ -237,9 +245,9 @@ export async function geoByPlace(
       sessions,
       orders,
       revenue,
-      // The same two expressions summariseGeo() used, so the definitions do
-      // not fork between the screen and the endpoint.
-      cvr: sessions ? (orders / sessions) * 100 : 0,
+      // Withheld, not computed. The same as summariseGeo, so the definition
+      // does not fork between the screen and the endpoint.
+      cvr: null,
       aov: orders ? revenue / orders : 0,
     };
     if (Number(row.state_level) === 1) states.push(entry);
