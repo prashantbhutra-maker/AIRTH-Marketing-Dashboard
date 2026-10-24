@@ -7,9 +7,7 @@
  */
 
 import { requireSql } from "@/lib/db/client";
-import {
-  upsert, clearRange, replaceRange, replaceSharedRange, clearSharedColumns, dropEmptyRows,
-} from "@/lib/db/upsert";
+import { upsert, clearRange, replaceRange, replaceSharedRange } from "@/lib/db/upsert";
 import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
 import { isPaidFrom } from "@/lib/metrics/attribution";
@@ -469,30 +467,15 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
     });
   }
 
-  /**
-   * Clears the commerce half of a table the GA4 sync also writes to.
+  /*
+   * clearCommerceRows() lived here and is gone.
    *
-   * geo_daily and traffic_daily carry GA4 sessions as well as orders. Since the
-   * channel column arrived they no longer share a row: GA4's rows sit at
-   * channel = '' and the commerce rows sit beside them under their own
-   * channels, so this deletes its own rows outright and the sessions are never
-   * in the way.
-   *
-   * The second statement is for the rows written before that split existed.
-   * Those carry sessions and orders together at channel = '', and are counted
-   * as they stand, so a range being rewritten must have them zeroed or its
-   * orders would be counted twice — once on the legacy row and once on the new
-   * channel row. A range that is never re-synced keeps its legacy figures
-   * untouched, which is the point: this heals forward instead of demanding yet
-   * another backfill.
+   * It issued a DELETE for this sync's channelled rows and an UPDATE zeroing
+   * its columns on the shared legacy ones — two statements, each its own
+   * transaction, committed before the insert had been attempted. Both tables
+   * that used it now go through replaceSharedRange(), which does the same two
+   * things plus the insert and the cleanup in one transaction per date.
    */
-  const clearCommerceRows = async (table: "geo_daily" | "traffic_daily") => {
-    await sql.query(
-      `DELETE FROM ${table} WHERE channel <> '' AND date BETWEEN $1::date AND $2::date`,
-      [startDate, endDate],
-    );
-    await clearSharedColumns(sql, table, startDate, endDate, ["orders", "revenue"]);
-  };
 
   // -------------------------------------------------------- geography
   // Orders and revenue by city. Sessions are filled in separately by the GA4
@@ -678,9 +661,6 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
   // ------------------------------------------------------- traffic orders
   // Same pattern: orders and revenue by source/medium here, sessions from GA4.
   if (shopifyResult.status === "fulfilled") {
-    await clearCommerceRows("traffic_daily");
-  }
-  if (shopifyAll.length > 0) {
     const byUtm = new Map<
       string,
       {
@@ -708,19 +688,27 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
       byUtm.set(utmKey, entry);
     }
 
-    rowsWritten += await upsert(sql, {
+    // Same shared-row shape as geo_daily, so the same call: the legacy rows at
+    // channel = '' are stripped of their commerce half, this sync's own rows
+    // are deleted, the fresh ones go in, and anything left empty goes — one
+    // transaction per date. Measured drift before this: 6 orders and ₹12,854
+    // over four months, two orders of magnitude smaller than geo_daily's but
+    // the identical mechanism, so it would have kept accruing.
+    rowsWritten += await replaceSharedRange(sql, {
       table: "traffic_daily",
       columns: [
         "date", "source", "medium", "campaign", "landing_page", "channel", "orders", "revenue",
       ],
       conflict: ["date", "source", "medium", "campaign", "landing_page", "channel"],
       updateColumns: ["orders", "revenue"],
+      startDate,
+      endDate,
+      emptyWhenAllZero: ["sessions", "orders", "revenue"],
       rows: [...byUtm.values()].map((entry) => [
         entry.date, entry.source, entry.medium, entry.campaign, "", entry.channel,
         entry.orders, entry.revenue,
       ]),
     });
-    await dropEmptyRows(sql, "traffic_daily", startDate, endDate, ["sessions", "orders", "revenue"]);
   }
 
   return {

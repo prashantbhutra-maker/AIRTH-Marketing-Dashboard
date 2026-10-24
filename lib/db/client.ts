@@ -126,6 +126,37 @@ export type SyncStatus = {
 };
 
 /** Latest run per connector, for the Data health screen. */
+/**
+ * Whether a connector has a successful run inside the last `hours`.
+ *
+ * Read from sync_runs rather than sync_state, because the nightly route
+ * records through recordSync and never touches sync_state's last_success_at —
+ * so isFresh() reads false for these connectors however well they ran, and a
+ * catch-up gated on it would re-fetch everything every time.
+ *
+ * Only `status = 'ok'` counts. A skipped run means another writer held the
+ * lease and a failed one means the fetch broke; both leave the connector
+ * needing another attempt, which is exactly what the catch-up is for.
+ */
+export async function succeededWithin(connector: string, hours: number): Promise<boolean> {
+  const sql = getSql();
+  if (!sql) return false;
+  try {
+    const rows = await sql`
+      SELECT 1 FROM sync_runs
+      WHERE connector = ${connector}
+        AND status = 'ok'
+        AND finished_at IS NOT NULL
+        AND finished_at > now() - (${hours}::int * interval '1 hour')
+      LIMIT 1`;
+    return rows.length > 0;
+  } catch {
+    // Unreadable means unknown, and unknown must not stop the catch-up from
+    // running: a skipped refresh is the thing being fixed here.
+    return false;
+  }
+}
+
 export async function latestSyncRuns(): Promise<SyncStatus[]> {
   const sql = getSql();
   if (!sql) return [];

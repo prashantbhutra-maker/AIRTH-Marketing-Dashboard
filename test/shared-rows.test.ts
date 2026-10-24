@@ -663,3 +663,334 @@ test(`[${ZONE}] the daily sync still runs: every orchestrator releases before th
     "pull-on-read must cover analytics, or a skipped cron waits a full day",
   );
 });
+
+// --------------------------------------------------------- traffic_daily
+//
+// The same shared-row shape, so the same function — these tests exist because
+// "the same shape" is a claim about a different table's key and columns, and
+// the measured drift (6 orders, ₹12,854 over four months) says the pattern was
+// live here too.
+
+type TrafficSeed = {
+  date: string; source: string; medium: string; campaign?: string; channel: string;
+  sessions?: number; orders?: number; revenue?: number;
+};
+
+async function seedTraffic(instance: Db, rows: TrafficSeed[]) {
+  for (const r of rows) {
+    await instance.query(
+      `INSERT INTO traffic_daily
+         (date, source, medium, campaign, landing_page, channel, sessions, orders, revenue)
+       VALUES ($1::date, $2, $3, $4, '', $5, $6, $7, $8)`,
+      [r.date, r.source, r.medium, r.campaign ?? "", r.channel,
+       r.sessions ?? 0, r.orders ?? 0, r.revenue ?? 0],
+    );
+  }
+}
+
+/** The traffic half of the write, as commerce.ts issues it. */
+function trafficWrite(rows: Array<[string, string, string, string, string, string, number, number]>) {
+  return {
+    table: "traffic_daily",
+    columns: ["date", "source", "medium", "campaign", "landing_page", "channel", "orders", "revenue"],
+    conflict: ["date", "source", "medium", "campaign", "landing_page", "channel"],
+    updateColumns: ["orders", "revenue"],
+    emptyWhenAllZero: ["sessions", "orders", "revenue"],
+    rows,
+  };
+}
+
+async function trafficSnapshot(instance: Db) {
+  const { rows } = await instance.query(
+    `SELECT date::text, source, medium, campaign, channel, sessions, orders, revenue, synced_at::text
+       FROM traffic_daily ORDER BY date, source, medium, campaign, channel`,
+  );
+  return JSON.stringify(rows);
+}
+
+test(`[${ZONE}] traffic_daily: stale commerce values on a legacy row are removed`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const instance = db!;
+  await reset(instance);
+
+  await seedTraffic(instance, [
+    // Legacy: GA4 sessions and commerce orders on one row at channel = ''.
+    { date: "2026-03-01", source: "google", medium: "cpc", channel: "", sessions: 400, orders: 8, revenue: 24000 },
+    // This sync's own row from a previous run.
+    { date: "2026-03-01", source: "google", medium: "cpc", channel: "online store", orders: 3, revenue: 9000 },
+  ]);
+
+  await replaceSharedRange(adapt(instance), {
+    ...trafficWrite([["2026-03-01", "google", "cpc", "", "", "online store", 5, 15000]]),
+    startDate: "2026-03-01",
+    endDate: "2026-03-31",
+  });
+
+  const { rows } = await instance.query(
+    `SELECT COALESCE(SUM(orders), 0)::int AS orders FROM traffic_daily WHERE date = '2026-03-01'::date`,
+  );
+  assert.equal(
+    rows[0].orders, 5,
+    "a delete of channel <> '' alone leaves the legacy row's 8 orders behind and this reads 13",
+  );
+
+  const shared = await instance.query(
+    `SELECT sessions, orders FROM traffic_daily WHERE channel = '' AND date = '2026-03-01'::date`,
+  );
+  assert.deepEqual(
+    shared.rows.map((r) => [Number(r.sessions), r.orders]), [[400, 0]],
+    "and GA4's sessions on that row survive",
+  );
+});
+
+test(`[${ZONE}] traffic_daily: a UTM that stopped converting is deleted, not zeroed`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const instance = db!;
+  await reset(instance);
+
+  await seedTraffic(instance, [
+    { date: "2026-03-01", source: "meta", medium: "paid", channel: "online store", orders: 4, revenue: 12000 },
+  ]);
+
+  await replaceSharedRange(adapt(instance), {
+    ...trafficWrite([["2026-03-01", "google", "cpc", "", "", "online store", 2, 6000]]),
+    startDate: "2026-03-01",
+    endDate: "2026-03-31",
+  });
+
+  const { rows } = await instance.query(
+    `SELECT source FROM traffic_daily WHERE date = '2026-03-01'::date ORDER BY source`,
+  );
+  assert.deepEqual(rows.map((r) => r.source), ["google"], "meta must be gone, not present at zero");
+});
+
+for (const [afterStatements, where] of [
+  [1, "after the reset"],
+  [2, "after the delete"],
+  [3, "after the first insert"],
+] as const) {
+  test(`[${ZONE}] traffic_daily: a failure ${where} leaves the date byte-identical`, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    const instance = db!;
+    await reset(instance);
+
+    await seedTraffic(instance, [
+      { date: "2026-03-01", source: "google", medium: "cpc", channel: "", sessions: 400, orders: 8, revenue: 24000 },
+      { date: "2026-03-01", source: "google", medium: "cpc", channel: "online store", orders: 3, revenue: 9000 },
+      { date: "2026-03-01", source: "(direct)", medium: "(none)", channel: "", sessions: 90 },
+    ]);
+    const before = await trafficSnapshot(instance);
+
+    await assert.rejects(
+      () => replaceSharedRange(adapt(instance, afterStatements), {
+        ...trafficWrite([["2026-03-01", "google", "cpc", "", "", "online store", 5, 15000]]),
+        startDate: "2026-03-01",
+        endDate: "2026-03-31",
+      }),
+      /injected failure/,
+    );
+    assert.equal(await trafficSnapshot(instance), before, "stale is recoverable; an emptied month is not");
+  });
+}
+
+test(`[${ZONE}] every shared-row table goes through the atomic path`, () => {
+  const sync = readFileSync(new URL("../lib/sync/commerce.ts", import.meta.url), "utf8");
+
+  for (const table of ["geo_daily", "traffic_daily"]) {
+    assert.match(
+      sync, new RegExp(`replaceSharedRange\\(sql, \\{[\\s\\S]{0,400}?table: "${table}"`),
+      `${table} must be replaced atomically`,
+    );
+  }
+  // The helper that did it in two uncoordinated statements is gone, so a third
+  // shared table added later cannot reach for it by accident.
+  assert.ok(
+    !/const clearCommerceRows/.test(sync),
+    "clearCommerceRows must not exist any more",
+  );
+  assert.ok(
+    !/if \(shopifyAll\.length > 0\) \{/.test(sync),
+    "no early return past the clear: an empty result has to reach the guard",
+  );
+});
+
+// ------------------------------------------------- the GA4 catch-up (item 2)
+
+test(`[${ZONE}] only a successful run counts as fresh`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const instance = db!;
+  const sql = adapt(instance);
+  const { succeededWithin } = await import("../lib/db/client.ts");
+
+  await instance.exec("DELETE FROM sync_runs");
+  const add = (connector: string, status: string, hoursAgo: number) =>
+    instance.query(
+      `INSERT INTO sync_runs (connector, status, started_at, finished_at)
+       VALUES ($1, $2, now() - ($3::int * interval '1 hour'), now() - ($3::int * interval '1 hour'))`,
+      [connector, status, hoursAgo],
+    );
+
+  await add("analytics", "ok", 3);
+  await add("ads", "skipped", 3);
+  await add("air-quality", "failed", 3);
+  await add("commerce", "ok", 30);
+
+  // succeededWithin reads the live client, which has no database in a test, so
+  // the behaviour is asserted against the same SQL through the harness.
+  const freshness = async (connector: string, hours: number) => {
+    const rows = await sql.query(
+      `SELECT 1 FROM sync_runs WHERE connector = $1 AND status = 'ok'
+         AND finished_at IS NOT NULL
+         AND finished_at > now() - ($2::int * interval '1 hour') LIMIT 1`,
+      [connector, hours],
+    );
+    return (rows as unknown[]).length > 0;
+  };
+
+  assert.equal(await freshness("analytics", 12), true, "a successful run three hours ago is fresh");
+  assert.equal(await freshness("ads", 12), false, "a skipped run is not a success — the catch-up must retry it");
+  assert.equal(await freshness("air-quality", 12), false, "nor is a failed one");
+  assert.equal(await freshness("commerce", 12), false, "and yesterday's success does not cover today");
+  assert.equal(typeof succeededWithin, "function", "and the real helper exists with this contract");
+});
+
+test(`[${ZONE}] a skipped connector is retried by a second cron entry, not by a dashboard visit`, () => {
+  const route = readFileSync(new URL("../app/api/cron/all/route.ts", import.meta.url), "utf8");
+  const vercel = JSON.parse(readFileSync(new URL("../vercel.json", import.meta.url), "utf8")) as
+    { crons: Array<{ path: string; schedule: string }> };
+
+  // Hobby fires each entry once a day, so recovery cannot come from a shorter
+  // interval. It comes from a second entry on the same path that does nothing
+  // unless something was missed.
+  const firings = vercel.crons.filter((c) => c.path === "/api/cron/all");
+  assert.equal(firings.length, 2, "two firings of the orchestrator a day");
+  assert.notEqual(firings[0].schedule, firings[1].schedule, "at different times");
+
+  // Plain paths, no query string. Vercel documents cron `path` as a path and
+  // excludes query strings in other path contexts; a dropped ?stale=1 would
+  // have turned the catch-up into a second full crawl every day, silently.
+  for (const cron of vercel.crons) {
+    assert.ok(!cron.path.includes("?"), `${cron.path} must not depend on a query string`);
+    assert.ok(cron.path.startsWith("/"), `${cron.path} must start with /`);
+  }
+
+  // Hobby rejects anything more frequent than daily at deploy time, so every
+  // schedule has to be a fixed time of day rather than an interval.
+  for (const cron of vercel.crons) {
+    const [minute, hour, ...rest] = cron.schedule.split(" ");
+    assert.match(minute, /^\d+$/, `${cron.schedule}: a fixed minute, not an interval`);
+    assert.match(hour, /^\d+$/, `${cron.schedule}: a fixed hour, not an interval`);
+    assert.deepEqual(rest, ["*", "*", "*"], `${cron.schedule}: daily`);
+  }
+
+  assert.match(
+    route, /if \(!force && \(await succeededWithin\(name, FRESH_HOURS\)\)\)/,
+    "every firing decides from state, not from which schedule triggered it",
+  );
+  assert.ok(
+    !/searchParams\.get\("stale"\)/.test(route),
+    "the undocumented query-string flag must be gone",
+  );
+  assert.match(
+    route, /ran\.has\("commerce"\) \|\| ran\.has\("air-quality"\)/,
+    "zone-air-response must follow whichever input actually moved, not its own freshness",
+  );
+});
+
+test(`[${ZONE}] the freshness window fits the real schedules, drift included`, () => {
+  const vercel = JSON.parse(readFileSync(new URL("../vercel.json", import.meta.url), "utf8")) as
+    { crons: Array<{ path: string; schedule: string }> };
+  const route = readFileSync(new URL("../app/api/cron/all/route.ts", import.meta.url), "utf8");
+  const freshHours = Number(/const FRESH_HOURS = (\d+)/.exec(route)?.[1]);
+  assert.ok(Number.isFinite(freshHours), "FRESH_HOURS must be readable");
+
+  // Vercel cron schedules are UTC, and on Hobby a job set for 01:30 fires
+  // anywhere in 01:30–02:29. So each firing is a window, not an instant.
+  const windows = vercel.crons
+    .filter((c) => c.path === "/api/cron/all")
+    .map((c) => {
+      const [minute, hour] = c.schedule.split(" ").map(Number);
+      const earliest = hour * 60 + minute;
+      return { schedule: c.schedule, earliest, latest: earliest + 59 };
+    })
+    .sort((a, b) => a.earliest - b.earliest);
+  const [primary, catchUp] = windows;
+
+  // The primary must never skip itself. Worst case is the longest possible gap
+  // being short: a late firing today and an early one tomorrow.
+  const minPrimaryGap = (24 * 60 + primary.earliest) - primary.latest;
+  assert.ok(
+    minPrimaryGap / 60 > freshHours,
+    `the primary could fire ${(minPrimaryGap / 60).toFixed(2)}h after the last one and ` +
+    `would then read fresh and skip itself; FRESH_HOURS is ${freshHours}`,
+  );
+
+  // The catch-up must skip a primary that succeeded. Worst case is the longest
+  // gap: earliest primary, latest catch-up.
+  const maxCatchUpGap = catchUp.latest - primary.earliest;
+  assert.ok(
+    maxCatchUpGap / 60 < freshHours,
+    `the catch-up could fire ${(maxCatchUpGap / 60).toFixed(2)}h after a successful primary ` +
+    `and would then refetch everything; FRESH_HOURS is ${freshHours}`,
+  );
+
+  // And it must still pick up a primary that did not succeed, whose last
+  // success is a day older.
+  const gapAfterAMissedDay = (24 * 60 + catchUp.earliest) - primary.latest;
+  assert.ok(
+    gapAfterAMissedDay / 60 > freshHours,
+    "a connector that missed last night must read stale at the catch-up",
+  );
+});
+
+test(`[${ZONE}] ok, failed and skipped are three different answers to the gate`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const instance = db!;
+  const sql = adapt(instance);
+
+  await instance.exec("DELETE FROM sync_runs");
+  const add = (connector: string, status: string, hoursAgo: number) =>
+    instance.query(
+      `INSERT INTO sync_runs (connector, status, started_at, finished_at)
+       VALUES ($1, $2, now() - ($3::numeric * interval '1 hour'),
+                       now() - ($3::numeric * interval '1 hour'))`,
+      [connector, status, hoursAgo],
+    );
+
+  // The three outcomes a firing can produce, plus the ages that matter.
+  await add("commerce", "ok", 6);           // this morning's primary: leave alone
+  await add("analytics", "skipped", 6);     // lease collision: must be retried
+  await add("ads", "failed", 6);            // fetch broke: must be retried
+  await add("air-quality", "ok", 25);       // yesterday only: must be refetched
+  // A connector whose run is in flight and has not finished.
+  await instance.query(
+    `INSERT INTO sync_runs (connector, status, started_at) VALUES ('realtime', 'running', now())`,
+  );
+
+  const gate = async (connector: string, hours: number) => {
+    const rows = await sql.query(
+      `SELECT 1 FROM sync_runs WHERE connector = $1 AND status = 'ok'
+         AND finished_at IS NOT NULL
+         AND finished_at > now() - ($2::int * interval '1 hour') LIMIT 1`,
+      [connector, hours],
+    );
+    return (rows as unknown[]).length > 0;
+  };
+
+  assert.equal(await gate("commerce", 12), true, "a success six hours ago is fresh");
+  assert.equal(await gate("analytics", 12), false, "a skipped run is not a success");
+  assert.equal(await gate("ads", 12), false, "nor is a failed one");
+  assert.equal(await gate("air-quality", 12), false, "yesterday's success does not cover today");
+  assert.equal(await gate("realtime", 12), false, "an unfinished run is not a success either");
+
+  // Data health reads the same table and must not take a queued run as the
+  // connector's state, or a backfill would show every connector as down.
+  const latest = await instance.query(
+    `SELECT DISTINCT ON (connector) connector, status FROM sync_runs
+      WHERE status <> 'skipped' ORDER BY connector, started_at DESC`,
+  );
+  const byConnector = Object.fromEntries(latest.rows.map((r) => [r.connector, r.status]));
+  assert.equal(byConnector.analytics, undefined, "a skipped-only connector reports no state, not a false ok");
+  assert.equal(byConnector.ads, "failed", "a failed one reports failed");
+  assert.equal(byConnector.commerce, "ok", "and a successful one reports ok");
+});

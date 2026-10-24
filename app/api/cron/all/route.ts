@@ -13,7 +13,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { requireCron } from "@/lib/api/guard";
-import { recordSync } from "@/lib/db/client";
+import { recordSync, succeededWithin } from "@/lib/db/client";
 import { syncCommerce } from "@/lib/sync/commerce";
 import { syncAnalytics } from "@/lib/sync/analytics";
 import { syncAds } from "@/lib/sync/ads";
@@ -58,7 +58,39 @@ export async function GET(request: NextRequest) {
 
   const outcome: Record<string, string> = {};
   const skipped = new Set<string>();
+  const ran = new Set<string>();
   let anyFailed = false;
+
+  /**
+   * Never refetch what succeeded recently — which is what makes a second
+   * firing a catch-up without needing to know that it is one.
+   *
+   * The nightly run can be skipped per connector: the shared-row lease is held
+   * for the length of a commerce sync, and the geography self-repair starts one
+   * from a page view. A collision there used to cost a full day of GA4,
+   * because Hobby fires each cron entry once daily and nothing retried — the
+   * data came back only when someone next opened the dashboard and the
+   * pull-on-read path ran it.
+   *
+   * So vercel.json has a second entry on this same path, six hours later, and
+   * this gate alone decides what each firing does. The first firing is always
+   * 22 to 26 hours after the previous one, so every connector reads stale and
+   * everything runs. The second is four to eight hours after the first, so
+   * anything that succeeded is left alone and only what skipped or failed is
+   * fetched.
+   *
+   * No flag and no query string. The first version of this read ?stale=1 from
+   * the cron path, and query strings in a Vercel cron `path` are undocumented
+   * — the reference shows plain paths and excludes query strings elsewhere. If
+   * one were dropped, the catch-up would have run as a second full sync every
+   * day, doubling the Shopify crawl silently. Driving it from state removes
+   * the question: both entries are the same plain path, and the schedule that
+   * fired is not something this route needs to know.
+   */
+  const FRESH_HOURS = 12;
+
+  /** By hand, to force a refresh the gate would otherwise decline. Never used by cron. */
+  const force = request.nextUrl.searchParams.get("force") === "1";
 
   // Recorded per connector, exactly as the individual cron routes do.
   //
@@ -68,6 +100,10 @@ export async function GET(request: NextRequest) {
   // last triggered it by hand. A sync you cannot see is one you cannot trust,
   // and it cost a diagnosis to notice.
   const step = async (name: string, work: () => Promise<{ rowsWritten?: number } | unknown>) => {
+    if (!force && (await succeededWithin(name, FRESH_HOURS))) {
+      outcome[name] = `fresh — succeeded within ${FRESH_HOURS}h`;
+      return;
+    }
     try {
       await recordSync(name, async () => {
         const result = (await work()) as
@@ -93,6 +129,7 @@ export async function GET(request: NextRequest) {
         }
         return { result, rowsWritten: Number(result?.rowsWritten) || 0 };
       });
+      if (!skipped.has(name)) ran.add(name);
       outcome[name] = skipped.has(name) ? "skipped — another run holds the lease" : "ok";
     } catch (error) {
       anyFailed = true;
@@ -113,7 +150,15 @@ export async function GET(request: NextRequest) {
   // After commerce and air quality, because it measures one against the other.
   // Run before them it would measure yesterday's data and store today's date
   // against it, which is worse than being a day behind: it would look current.
-  await step("zone-air-response", () => syncZoneAirResponse(endDate));
+  // Recomputed whenever either of its inputs actually moved, rather than on
+  // its own freshness: a firing that re-fetched commerce and then left this
+  // alone would leave the zone coefficients measured against the data the
+  // skipped run had.
+  if (ran.has("commerce") || ran.has("air-quality")) {
+    await step("zone-air-response", () => syncZoneAirResponse(endDate));
+  } else {
+    outcome["zone-air-response"] = "skipped — neither input moved";
+  }
 
   await step("realtime", () => syncRealtime());
 
