@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { resolveRange } from "@/lib/metrics/range";
-import { orderGeography, commerceTotals } from "@/lib/sources/postgres";
+import { orderGeoRollup, orderGeoPincodes, commerceTotals } from "@/lib/sources/postgres";
 import { repairGeography } from "@/lib/sync/repair-geography";
-import { summariseOrderGeo, type OrderGeoRank } from "@/lib/metrics/order-geography";
+import { rankOrderGeo, type OrderGeoRank } from "@/lib/metrics/order-geography";
 
 export const dynamic = "force-dynamic";
 /** A repair runs a real Shopify crawl; the default ten seconds is too tight. */
@@ -20,8 +20,21 @@ export async function GET(request: NextRequest) {
     // months of pincode history.
     const sourceParam = request.nextUrl.searchParams.get("source");
     const source = sourceParam === "shiprocket" ? "shiprocket" : "shopify";
-    const [rows, ledger] = await Promise.all([
-      orderGeography(start, end, source),
+    /*
+     * Grouped in the database, in two queries issued together.
+     *
+     * This used to read one row per pincode per day and group it three times
+     * in JavaScript, discarding the date it had grouped by: 33,188 rows over
+     * two years to render 36 states, 678 cities and a twenty-row table, at
+     * 713ms and 576KB.
+     *
+     * The response is unchanged, field for field. Every list still carries
+     * every place, so the three headline counts the screen derives from them
+     * are still derived the same way, from the same rows.
+     */
+    const [rollup, pincodeRows, ledger] = await Promise.all([
+      orderGeoRollup(start, end, source),
+      orderGeoPincodes(start, end, source),
       // The same range from the commerce ledger, to check this screen against
       // the Overview. They read different tables and can drift apart.
       commerceTotals(start, end).catch(() => null),
@@ -46,10 +59,8 @@ export async function GET(request: NextRequest) {
      * affected range. Scaling the cities to fit the correct total would invent
      * a per-city figure nobody measured.
      */
-    const distributed = rows.reduce((acc, row) => ({
-      orders: acc.orders + row.orders, revenue: acc.revenue + row.revenue,
-      cancelled: acc.cancelled + row.cancelled, returned: acc.returned + row.returned,
-    }), { orders: 0, revenue: 0, cancelled: 0, returned: 0 });
+    const distributed = rollup?.distributed ?? { orders: 0, revenue: 0, cancelled: 0, returned: 0 };
+    const levels = rollup?.levels ?? [];
 
     const totals = ledger
       ? { ...distributed, orders: ledger.orders, revenue: ledger.revenue }
@@ -59,10 +70,10 @@ export async function GET(request: NextRequest) {
     // does not necessarily contain more: ask for six months over a month of
     // stored data and every figure is identical to the month, with nothing on
     // screen to say why.
-    const dates = rows.map((row) => row.date).sort();
-    const coverage = dates.length
-      ? { first: dates[0], last: dates[dates.length - 1], days: new Set(dates).size }
-      : null;
+    //
+    // MIN, MAX and COUNT(DISTINCT date) off the same pass that grouped the
+    // places, rather than a list of every date read back to be de-duplicated.
+    const coverage = rollup?.coverage ?? null;
 
     // Flagged, not reconciled. Quietly preferring one number would hide the
     // fault; the screen says the two disagree and by how much, so a stale
@@ -104,14 +115,28 @@ export async function GET(request: NextRequest) {
     const repair = mismatch ? await repairGeography(start, end).catch(() => "unavailable" as const) : null;
 
     return NextResponse.json({
-      ok: true, range: { start, end }, rank, coverage, source, available: rows.length > 0,
+      ok: true, range: { start, end }, rank, coverage, source, available: levels.length > 0,
       mismatch,
       integrity,
       repair,
       totals: { ...totals, aov: totals.orders ? totals.revenue / totals.orders : 0 },
-      states: summariseOrderGeo(rows, "state", rank),
-      cities: summariseOrderGeo(rows, "city", rank),
-      pincodes: summariseOrderGeo(rows, "pincode", rank),
+      // Ranked and shared out here, from rows the database already grouped.
+      // Share is of the whole selected range, which is what this screen has
+      // always shown even with a state selected.
+      states: rankOrderGeo(
+        levels.filter((row) => row.level === "state"),
+        distributed.orders, rank,
+        (a, b) => a.state.localeCompare(b.state),
+      ),
+      cities: rankOrderGeo(
+        levels.filter((row) => row.level === "city"),
+        distributed.orders, rank,
+        (a, b) => a.state.localeCompare(b.state) || a.city.localeCompare(b.city),
+      ),
+      pincodes: rankOrderGeo(
+        pincodeRows, distributed.orders, rank,
+        (a, b) => a.pincode.localeCompare(b.pincode),
+      ),
     }, { headers: { "Cache-Control": "private, max-age=60, stale-while-revalidate=300" } });
   } catch (error) { return failure(error); }
 }

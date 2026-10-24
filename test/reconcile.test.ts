@@ -144,7 +144,20 @@ test(`[${ZONE}] Order Geography takes its totals from the ledger, not its own ro
   // what its own rows add up to, because the difference is the finding — but
   // the headline is the ledger's.
   assert.match(route, /const totals = ledger\s*\?\s*\{ \.\.\.distributed, orders: ledger\.orders, revenue: ledger\.revenue \}/);
-  assert.match(route, /const distributed = rows\.reduce/);
+
+  // `distributed` must still be this screen's own rows, not the ledger's
+  // figure under another name — the gap between them is the finding. Asserted
+  // as the property rather than as the expression: the sum moved into SQL
+  // under T-14 and the old assertion pinned `rows.reduce`, which failed on a
+  // change that preserved exactly what it was protecting.
+  assert.match(route, /const distributed = rollup\?\.distributed/,
+    "the distributed total comes from the place rows");
+  assert.ok(
+    !/const distributed = [^\n]*ledger/.test(route),
+    "and never from the ledger, or the gap could not be seen",
+  );
+  assert.match(route, /orderGap: distributed\.orders - ledger\.orders/,
+    "the gap is still measured between the two");
   assert.match(route, /integrity/);
 });
 

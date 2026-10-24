@@ -14,6 +14,56 @@ export type OrderGeoRow = {
 export type OrderGeoSummary = Omit<OrderGeoRow, "date"> & { aov: number; share: number };
 export type OrderGeoRank = "orders" | "revenue" | "aov";
 
+/**
+ * Derives AOV, share and ordering for rows already grouped by the database.
+ *
+ * The last four lines of summariseOrderGeo(), kept apart so the grouping can
+ * move into SQL without the arithmetic moving with it. One definition of AOV,
+ * one of share, one sort — and the sort is the same expression, so a tie on
+ * the ranked field still resolves by orders.
+ *
+ * `totalOrders` is the whole selected range, never the filtered subset. Share
+ * is a share of everything the range sold, which is what the screen has always
+ * shown even when a state is selected.
+ *
+ * `tiebreak` resolves a tie on both the ranked field and orders. The old path
+ * left those to insertion order, which was first-appearance by date and cannot
+ * be reconstructed once the date is grouped away, so the caller names a stable
+ * field instead.
+ */
+export function rankOrderGeo<T extends {
+  state: string; city: string; pincode?: string;
+  orders: number; revenue: number;
+  cancelled: number; cancelledRevenue: number;
+  returned: number; returnedRevenue: number;
+}>(
+  rows: T[],
+  totalOrders: number,
+  rank: OrderGeoRank,
+  tiebreak: (a: T, b: T) => number,
+): OrderGeoSummary[] {
+  const summaries: OrderGeoSummary[] = rows.map((row) => ({
+    state: row.state,
+    city: row.city,
+    pincode: row.pincode ?? "",
+    orders: row.orders,
+    revenue: row.revenue,
+    cancelled: row.cancelled,
+    cancelledRevenue: row.cancelledRevenue,
+    returned: row.returned,
+    returnedRevenue: row.returnedRevenue,
+    aov: row.orders ? row.revenue / row.orders : 0,
+    share: totalOrders ? (row.orders / totalOrders) * 100 : 0,
+  }));
+  const original = new Map(summaries.map((s, i) => [s, rows[i]]));
+  return summaries.sort(
+    (a, b) =>
+      (b[rank] - a[rank])
+      || (b.orders - a.orders)
+      || tiebreak(original.get(a)!, original.get(b)!),
+  );
+}
+
 export function summariseOrderGeo(
   rows: OrderGeoRow[],
   level: "state" | "city" | "pincode",

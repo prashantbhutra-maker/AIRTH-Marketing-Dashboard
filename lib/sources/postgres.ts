@@ -535,6 +535,104 @@ export async function orderGeoRollup(
   return { distributed, coverage, counts, levels };
 }
 
+export type OrderGeoPincodeRow = {
+  pincode: string;
+  /** The spelling most of this pincode's orders used. */
+  state: string;
+  city: string;
+  orders: number;
+  revenue: number;
+  cancelled: number;
+  cancelledRevenue: number;
+  returned: number;
+  returnedRevenue: number;
+};
+
+/**
+ * Every pincode in the range, summed and labelled, grouped in the database.
+ *
+ * A pincode is grouped by itself and never by the name beside it. Shopify's
+ * city field is typed by the customer, so 201301 arrives as Gautam Buddha
+ * Nagar, Greater Noida West, Noida and "Noda"; keyed on the name too, 462
+ * pincodes split into separate rows and 5,522 orders spread across them. The
+ * label shown is whichever spelling most of the orders used, which is an
+ * argmax rather than a sum — so it is a window function here rather than a
+ * tally built in JavaScript.
+ *
+ * Deliberately returns every pincode rather than a ranked page. The screen
+ * takes the top twenty and the drill-down filters by place, but the count of
+ * distinct pincodes is a headline figure and the CSV export is a separate
+ * endpoint that must keep working. Grouping is what costs the time; 2,294 rows
+ * of output do not.
+ *
+ * One declared difference. Ordering, share and AOV are still derived in
+ * TypeScript by the same expressions, so a tie on the ranked field resolves
+ * identically — except for a tie on *both* the ranked field and orders, which
+ * the old path broke by whichever pincode appeared first by date. That order
+ * cannot be reconstructed from a date-less grouping, so exact ties now resolve
+ * by pincode ascending. The same applies to a pincode whose two spellings
+ * carry exactly equal orders: the label is the alphabetically first rather
+ * than the earliest seen.
+ */
+export async function orderGeoPincodes(
+  start: string,
+  end: string,
+  source: "shopify" | "shiprocket" = "shopify",
+): Promise<OrderGeoPincodeRow[]> {
+  const sql = getSql();
+  if (!sql) return [];
+
+  const rows = await sql`
+    WITH per_label AS (
+      SELECT pincode, state, city,
+             SUM(orders)::int               AS orders,
+             SUM(revenue)::numeric          AS revenue,
+             SUM(cancelled)::int            AS cancelled,
+             SUM(cancelled_revenue)::numeric AS cancelled_revenue,
+             SUM(returned)::int             AS returned,
+             SUM(returned_revenue)::numeric AS returned_revenue
+      FROM order_geo_daily_counted
+      WHERE date BETWEEN ${start}::date AND ${end}::date
+        AND source = ${source}
+        AND counted
+      GROUP BY pincode, state, city
+    ),
+    totals AS (
+      SELECT pincode,
+             SUM(orders)::int              AS orders,
+             SUM(revenue)::float8          AS revenue,
+             SUM(cancelled)::int           AS cancelled,
+             SUM(cancelled_revenue)::float8 AS cancelled_revenue,
+             SUM(returned)::int            AS returned,
+             SUM(returned_revenue)::float8 AS returned_revenue
+      FROM per_label GROUP BY pincode
+    ),
+    label AS (
+      SELECT pincode, state, city,
+             -- state, city as the tiebreak: two spellings with exactly equal
+             -- orders now resolve alphabetically rather than by first sight.
+             ROW_NUMBER() OVER (PARTITION BY pincode ORDER BY orders DESC, state, city) AS rn
+      FROM per_label
+    )
+    SELECT t.pincode, l.state, l.city,
+           t.orders, t.revenue, t.cancelled, t.cancelled_revenue,
+           t.returned, t.returned_revenue
+    FROM totals t JOIN label l ON l.pincode = t.pincode AND l.rn = 1
+  `;
+
+  return rows.map((row) => ({
+    pincode: String(row.pincode ?? ""),
+    state: String(row.state ?? ""),
+    city: String(row.city ?? ""),
+    orders: num(row.orders),
+    revenue: num(row.revenue),
+    cancelled: num(row.cancelled),
+    cancelledRevenue: num(row.cancelled_revenue),
+    returned: num(row.returned),
+    returnedRevenue: num(row.returned_revenue),
+  }));
+}
+
 export async function orderGeography(
   start: string,
   end: string,
