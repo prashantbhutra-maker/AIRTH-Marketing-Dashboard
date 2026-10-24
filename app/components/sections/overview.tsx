@@ -55,7 +55,7 @@ export function Overview({
         <div className="live-kpis"><b>{realtime?.ga4?.summary?.activeUsers ?? 0}<span>active users</span></b><b>{realtime?.fastrr?.funnel?.cartInitiated ?? 0}<span>carts</span></b><b>{realtime?.fastrr?.funnel?.orderPlaced ?? 0}<span>orders</span></b></div>
         <p className="live-today-label">Today so far</p>
         <div className="live-today"><span>Carts<b>{realtime?.fastrr?.today?.cartInitiated ?? 0}</b></span><span>Phone<b>{realtime?.fastrr?.today?.phoneReceived ?? 0}</b></span><span>Payment<b>{realtime?.fastrr?.today?.paymentInitiated ?? 0}</b></span><span>Orders<b>{realtime?.fastrr?.today?.orderPlaced ?? 0}</b></span></div>
-        <p className="muted">{realtime?.fastrr?.lastEventAt ? `Last checkout event ${new Date(realtime.fastrr.lastEventAt).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}. ` : ""}Auto-refreshes every 10 seconds. Historical source refreshes remain scheduled separately.</p>
+        <p className="muted">{realtime?.fastrr?.lastEventAt ? `Last checkout event ${new Date(realtime.fastrr.lastEventAt).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}. ` : ""}Live figures refresh about every 45 seconds. Historical source refreshes remain scheduled separately.</p>
       </Panel>
     </div>
     <div className="two-col"><ChannelPanel name="Meta" rows={rows} type="meta" /><ChannelPanel name="Google" rows={rows} type="google" /></div>

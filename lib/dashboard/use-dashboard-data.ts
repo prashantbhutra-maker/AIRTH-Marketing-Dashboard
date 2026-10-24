@@ -20,9 +20,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Day, Payload, Realtime, SourceStatus } from "./types";
 
-// Kept at 10s to match the interval the Live panel states on screen.
-// At ~2KB a poll this is cheap; the old cost was the 234KB payload, not the cadence.
-const REALTIME_POLL_MS = 10_000;
+/**
+ * Paced against the server's snapshot gate, not against the clock.
+ *
+ * /api/metrics/realtime holds its snapshot for STALE_AFTER_MS, which is 45
+ * seconds. Polling every 10 seconds asked four or five times per refresh and
+ * got the same bytes back for three or four of them — the data cannot be
+ * fresher than the gate, however often it is requested.
+ *
+ * The bytes were never the problem: ~2KB a poll. The cost is a serverless
+ * invocation each time, 360 an hour per open tab, to deliver about 80 distinct
+ * answers. At 30 seconds it is 120 an hour, still comfortably under the gate
+ * so no refresh waits a full cycle to be noticed.
+ *
+ * The panel's copy used to say "every 10 seconds", which was true of the
+ * request and not of the data. It now states the gate, because that is the
+ * number a reader is actually asking about.
+ */
+const REALTIME_POLL_MS = 30_000;
 /**
  * Days fetched on mount.
  *

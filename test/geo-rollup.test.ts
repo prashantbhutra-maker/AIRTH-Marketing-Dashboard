@@ -269,3 +269,31 @@ test(`[${ZONE}] one round trip, both rollups`, () => {
   assert.ok(!/summariseGeo/.test(route), "the route must not re-group rows it no longer fetches");
   assert.ok(!/getGeo\(/.test(route), "nor fetch the per-date rows");
 });
+
+// ------------------------------------------------------------ T-15: polling
+
+test(`[${ZONE}] the realtime poll is not faster than the data it polls for`, () => {
+  const hook = readFileSync(new URL("../lib/dashboard/use-dashboard-data.ts", import.meta.url), "utf8");
+  const route = readFileSync(new URL("../app/api/metrics/realtime/route.ts", import.meta.url), "utf8");
+  const overview = readFileSync(new URL("../app/components/sections/overview.tsx", import.meta.url), "utf8");
+
+  const poll = Number(/const REALTIME_POLL_MS = ([\d_]+)/.exec(hook)?.[1].replace(/_/g, ""));
+  const gate = Number(/const STALE_AFTER_MS = ([\d_]+)/.exec(route)?.[1].replace(/_/g, ""));
+  assert.ok(Number.isFinite(poll) && Number.isFinite(gate), "both constants must be readable");
+
+  // The server cannot answer with anything new inside the gate, so a poll much
+  // shorter than it buys invocations and no freshness. Half the gate keeps a
+  // refresh from waiting a whole cycle to be picked up without asking four
+  // times per answer.
+  assert.ok(
+    poll >= gate / 2,
+    `polling every ${poll}ms against a ${gate}ms snapshot gate wastes ${Math.round(gate / poll) - 1} of every ${Math.round(gate / poll)} requests`,
+  );
+  assert.ok(poll <= gate, `polling every ${poll}ms would let a ${gate}ms-old snapshot go unnoticed`);
+
+  // And the screen must not promise a cadence the gate cannot deliver.
+  assert.ok(
+    !/refreshes every 10 seconds/i.test(overview),
+    "the panel must not claim a 10-second refresh when the snapshot is held for 45",
+  );
+});
