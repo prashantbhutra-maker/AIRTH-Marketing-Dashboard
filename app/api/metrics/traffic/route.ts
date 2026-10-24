@@ -40,47 +40,36 @@ export async function GET(request: NextRequest) {
 
     const byDay = dailyByChannel(rows);
 
-    /**
-     * Channels that cannot change anything on screen are not sent.
+    /*
+     * The whole channel list is sent, deliberately.
      *
-     * A year produces 756 source/medium pairs and 614 of them have no revenue
-     * at all — 70KB of an 88KB array, for a table that shows twelve rows.
+     * An earlier version of this dropped every channel at zero revenue — 614
+     * of 756 over a year — on the grounds that the table shows twelve rows
+     * sorted by revenue, so a zero-revenue row is already invisible. The
+     * arithmetic was right and the conclusion was wrong.
      *
-     * The cut is lossless rather than a top-N, which would not have been. Two
-     * things read this list: the table, which takes the top twelve by revenue,
-     * and unattributedShare(), which divides the unattributed revenue by the
-     * total revenue across every row — in the Traffic panel and again in the
-     * insight engine. A top-N would have changed that percentage, which is a
-     * data-quality figure on screen.
+     * Those rows are google/organic with 60,502 sessions, (direct)/(none) with
+     * 49,819, and named creatives like ig/Sai_Video with 8,734. They read as
+     * zero revenue because attribution is last-click UTM and organic and
+     * direct orders carry no UTM, so their revenue sits in the unattributed
+     * bucket. The sessions are real, and "which traffic does not convert" is
+     * one of the questions this endpoint exists to answer.
      *
-     * Dropping only rows at zero revenue cannot: zero adds nothing to either
-     * sum, and a zero-revenue row sorts below every row that has any, so it
-     * cannot reach the top twelve. Verified against the live response for 90
-     * days and a year — identical percentage, identical first twelve.
+     * The saving was 6.4KB gzipped out of a 27.9KB response. The payload
+     * analysis that motivated it measured JSON.stringify().length and so
+     * overstated every figure by about ten times.
+     *
+     * The row reduction that mattered is in the query, not here: grouping to
+     * the three dimensions anything reads takes 70,080 rows down to 5,840
+     * without dropping a single channel.
      */
-    const allChannels = summariseTraffic(rows);
-    /**
-     * The head is kept whatever it contains.
-     *
-     * On a range where fewer than this many channels sold anything, the rest
-     * of the table's rows are zero-revenue channels from the tail, and the
-     * filter alone would drop rows the table is showing. Twenty-four, not
-     * twelve, so the table can grow without this quietly becoming wrong.
-     */
-    const TABLE_ROWS = 24;
-    const channels = allChannels.filter(
-      // Sorted by revenue already, so index is rank.
-      (channel, rank) => rank < TABLE_ROWS || channel.revenue > 0,
-    );
 
     return NextResponse.json(
       {
         ok: true,
         range: { start, end },
         priorRange: { start: priorStart, end: priorEnd },
-        channels,
-        // Counted rather than hidden, the same as the geography endpoint does.
-        omittedChannels: allChannels.length - channels.length,
+        channels: summariseTraffic(rows),
         // Not trimmed. Only 7 of 297 shifts carry a zero delta over a year,
         // 0.9KB of 45KB, and SessionShift sums the delta across all of them —
         // so the saving is nothing and the risk is a changed total.

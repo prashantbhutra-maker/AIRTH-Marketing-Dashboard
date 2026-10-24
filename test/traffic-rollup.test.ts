@@ -247,54 +247,31 @@ test(`[${ZONE}] shifts, the daily grid and the trend are identical`, async (t) =
   );
 });
 
-test(`[${ZONE}] the zero-revenue trim changes neither consumer`, async (t) => {
+test(`[${ZONE}] every channel is sent, including the ones that never convert`, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const instance = db!;
   const all = summariseTraffic((await newPath(instance)).rows);
 
-  // The filter as app/api/metrics/traffic/route.ts applies it.
-  const TABLE_ROWS = 24;
-  const kept = all.filter((channel, rank) => rank < TABLE_ROWS || channel.revenue > 0);
-
-  assert.ok(kept.length < all.length, `the trim must remove something, kept ${kept.length} of ${all.length}`);
-  // Without this the test is vacuous: with fewer revenue-bearing channels than
-  // the head, a plain top-N keeps them all and every assertion below passes
-  // against a truncation that would lose revenue in production.
-  const earning = all.filter((c) => c.revenue > 0).length;
+  // This replaces a test that asserted a zero-revenue trim was lossless. It
+  // was lossless for the two consumers that exist today — the twelve-row table
+  // and unattributedShare() — and it would still have thrown away the answer
+  // to "which traffic does not convert".
+  //
+  // In production those rows are google/organic at 60,502 sessions,
+  // (direct)/(none) at 49,819, and named creatives in the thousands. They show
+  // zero revenue because attribution is last-click UTM and organic and direct
+  // orders carry none, not because nobody arrived.
+  const zeroRevenue = all.filter((channel) => !channel.revenue);
+  assert.ok(zeroRevenue.length > 0, "the fixture must contain channels that never converted");
   assert.ok(
-    earning > TABLE_ROWS,
-    `the fixture must have more earning channels than the head, got ${earning} vs ${TABLE_ROWS}`,
+    zeroRevenue.some((channel) => channel.sessions > 0),
+    "and some of them must carry real sessions, which is the point",
   );
-  // The table takes the top twelve by revenue.
-  assert.deepEqual(kept.slice(0, 12), all.slice(0, 12), "the table's rows are untouched");
-  // unattributedShare divides unattributed revenue by total revenue over the
-  // whole list, in the panel and again in the insight engine. A top-N would
-  // have moved it; dropping only zeros cannot.
-  assert.equal(
-    unattributedShare(kept), unattributedShare(all),
-    "the unattributed percentage is a displayed figure and must be identical",
-  );
-  assert.equal(
-    kept.reduce((a, c) => a + c.revenue, 0),
-    all.reduce((a, c) => a + c.revenue, 0),
-    "and so is total revenue",
-  );
-});
 
-test(`[${ZONE}] a range where almost nothing sold keeps its table rows`, async (t) => {
-  if (unavailable) return t.skip(unavailable);
-  // The edge case the head exists for: fewer channels with revenue than the
-  // table shows, so the rest of its rows come from the zero-revenue tail.
-  const rows: TrafficRow[] = [
-    { date: "2026-10-01", source: "google", medium: "cpc", sessions: 50, orders: 1, revenue: 2999 },
-  ];
-  for (let i = 0; i < 40; i++) {
-    rows.push({ date: "2026-10-01", source: `s${i}`, medium: "referral", sessions: 40 - i, orders: 0, revenue: 0 });
-  }
-  const all = summariseTraffic(rows);
-  const kept = all.filter((channel, rank) => rank < 24 || channel.revenue > 0);
-  assert.deepEqual(kept.slice(0, 12), all.slice(0, 12), "twelve rows, the same twelve");
-  assert.equal(unattributedShare(kept), unattributedShare(all));
+  const route = readFileSync(new URL("../app/api/metrics/traffic/route.ts", import.meta.url), "utf8");
+  assert.match(route, /channels: summariseTraffic\(rows\)/, "the full list goes out");
+  assert.ok(!/channel\.revenue > 0/.test(route), "no revenue filter on the response");
+  assert.ok(!/omittedChannels/.test(route), "and nothing to count as omitted, because nothing is");
 });
 
 test(`[${ZONE}] far fewer rows leave the database, and it is faster`, async (t) => {
