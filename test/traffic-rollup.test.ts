@@ -369,3 +369,33 @@ test(`[${ZONE}] the classifier stays in one language`, () => {
   const classifier = readFileSync(new URL("../lib/metrics/traffic.ts", import.meta.url), "utf8");
   assert.match(classifier, /export function channelOf/, "the classifier stays in TypeScript");
 });
+
+// ---------------------------------------------- spikes: measure before fixing
+
+test(`[${ZONE}] the spike pipeline reports where its time goes`, () => {
+  const route = readFileSync(new URL("../app/api/insights/spikes/route.ts", import.meta.url), "utf8");
+
+  // ~670ms p50 and the same at every range, which says fixed work rather than
+  // work that scales with the range. Two guesses at this endpoint have already
+  // been wrong — 1,383ms that was a cold function, and a payload blamed on
+  // /api/metrics/daily that no client requests — so the next statement about it
+  // comes from a measurement.
+  assert.match(route, /Server-Timing/, "the route must report phase timings");
+  for (const phase of ["history", "detail", "funnel", "aqi-evidence", "zone-leads"]) {
+    assert.ok(
+      new RegExp(`timed\\("${phase}"`).test(route),
+      `the ${phase} phase must be timed`,
+    );
+  }
+
+  // The 400-day read is the suspect: this route never looks at start or end,
+  // which is exactly why its cost does not move with the range.
+  assert.match(
+    route, /timed\("history", \(\) => getDaily\(400\)\)/,
+    "the history read is the phase most likely to dominate and must be measured",
+  );
+  assert.ok(
+    !/searchParams\.get\("start"\)|searchParams\.get\("end"\)/.test(route),
+    "and the route genuinely ignores the range, which is the finding",
+  );
+});

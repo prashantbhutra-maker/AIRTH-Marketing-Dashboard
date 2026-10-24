@@ -77,18 +77,46 @@ export async function GET(request: NextRequest) {
     const limit = Math.min(10, Math.max(1, Number(params.get("limit") || 3)));
     const threshold = Math.max(1, Number(params.get("threshold") || 2));
 
-    const daily = await getDaily(400);
+    /**
+     * Phase timings, as Server-Timing, the same way /api/metrics/daily does it.
+     *
+     * This endpoint measures ~670ms p50 and, unusually, the same at every date
+     * range — 740ms over seven days and 671ms over a year. Range-independence
+     * says the cost is fixed work rather than work that scales with what was
+     * asked for, and the suspect is the getDaily(400) below: it reads 400 days
+     * on every request and the route never looks at start or end at all.
+     *
+     * Suspect, not conclusion. Attributing 430ms of server time by reading the
+     * code produced a confident wrong answer twice on this dashboard already —
+     * once claiming this endpoint took 1,383ms, which turned out to be a cold
+     * function, and once blaming /api/metrics/daily for a payload nobody
+     * requests. A number per phase does not have opinions.
+     */
+    const timings: string[] = [];
+    const timed = async <T,>(name: string, work: () => Promise<T>): Promise<T> => {
+      const began = performance.now();
+      try {
+        return await work();
+      } finally {
+        timings.push(`${name};dur=${Math.round(performance.now() - began)}`);
+      }
+    };
+    const serverTiming = () => ({ "Server-Timing": timings.join(", ") });
+
+    const daily = await timed("history", () => getDaily(400));
     const rows = [...daily.value].sort((a, b) => a.date.localeCompare(b.date));
 
     const spikes = detectSpikes(rows, { threshold }).slice(0, limit);
     if (spikes.length === 0) {
+      // Timed too: this path still paid for the 400-day read, so it is the
+      // cleanest measurement of that phase on its own.
       return NextResponse.json({
         ok: true,
         spikes: [],
         // Distinguishes "nothing unusual happened" from "not enough history to tell".
         reason: rows.length < 30 ? "not-enough-history" : "no-unusual-days",
         daysAnalysed: rows.length,
-      });
+      }, { headers: serverTiming() });
     }
 
     // Detail data is fetched once across the whole span the spikes cover.
@@ -96,14 +124,14 @@ export async function GET(request: NextRequest) {
     const spanStart = dates[0];
     const spanEnd = dates.at(-1)!;
 
-    const [geo, campaignRows, news, aqiEffects] = await Promise.all([
+    const [geo, campaignRows, news, aqiEffects] = await timed("detail", () => Promise.all([
       getGeo(spanStart, spanEnd).catch(() => []),
       getCampaigns(spanStart, spanEnd).catch(() => []),
       getNews(60).catch(() => []),
       // Measured once for the request, not per spike: the relationship is
       // drawn from two years and does not change between rows.
       aqiEffectByZone().catch(() => new Map()),
-    ]);
+    ]));
 
     // The funnel for the whole analysed window, fetched once. Per-spike reads
     // would be one round trip each for a table of a few thousand rows.
@@ -111,7 +139,7 @@ export async function GET(request: NextRequest) {
     const latest = rows.at(-1)?.date ?? "";
     const funnelByDate = new Map(
       earliest && latest
-        ? (await checkoutFunnel(earliest, latest).catch(() => ({ rows: [] }))).rows.map(
+        ? (await timed("funnel", () => checkoutFunnel(earliest, latest).catch(() => ({ rows: [] })))).rows.map(
             (row) => [row.date, row] as const,
           )
         : [],
@@ -129,8 +157,13 @@ export async function GET(request: NextRequest) {
     // The fallback stays for a database whose sync has not run since the table
     // arrived. It is the old slow path, and it is better than telling the
     // reader no zone leads when the truth is that nobody has looked yet.
+    // Timed separately because of what it can hide: zoneLeads() is a cheap
+    // read of a stored table, but when that table is empty it falls through to
+    // loading every air reading and every zone-day of orders since 2000. If
+    // that fallback is firing in production, this phase says so instead of the
+    // total quietly absorbing it.
     const leads = earliest && latest
-      ? await (async () => {
+      ? await timed("zone-leads", async () => {
           const stored = await zoneLeads().catch(() => new Map());
           if (stored.size) return stored;
           const [air, zoneOrders] = await Promise.all([
@@ -143,7 +176,7 @@ export async function GET(request: NextRequest) {
               .filter((row) => row.pm25Mean !== null)
               .map((row) => ({ date: row.date, zone: row.zone, pm25: row.pm25Mean as number })),
           );
-        })().catch(() => new Map())
+        }).catch(() => new Map())
       : new Map();
 
     // Air quality is attached only where a zone's own history shows orders
@@ -151,11 +184,11 @@ export async function GET(request: NextRequest) {
     // and putting it beside a good day would invite a conclusion the data
     // does not support.
     const aqiByDate = new Map(
-      await Promise.all(
+      await timed("aqi-evidence", () => Promise.all(
         [...new Set(spikes.map((spike) => spike.date))].map(async (date) =>
           [date, await aqiEvidenceFor(date, aqiEffects).catch(() => [])] as const,
         ),
-      ),
+      )),
     );
 
     const byDate = new Map(rows.map((row) => [row.date, row]));
@@ -228,7 +261,12 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(
       { ok: true, spikes: explanations, daysAnalysed: rows.length },
-      { headers: { "Cache-Control": "private, max-age=120, stale-while-revalidate=600" } },
+      {
+        headers: {
+          "Cache-Control": "private, max-age=120, stale-while-revalidate=600",
+          ...serverTiming(),
+        },
+      },
     );
   } catch (error) {
     return failure(error);
