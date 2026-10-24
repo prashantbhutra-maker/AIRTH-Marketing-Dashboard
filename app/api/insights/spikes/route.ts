@@ -16,7 +16,9 @@ import { requireSession, failure } from "@/lib/api/guard";
 import { getDaily, getGeo, getCampaigns, getNews } from "@/lib/sources";
 import { detectSpikes, explainSpike, type Spike } from "@/lib/insights/spikes";
 import { summariseCampaigns } from "@/lib/metrics/campaigns";
-import { aqiEffectByZone, aqiEvidenceFor, strengthOf } from "@/lib/insights/external-signals";
+import {
+  aqiEffectByZone, aqiEvidenceForDates, strengthOf, type AqiEvidence,
+} from "@/lib/insights/external-signals";
 import { leadLagByZone, describeLead } from "@/lib/insights/aqi-lead-lag";
 import { airQuality, checkoutFunnel, ordersByZone, zoneLeads } from "@/lib/sources/postgres";
 import { AIR_ZONES } from "@/lib/metrics/air-zones";
@@ -183,12 +185,14 @@ export async function GET(request: NextRequest) {
     // responding to it. Everywhere else an unusual reading is just weather,
     // and putting it beside a good day would invite a conclusion the data
     // does not support.
-    const aqiByDate = new Map(
-      await timed("aqi-evidence", () => Promise.all(
-        [...new Set(spikes.map((spike) => spike.date))].map(async (date) =>
-          [date, await aqiEvidenceFor(date, aqiEffects).catch(() => [])] as const,
-        ),
-      )),
+    // One query for every spike date, not one per date. The baselines are
+    // seasonal medians over two full tables and depend only on the calendar
+    // month, so asking three times recomputed the same answer twice.
+    const aqiByDate = await timed("aqi-evidence", () =>
+      aqiEvidenceForDates(
+        spikes.map((spike) => spike.date),
+        aqiEffects,
+      ).catch(() => new Map<string, AqiEvidence[]>()),
     );
 
     const byDate = new Map(rows.map((row) => [row.date, row]));

@@ -212,68 +212,131 @@ export function zoneEffects(
  * *and* its own history shows orders responding. Somewhere the effect is
  * indistinguishable from noise, an unusual reading is still just weather.
  */
-export async function aqiEvidenceFor(date: string, effects: Map<string, ZoneEffect>): Promise<AqiEvidence[]> {
+/**
+ * AQI evidence for several dates in one query.
+ *
+ * Measured at 227ms of the spike endpoint's 784ms, which made it the largest
+ * single phase — larger than the 400-day history read by a factor of
+ * seventeen. The cost was never the per-date lookup. Each call computed two
+ * seasonal baselines with PERCENTILE_CONT: one over every row of
+ * air_quality_daily, one over every day of geo_daily_counted grouped by date.
+ * Both filter on to_char(date, 'MM'), which no index can serve, so each call
+ * was two full scans. Three spike dates meant six.
+ *
+ * And the baselines depend only on the calendar month, not the date — so
+ * three dates in the same month computed the identical median three times.
+ * This groups them by month and computes each once, then joins every
+ * requested date to its own month's baseline.
+ *
+ * The statistics are untouched. Same source tables, same PERCENTILE_CONT(0.5)
+ * over the same populations, same 1.3x-of-normal and MIN_PM25 thresholds, same
+ * MIN_Z effect filter and the same ordering applied per date afterwards. A
+ * zone still appears only where its own history shows orders rising with worse
+ * air, which is what keeps this evidence rather than a correlation presented
+ * as a cause.
+ *
+ * Dates go in as individual placeholders rather than a bound array. This
+ * function returns [] on any error, so a driver that serialised an array
+ * differently than expected would delete every AQI explanation on the screen
+ * and report nothing — the kind of failure that is invisible until someone
+ * asks why the insights stopped.
+ */
+export async function aqiEvidenceForDates(
+  dates: string[],
+  effects: Map<string, ZoneEffect>,
+): Promise<Map<string, AqiEvidence[]>> {
+  const empty = new Map<string, AqiEvidence[]>();
   const sql = getSql();
-  if (!sql || effects.size === 0) return [];
+  const wanted = [...new Set(dates)].filter(Boolean);
+  if (!sql || effects.size === 0 || wanted.length === 0) return empty;
+
+  const placeholders = wanted.map((_, i) => `($${i + 1}::date)`).join(", ");
 
   try {
-    const rows = await sql`
-      WITH today AS (
-        SELECT zone, pm25_mean, category FROM air_quality_daily WHERE date = ${date}::date
-      ),
-      -- The same calendar month across the whole record: what "normal for the
-      -- time of year" actually means for this zone.
-      norm AS (
-        SELECT zone,
-               PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY pm25_mean) AS pm_normal
-        FROM air_quality_daily
-        WHERE pm25_mean IS NOT NULL
-          AND to_char(date, 'MM') = to_char(${date}::date, 'MM')
-        GROUP BY zone
-      ),
-      orders_today AS (
-        SELECT COALESCE(SUM(orders), 0) AS orders
-        FROM geo_daily_counted WHERE counted AND date = ${date}::date
-      ),
-      orders_normal AS (
-        SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY daily) AS typical
-        FROM (SELECT date, SUM(orders) AS daily
-              FROM geo_daily_counted WHERE counted GROUP BY date) d
-        WHERE to_char(d.date, 'MM') = to_char(${date}::date, 'MM')
-      )
-      SELECT t.zone, t.pm25_mean, t.category, n.pm_normal,
-             (SELECT orders FROM orders_today)   AS orders,
-             (SELECT typical FROM orders_normal) AS orders_normal
-      FROM today t JOIN norm n ON n.zone = t.zone
-      WHERE t.pm25_mean IS NOT NULL AND n.pm_normal > 0
-        AND t.pm25_mean >= n.pm_normal * 1.3
-        AND t.pm25_mean >= ${MIN_PM25}`;
+    const answer: unknown = await sql.query(
+      `WITH wanted(date) AS (VALUES ${placeholders}),
+       months AS (SELECT DISTINCT to_char(date, 'MM') AS mm FROM wanted),
+       today AS (
+         SELECT w.date, a.zone, a.pm25_mean, a.category
+         FROM wanted w JOIN air_quality_daily a ON a.date = w.date
+       ),
+       -- The same calendar month across the whole record: what "normal for the
+       -- time of year" means for this zone. One row per month per zone now,
+       -- rather than the same median recomputed for every date asked about.
+       norm AS (
+         SELECT to_char(date, 'MM') AS mm, zone,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY pm25_mean) AS pm_normal
+         FROM air_quality_daily
+         WHERE pm25_mean IS NOT NULL
+           AND to_char(date, 'MM') IN (SELECT mm FROM months)
+         GROUP BY 1, 2
+       ),
+       orders_today AS (
+         SELECT w.date, COALESCE(SUM(g.orders), 0) AS orders
+         FROM wanted w
+         LEFT JOIN geo_daily_counted g ON g.date = w.date AND g.counted
+         GROUP BY w.date
+       ),
+       by_day AS (
+         SELECT date, SUM(orders) AS daily
+         FROM geo_daily_counted WHERE counted GROUP BY date
+       ),
+       orders_normal AS (
+         SELECT to_char(date, 'MM') AS mm,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY daily) AS typical
+         FROM by_day
+         WHERE to_char(date, 'MM') IN (SELECT mm FROM months)
+         GROUP BY 1
+       )
+       SELECT to_char(t.date, 'YYYY-MM-DD') AS date,
+              t.zone, t.pm25_mean, t.category, n.pm_normal,
+              ot.orders, onm.typical AS orders_normal
+       FROM today t
+       JOIN norm n ON n.zone = t.zone AND n.mm = to_char(t.date, 'MM')
+       JOIN orders_today ot ON ot.date = t.date
+       LEFT JOIN orders_normal onm ON onm.mm = to_char(t.date, 'MM')
+       WHERE t.pm25_mean IS NOT NULL AND n.pm_normal > 0
+         AND t.pm25_mean >= n.pm_normal * 1.3
+         AND t.pm25_mean >= ${MIN_PM25}`,
+      wanted,
+    );
 
-    return rows
-      .map((raw) => {
-        const row = raw as Record<string, unknown>;
-        const zone = String(row.zone);
-        const pm25 = Number(row.pm25_mean);
-        const normal = Number(row.pm_normal);
-        const orders = Number(row.orders) || 0;
-        const ordersNormal = Number(row.orders_normal) || 0;
-        return {
-          zone,
-          pm25,
-          category: row.category ? String(row.category) : null,
-          versusNormal: pm25 / normal,
-          orders,
-          ordersVersusNormal: ordersNormal > 0 ? orders / ordersNormal : null,
-          effect: effects.get(zone) ?? null,
-        };
-      })
+    // Neon resolves to the rows; a test double once resolved to { rows }.
+    const rows = Array.isArray(answer) ? answer : (answer as { rows?: unknown[] })?.rows ?? [];
+
+    const byDate = new Map<string, AqiEvidence[]>();
+    for (const raw of rows) {
+      const row = raw as Record<string, unknown>;
+      const date = String(row.date);
+      const zone = String(row.zone);
+      const pm25 = Number(row.pm25_mean);
+      const normal = Number(row.pm_normal);
+      const orders = Number(row.orders) || 0;
+      const ordersNormal = Number(row.orders_normal) || 0;
+      const item: AqiEvidence = {
+        zone,
+        pm25,
+        category: row.category ? String(row.category) : null,
+        versusNormal: pm25 / normal,
+        orders,
+        ordersVersusNormal: ordersNormal > 0 ? orders / ordersNormal : null,
+        effect: effects.get(zone) ?? null,
+      };
       // Only zones whose own history shows orders responding to worse air by
       // rising. A negative effect is not weaker evidence for the same claim,
       // it is evidence against it.
-      .filter((item) => item.effect !== null && item.effect.z >= MIN_Z)
-      .sort((a, b) => (b.effect?.z ?? 0) - (a.effect?.z ?? 0));
+      if (item.effect === null || item.effect.z < MIN_Z) continue;
+      const list = byDate.get(date);
+      if (list) list.push(item);
+      else byDate.set(date, [item]);
+    }
+
+    for (const list of byDate.values()) {
+      list.sort((a, b) => (b.effect?.z ?? 0) - (a.effect?.z ?? 0));
+    }
+    return byDate;
   } catch {
-    return [];
+    return empty;
   }
 }
 
