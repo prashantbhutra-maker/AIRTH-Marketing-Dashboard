@@ -25,6 +25,7 @@ export function SpikesScreen({
   comparable,
   spikes,
   spikesChecked,
+  aqiUnavailable,
 }: {
   rows: Day[];
   current: Aggregate;
@@ -33,6 +34,8 @@ export function SpikesScreen({
   comparable: boolean;
   spikes: SpikeExplanationView[];
   spikesChecked: boolean;
+  /** The air-quality evidence could not be computed, as opposed to finding none. */
+  aqiUnavailable: boolean;
 }) {
   // Only spikes inside the selected range, so the charts above and the
   // explanations below describe the same period.
@@ -108,6 +111,18 @@ export function SpikesScreen({
         ]} />
       </Panel>
     </div>
+
+    {/* Said before the explanations, because it changes how to read them.
+        An air factor is absent from a spike's breakdown either way — whether
+        no zone had unusual air or the join failed — so without this the
+        screen presents a failure as a finding. */}
+    {aqiUnavailable && <div className="notice warn">
+      <strong>Air quality was not checked for these days.</strong>{" "}
+      The comparison against each zone&rsquo;s seasonal normal could not be run, so the
+      explanations below leave air quality out. That is not the same as finding
+      that air quality played no part — it was not measured. It is retried on
+      the next load.
+    </div>}
 
     {inRange.length > 0 && <SpikePanel spikes={inRange} />}
 

@@ -188,12 +188,19 @@ export async function GET(request: NextRequest) {
     // One query for every spike date, not one per date. The baselines are
     // seasonal medians over two full tables and depend only on the calendar
     // month, so asking three times recomputed the same answer twice.
-    const aqiByDate = await timed("aqi-evidence", () =>
-      aqiEvidenceForDates(
-        spikes.map((spike) => spike.date),
-        aqiEffects,
-      ).catch(() => new Map<string, AqiEvidence[]>()),
+    const aqiEvidence = await timed("aqi-evidence", () =>
+      aqiEvidenceForDates(spikes.map((spike) => spike.date), aqiEffects).catch(() => null),
     );
+    /*
+     * Told apart on purpose.
+     *
+     * null means the evidence could not be computed; an empty map means it was
+     * computed and no zone qualified. Collapsing the two made a failed query
+     * look like a clean week of air, so a spike would be explained without its
+     * strongest available factor and nothing would say why.
+     */
+    const aqiUnavailable = aqiEvidence === null;
+    const aqiByDate = aqiEvidence ?? new Map<string, AqiEvidence[]>();
 
     const byDate = new Map(rows.map((row) => [row.date, row]));
 
@@ -264,7 +271,12 @@ export async function GET(request: NextRequest) {
     });
 
     return NextResponse.json(
-      { ok: true, spikes: explanations, daysAnalysed: rows.length },
+      {
+        ok: true, spikes: explanations, daysAnalysed: rows.length,
+        // Present only when it is true, so a reader of this response cannot
+        // mistake "no bad-air days" for "the air-quality join failed".
+        ...(aqiUnavailable ? { aqiUnavailable: true } : {}),
+      },
       {
         headers: {
           "Cache-Control": "private, max-age=120, stale-while-revalidate=600",

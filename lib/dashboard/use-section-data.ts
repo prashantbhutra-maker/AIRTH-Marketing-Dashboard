@@ -48,6 +48,14 @@ export type SectionData = {
   wastedTermSpend: number;
   spikes: SpikeExplanationView[];
   spikesChecked: boolean;
+  /**
+   * The air-quality evidence could not be computed for this answer.
+   *
+   * Distinct from "no zone had unusual air". A spike's factor list simply
+   * would not contain an air factor either way, so without this the screen
+   * reads a failed join as a settled finding.
+   */
+  aqiUnavailable: boolean;
 };
 
 /** How often open screens re-pull their detail data. */
@@ -74,6 +82,7 @@ const EMPTY: SectionData = {
   wastedTermSpend: 0,
   spikes: [],
   spikesChecked: false,
+  aqiUnavailable: false,
 };
 
 /** Which endpoints each screen actually needs. */
@@ -167,7 +176,13 @@ export function useSectionData(section: Section, start: string, end: string): Se
                   placement: body.placement ?? null,
                 };
               case "spikes":
-                return { ...previous, spikes: body.spikes || [], spikesChecked: true };
+                return {
+                  ...previous,
+                  spikes: body.spikes || [],
+                  spikesChecked: true,
+                  // Present on the response only when true.
+                  aqiUnavailable: Boolean(body.aqiUnavailable),
+                };
               case "searchTerms":
                 return {
                   ...previous,

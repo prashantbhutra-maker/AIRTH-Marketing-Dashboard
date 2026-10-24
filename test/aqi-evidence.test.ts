@@ -104,6 +104,28 @@ before(async () => {
   }
 });
 
+/**
+ * The slice of Neon's driver this function uses, backed by PGlite.
+ *
+ * Callable as a tagged template because the real client is, and .query()
+ * resolves to the ROWS rather than a result object — a double that returned
+ * { rows } here has hidden a real bug in this codebase twice.
+ */
+function adapt(instance: Db) {
+  const tagged = async (strings: TemplateStringsArray, ...params: unknown[]) => {
+    const text = strings.reduce(
+      (acc, part, i) => acc + part + (i < params.length ? `$${i + 1}` : ""),
+      "",
+    );
+    return (await instance.query(text, params)).rows;
+  };
+  return Object.assign(tagged, {
+    query: async (text: string, params?: unknown[]) =>
+      (await instance.query(text, params ?? [])).rows,
+    transaction: async () => [],
+  });
+}
+
 /** The query as aqiEvidenceFor() issued it: one date, two full scans. */
 async function oldPath(instance: Db, date: string) {
   const { rows } = await instance.query(
@@ -331,4 +353,100 @@ test(`[${ZONE}] the route asks once and the helper is gone`, () => {
   assert.match(fn, /pm25_mean >= n\.pm_normal \* 1\.3/, "1.3x of seasonal normal");
   assert.match(fn, /PERCENTILE_CONT\(0\.5\)/, "median, not mean");
   assert.match(fn, /item\.effect\.z < MIN_Z/, "and the effect filter still applies");
+});
+
+test(`[${ZONE}] a failed lookup is not an absence of evidence`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { aqiEvidenceForDates } = await import("../lib/insights/external-signals.ts");
+  const effects = new Map([["zone0", { zone: "zone0", gapPoints: 5, z: 3, observations: 40 }]]);
+
+  // A client whose query throws, injected rather than arranged through the
+  // environment — an earlier version of this test set DATABASE_URL to a dummy
+  // string, which neon() rejects at construction and which leaked into every
+  // other test in the process.
+  const broken = Object.assign(
+    async () => { throw new Error("connection refused"); },
+    {
+      query: async () => { throw new Error("connection refused"); },
+      transaction: async () => { throw new Error("connection refused"); },
+    },
+  ) as unknown as Parameters<typeof aqiEvidenceForDates>[2];
+
+  const failed = await aqiEvidenceForDates(["2025-11-08"], effects, broken);
+  assert.equal(
+    failed, null,
+    "a database failure must be null, not an empty map — a spike would otherwise be " +
+    "explained without its strongest factor and nothing would say why",
+  );
+
+  // And the cases that genuinely have no evidence are still a map, through the
+  // same working client the other tests use.
+  const working = adapt(db!) as unknown as Parameters<typeof aqiEvidenceForDates>[2];
+  const noDates = await aqiEvidenceForDates([], effects, working);
+  assert.ok(noDates instanceof Map && noDates.size === 0, "nothing asked for is an answer");
+
+  const noEffects = await aqiEvidenceForDates(["2025-11-08"], new Map(), working);
+  assert.ok(noEffects instanceof Map && noEffects.size === 0, "no measured zone effect is an answer");
+
+  // A real date with real effects, where no zone clears the threshold: also a
+  // map, also empty, and not a failure.
+  const quiet = await aqiEvidenceForDates(["2026-03-15"], effects, working);
+  assert.ok(quiet instanceof Map, "a quiet day is an answer too");
+});
+
+test(`[${ZONE}] the route reports unavailable evidence separately from none`, () => {
+  const signals = readFileSync(new URL("../lib/insights/external-signals.ts", import.meta.url), "utf8");
+  const route = readFileSync(new URL("../app/api/insights/spikes/route.ts", import.meta.url), "utf8");
+
+  // The return type is what carries the distinction: a map is a computed
+  // answer, null is a failure to compute one.
+  assert.match(
+    signals, /Promise<Map<string, AqiEvidence\[\]> \| null>/,
+    "the helper must be able to say it could not compute",
+  );
+  assert.match(signals, /return null;/, "and return null on error rather than an empty map");
+  assert.ok(
+    !/catch \{\s*return empty;/.test(signals),
+    "the old swallow-to-empty path must be gone",
+  );
+  // Empty is still returned for the cases that genuinely have no evidence.
+  assert.match(signals, /wanted\.length === 0\) return empty;/, "no dates asked for is still empty");
+
+  assert.match(route, /const aqiUnavailable = aqiEvidence === null;/, "the route tells them apart");
+  assert.match(
+    route, /\.\.\.\(aqiUnavailable \? \{ aqiUnavailable: true \} : \{\}\)/,
+    "and says so in the response, present only when true",
+  );
+  // The spike explanations must still be produced either way: losing the air
+  // factor is not a reason to drop the spike.
+  assert.match(route, /aqiEvidence \?\? new Map<string, AqiEvidence\[\]>\(\)/,
+    "explanations continue with no AQI factor rather than failing");
+});
+
+test(`[${ZONE}] every consumer carries the unavailable flag through to the screen`, () => {
+  const sectionData = readFileSync(new URL("../lib/dashboard/use-section-data.ts", import.meta.url), "utf8");
+  const clientFile = readFileSync(new URL("../app/dashboard-client.tsx", import.meta.url), "utf8");
+  const screen = readFileSync(new URL("../app/components/sections/spikes-screen.tsx", import.meta.url), "utf8");
+
+  // The flag existed on the response and stopped there, which met the letter
+  // of "distinguish them" and none of the point: a spike's factor list has no
+  // air factor whether the air was ordinary or the join failed, so the screen
+  // read a failure as a finding.
+  assert.match(sectionData, /aqiUnavailable: boolean;/, "the section data must carry it");
+  assert.match(
+    sectionData, /aqiUnavailable: Boolean\(body\.aqiUnavailable\)/,
+    "read from the response, where it is present only when true",
+  );
+  assert.match(sectionData, /aqiUnavailable: false,/, "with a default");
+  assert.match(clientFile, /aqiUnavailable=\{detail\.aqiUnavailable\}/, "passed to the screen");
+  assert.match(screen, /aqiUnavailable && <div className="notice warn">/, "and shown");
+
+  // The wording must not let a reader take it as a finding about air quality.
+  assert.match(screen, /not the same as finding/, "it says what it is not");
+  assert.match(screen, /it was not measured/, "and why");
+  // Nor may it claim causation when the evidence IS available.
+  assert.ok(
+    !/air quality caused|because of air quality/i.test(screen),
+    "no causal claim about air quality",
+  );
 });

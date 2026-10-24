@@ -20,7 +20,7 @@
  * strong that support is rather than asserting a number.
  */
 
-import { getSql } from "@/lib/db/client";
+import { getSql, type SqlClient } from "@/lib/db/client";
 import { zoneForCity } from "@/lib/metrics/air-zones";
 import { median } from "@/lib/insights/seasonality";
 
@@ -235,19 +235,29 @@ export function zoneEffects(
  * air, which is what keeps this evidence rather than a correlation presented
  * as a cause.
  *
- * Dates go in as individual placeholders rather than a bound array. This
- * function returns [] on any error, so a driver that serialised an array
- * differently than expected would delete every AQI explanation on the screen
- * and report nothing — the kind of failure that is invisible until someone
- * asks why the insights stopped.
+ * Dates go in as individual placeholders rather than a bound array. A driver
+ * that serialised an array differently than expected would take out every AQI
+ * explanation at once, and the caller could not tell that from a quiet week.
+ *
+ * Which is why null means "could not be computed" and an empty map means
+ * "computed, and no zone qualified". Those are different facts and the screen
+ * says so: a failed query used to come back as an empty result, so a database
+ * problem and a genuine absence of bad-air days were the same thing on screen.
  */
 export async function aqiEvidenceForDates(
   dates: string[],
   effects: Map<string, ZoneEffect>,
-): Promise<Map<string, AqiEvidence[]>> {
+  // Injected only by the tests. The difference between "could not compute"
+  // and "computed, and nothing qualified" is the whole point of this
+  // function's return type, and without a seam the failing branch could only
+  // be asserted by reading the source.
+  client: SqlClient | null = getSql(),
+): Promise<Map<string, AqiEvidence[]> | null> {
   const empty = new Map<string, AqiEvidence[]>();
-  const sql = getSql();
+  const sql = client;
   const wanted = [...new Set(dates)].filter(Boolean);
+  // Nothing to look up, or nothing to look it up against. Empty rather than
+  // null: this is a real answer, not a failure to produce one.
   if (!sql || effects.size === 0 || wanted.length === 0) return empty;
 
   const placeholders = wanted.map((_, i) => `($${i + 1}::date)`).join(", ");
@@ -335,8 +345,11 @@ export async function aqiEvidenceForDates(
       list.sort((a, b) => (b.effect?.z ?? 0) - (a.effect?.z ?? 0));
     }
     return byDate;
-  } catch {
-    return empty;
+  } catch (error) {
+    // Null, not empty. The caller reports the evidence as unavailable rather
+    // than reporting that there was none.
+    console.error("[aqi-evidence]", error);
+    return null;
   }
 }
 
