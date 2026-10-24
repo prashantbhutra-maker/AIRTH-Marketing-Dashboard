@@ -409,6 +409,132 @@ export async function news(limit: number): Promise<NewsItem[]> {
  * than stitched — a seam mid-chart with nothing explaining it is worse than
  * the shorter history.
  */
+export type OrderGeoRollup = {
+  /** What the place rows add up to, which is not the authoritative total. */
+  distributed: { orders: number; revenue: number; cancelled: number; returned: number };
+  /** What the stored data covers, as distinct from what was asked for. */
+  coverage: { first: string; last: string; days: number } | null;
+  /**
+   * The three headline counts, each with the blank handling the screen had.
+   *
+   * They are not the same rule, and the differences were accidents of how the
+   * component wrote them — but they are the shipped definitions, so they are
+   * reproduced rather than tidied:
+   *
+   *   states   distinct state, blanks excluded. The component mapped to
+   *            x.state and called .filter(Boolean).
+   *   cities   distinct (state, city) pairs, blanks INCLUDED. It filtered a
+   *            template string `${state}|${city}`, which always contains the
+   *            pipe and is therefore never falsy, so nothing was ever dropped.
+   *   pincodes distinct pincode, blanks excluded.
+   */
+  counts: { states: number; cities: number; pincodes: number };
+  levels: OrderGeoLevelRow[];
+};
+
+export type OrderGeoLevelRow = {
+  level: "state" | "city";
+  state: string;
+  city: string;
+  orders: number;
+  revenue: number;
+  cancelled: number;
+  cancelledRevenue: number;
+  returned: number;
+  returnedRevenue: number;
+};
+
+/**
+ * State and city rollups, the totals, the coverage and the headline counts,
+ * from one scan.
+ *
+ * orderGeography() groups by date as well as place, because the CSV export
+ * writes a row per pincode per day and counts the days a pincode sold on. The
+ * screen does not: it sums every date away and then groups three times in
+ * JavaScript. Over a year that is one row per pincode per day read out of the
+ * database to produce 678 cities and 36 states, and it measured 713ms with a
+ * 576KB response.
+ *
+ * GROUPING SETS gives both levels and the grand total in one pass. The
+ * grand-total row carries the coverage and the counts too, since COUNT(DISTINCT
+ * date) and the three distinct-place counts are aggregates over the same
+ * filtered rows — asking for them separately would be three more scans.
+ *
+ * The sums are the same sums. Dropping date from the grouping can only combine
+ * rows. Revenue is summed as numeric and cast once rather than per date and
+ * added in JavaScript, so the figure is the more exact of the two.
+ */
+export async function orderGeoRollup(
+  start: string,
+  end: string,
+  source: "shopify" | "shiprocket" = "shopify",
+): Promise<OrderGeoRollup | null> {
+  const sql = getSql();
+  if (!sql) return null;
+
+  const rows = await sql`
+    SELECT GROUPING(state) AS g_state,
+           GROUPING(city)  AS g_city,
+           COALESCE(state, '') AS state,
+           COALESCE(city, '')  AS city,
+           SUM(orders)::int                       AS orders,
+           SUM(revenue)::float8                   AS revenue,
+           SUM(cancelled)::int                    AS cancelled,
+           SUM(cancelled_revenue)::float8         AS cancelled_revenue,
+           SUM(returned)::int                     AS returned,
+           SUM(returned_revenue)::float8          AS returned_revenue,
+           -- Only meaningful on the grand-total row, where they describe the
+           -- whole filtered set rather than one place.
+           MIN(date)::text                        AS first_date,
+           MAX(date)::text                        AS last_date,
+           COUNT(DISTINCT date)::int              AS days,
+           COUNT(DISTINCT state) FILTER (WHERE state <> '')::int     AS n_states,
+           COUNT(DISTINCT (state, city))::int                        AS n_cities,
+           COUNT(DISTINCT pincode) FILTER (WHERE pincode <> '')::int AS n_pincodes
+    FROM order_geo_daily_counted
+    WHERE date BETWEEN ${start}::date AND ${end}::date
+      AND source = ${source}
+      AND counted
+    GROUP BY GROUPING SETS ((state, city), (state), ())
+  `;
+
+  const levels: OrderGeoLevelRow[] = [];
+  let distributed = { orders: 0, revenue: 0, cancelled: 0, returned: 0 };
+  let coverage: OrderGeoRollup["coverage"] = null;
+  let counts = { states: 0, cities: 0, pincodes: 0 };
+
+  for (const row of rows) {
+    const atState = Number(row.g_state) === 1;
+    const atCity = Number(row.g_city) === 1;
+
+    if (atState) {
+      // The grand total: no state, no city. Carries coverage and counts.
+      distributed = {
+        orders: num(row.orders), revenue: num(row.revenue),
+        cancelled: num(row.cancelled), returned: num(row.returned),
+      };
+      counts = {
+        states: num(row.n_states), cities: num(row.n_cities), pincodes: num(row.n_pincodes),
+      };
+      coverage = row.first_date
+        ? { first: String(row.first_date), last: String(row.last_date), days: num(row.days) }
+        : null;
+      continue;
+    }
+
+    levels.push({
+      level: atCity ? "state" : "city",
+      state: String(row.state ?? ""),
+      city: atCity ? "" : String(row.city ?? ""),
+      orders: num(row.orders), revenue: num(row.revenue),
+      cancelled: num(row.cancelled), cancelledRevenue: num(row.cancelled_revenue),
+      returned: num(row.returned), returnedRevenue: num(row.returned_revenue),
+    });
+  }
+
+  return { distributed, coverage, counts, levels };
+}
+
 export async function orderGeography(
   start: string,
   end: string,
