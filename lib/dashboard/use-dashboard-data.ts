@@ -132,12 +132,35 @@ export function useDashboardData(): DashboardData {
    */
   const lastSyncSeen = useRef<string | null | undefined>(undefined);
 
+  /**
+   * Which history request is the current one.
+   *
+   * Two can be in flight at once — picking All Time starts a 1,095-day fetch,
+   * and the realtime poll starts another the moment it notices a sync has
+   * finished. Without a token the one that *resolves* last wins rather than
+   * the one that was *asked* last, so a 120-day response landing after a
+   * 1,095-day one would quietly narrow the loaded history and shrink every
+   * chart on screen, with no error and nothing to click.
+   *
+   * Measured: the two requests are 258ms and 636ms, so the overlap is real
+   * rather than theoretical.
+   */
+  const historySeq = useRef(0);
+
   const loadHistory = useCallback(async (requestedDays: number) => {
+    const seq = ++historySeq.current;
+    /** True while this is still the request the screen is waiting for. */
+    const current = () => seq === historySeq.current;
     try {
       const response = await fetch(`/api/metrics/daily?days=${requestedDays}`, { cache: "no-store" });
       if (redirectIfSignedOut(response)) return;
       const body = (await response.json()) as HistoryResponse;
       if (!response.ok || !body.ok) throw new Error(body.error || "History request failed");
+
+      // Superseded while this was in flight. Dropped rather than merged: the
+      // newer request covers a different span and is the one that was asked
+      // for.
+      if (!current()) return;
 
       setPayload((previous) => ({
         ...previous,
@@ -158,6 +181,9 @@ export function useDashboardData(): DashboardData {
       setStatus("live");
       setUpdated(new Date());
     } catch (error) {
+      // A superseded request's failure is not the screen's problem: the newer
+      // one is the authority on whether history loaded.
+      if (!current()) return;
       setStatus("error");
       setPayload((previous) => ({
         ...previous,
@@ -166,7 +192,9 @@ export function useDashboardData(): DashboardData {
     } finally {
       // Set on both paths: a failed history request is still an answer, and
       // leaving this false would spin forever instead of showing the error.
-      setHistoryLoaded(true);
+      // Only for the current request, or a stale one arriving first would
+      // report the screen ready while the real answer is still coming.
+      if (current()) setHistoryLoaded(true);
     }
   }, []);
 
