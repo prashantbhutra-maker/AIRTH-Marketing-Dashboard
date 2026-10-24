@@ -313,22 +313,28 @@ export async function campaigns(start: string, end: string): Promise<CampaignRow
 export async function traffic(start: string, end: string): Promise<TrafficRow[]> {
   const sql = getSql();
   if (!sql) return [];
+  // Grouped to the three dimensions that are read. campaign and landing_page
+  // were in the GROUP BY and in no consumer, and they are what multiplied the
+  // row count: every source/medium pair split again by each campaign it ran
+  // and each page it landed on. The sums are unchanged — dropping a dimension
+  // from a GROUP BY can only combine rows, never alter a total.
+  //
+  // Revenue is summed as numeric and cast once rather than per sub-row and
+  // added in JavaScript, so the figure is the more exact of the two.
   const rows = await sql`
-    SELECT date, source, medium, campaign, landing_page,
-           SUM(sessions)::bigint                                   AS sessions,
-           COALESCE(SUM(orders)  FILTER (WHERE counted), 0)::int    AS orders,
-           COALESCE(SUM(revenue) FILTER (WHERE counted), 0)::float  AS revenue
+    SELECT date, source, medium,
+           SUM(sessions)::bigint                                    AS sessions,
+           COALESCE(SUM(orders)  FILTER (WHERE counted), 0)::int     AS orders,
+           COALESCE(SUM(revenue) FILTER (WHERE counted), 0)::float8  AS revenue
     FROM traffic_daily_counted
     WHERE date BETWEEN ${start}::date AND ${end}::date
-    GROUP BY date, source, medium, campaign, landing_page
+    GROUP BY date, source, medium
     ORDER BY date ASC
   `;
   return rows.map((row) => ({
     date: dateKey(row.date),
     source: String(row.source ?? ""),
     medium: String(row.medium ?? ""),
-    campaign: String(row.campaign ?? ""),
-    landingPage: String(row.landing_page ?? ""),
     sessions: num(row.sessions),
     orders: num(row.orders),
     revenue: num(row.revenue),

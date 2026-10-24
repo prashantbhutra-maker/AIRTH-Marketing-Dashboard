@@ -161,8 +161,20 @@ export type TrafficRow = {
   date: string;
   source: string;
   medium: string;
-  campaign: string;
-  landingPage: string;
+  /**
+   * `campaign` and `landingPage` were here and are gone.
+   *
+   * They were part of the GROUP BY, carried across the wire and typed, and
+   * nothing ever read them: the route's five outputs use date, source, medium,
+   * sessions, orders and revenue, and the three channel-level ones go through
+   * channelOf(source, medium). Grouping by two unread dimensions is what made
+   * this the slowest endpoint on the dashboard — 756 source/medium pairs over a
+   * year became far more rows than that once each was split by campaign and
+   * landing page.
+   *
+   * Removed from the type rather than left unused, so the compiler is what
+   * confirms no reader exists instead of a grep.
+   */
   sessions: number;
   orders: number;
   revenue: number;

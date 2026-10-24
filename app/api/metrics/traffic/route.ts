@@ -40,12 +40,50 @@ export async function GET(request: NextRequest) {
 
     const byDay = dailyByChannel(rows);
 
+    /**
+     * Channels that cannot change anything on screen are not sent.
+     *
+     * A year produces 756 source/medium pairs and 614 of them have no revenue
+     * at all — 70KB of an 88KB array, for a table that shows twelve rows.
+     *
+     * The cut is lossless rather than a top-N, which would not have been. Two
+     * things read this list: the table, which takes the top twelve by revenue,
+     * and unattributedShare(), which divides the unattributed revenue by the
+     * total revenue across every row — in the Traffic panel and again in the
+     * insight engine. A top-N would have changed that percentage, which is a
+     * data-quality figure on screen.
+     *
+     * Dropping only rows at zero revenue cannot: zero adds nothing to either
+     * sum, and a zero-revenue row sorts below every row that has any, so it
+     * cannot reach the top twelve. Verified against the live response for 90
+     * days and a year — identical percentage, identical first twelve.
+     */
+    const allChannels = summariseTraffic(rows);
+    /**
+     * The head is kept whatever it contains.
+     *
+     * On a range where fewer than this many channels sold anything, the rest
+     * of the table's rows are zero-revenue channels from the tail, and the
+     * filter alone would drop rows the table is showing. Twenty-four, not
+     * twelve, so the table can grow without this quietly becoming wrong.
+     */
+    const TABLE_ROWS = 24;
+    const channels = allChannels.filter(
+      // Sorted by revenue already, so index is rank.
+      (channel, rank) => rank < TABLE_ROWS || channel.revenue > 0,
+    );
+
     return NextResponse.json(
       {
         ok: true,
         range: { start, end },
         priorRange: { start: priorStart, end: priorEnd },
-        channels: summariseTraffic(rows),
+        channels,
+        // Counted rather than hidden, the same as the geography endpoint does.
+        omittedChannels: allChannels.length - channels.length,
+        // Not trimmed. Only 7 of 297 shifts carry a zero delta over a year,
+        // 0.9KB of 45KB, and SessionShift sums the delta across all of them —
+        // so the saving is nothing and the risk is a changed total.
         shifts: compareTraffic(rows, priorRows),
         days: byDay.days,
         // Named apart from `channels`, which is the source/medium summary.
