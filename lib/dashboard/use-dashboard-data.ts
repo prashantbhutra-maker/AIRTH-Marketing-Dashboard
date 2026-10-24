@@ -83,6 +83,9 @@ type HistoryResponse = {
   sourceStatus?: SourceStatus[];
   generatedAt?: string;
   availableRange?: { from?: string; to?: string };
+  storedRange?: { from?: string; to?: string };
+  historyTruncated?: boolean;
+  storedDaysAvailable?: number;
   error?: string;
 };
 
@@ -169,6 +172,9 @@ export function useDashboardData(): DashboardData {
         sourceStatus: body.sourceStatus || [],
         generatedAt: body.generatedAt,
         availableRange: body.availableRange,
+        storedRange: body.storedRange,
+        historyTruncated: body.historyTruncated,
+        storedDaysAvailable: body.storedDaysAvailable,
         freshness: body.freshness ?? null,
         error: undefined,
       }));

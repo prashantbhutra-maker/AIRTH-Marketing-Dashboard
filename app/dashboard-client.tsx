@@ -110,8 +110,25 @@ export default function DashboardClient() {
   // — which meant "This Year" silently showed whatever happened to be loaded
   // and announced the clamp as though the data stopped there.
   // In an effect, not during render: ensureHistoryFrom sets state.
+  /*
+   * All Time asks for the stored extent, not the loaded window.
+   *
+   * This read payload.availableRange?.from, which is the earliest row of what
+   * is currently loaded — so every widening moved it, re-fired this effect and
+   * asked for seven days more than it had just received. Eight days per round
+   * trip, 55 requests and still climbing after eleven seconds, with Vercel
+   * invocations and Neon queries the whole way.
+   *
+   * storedRange is what the database holds and does not change as the loaded
+   * window grows, so this settles in one widening.
+   *
+   * The fallback is resolved.requiredStart — the selected range's own start —
+   * which is also stable. It matters that it is: a fallback derived from the
+   * loaded data would reintroduce the loop whenever the extent could not be
+   * read.
+   */
   const earliestNeeded = preset === "all"
-    ? (payload.availableRange?.from || resolved.requiredStart)
+    ? (payload.storedRange?.from || resolved.requiredStart)
     : resolved.requiredStart;
   useEffect(() => {
     if (earliestNeeded) ensureHistoryFrom(earliestNeeded);
@@ -122,8 +139,13 @@ export default function DashboardClient() {
   // The clamp notice is accurate at that instant and still wrong to show: the
   // data does not begin in June, it has not finished loading. Saying so sends
   // the reader looking for missing history that is on its way.
+  //
+  // Excludes the truncated case, where more history exists and is not coming.
+  // Without that, a clamped All Time would show "the figures will fill in"
+  // forever — correct about the gap and wrong about the remedy.
   const wideningHistory = Boolean(
-    historyLoaded && available && earliestNeeded && earliestNeeded < available.first,
+    historyLoaded && available && earliestNeeded && earliestNeeded < available.first
+    && !payload.historyTruncated,
   );
 
   // Say how old the numbers are once they are genuinely behind. Presenting
@@ -194,6 +216,14 @@ export default function DashboardClient() {
       {staleNotice && <div className="notice warn"><strong>Data is {staleNotice}.</strong> {payload.freshness?.lastError ? `Last sync failed: ${payload.freshness.lastError}` : "A refresh runs automatically; press ↻ to force one now."}</div>}
       {wideningHistory
         ? <div className="notice"><strong>Loading more history.</strong> This range reaches further back than what is loaded; the figures will fill in.</div>
+        : payload.historyTruncated
+        /* Named explicitly, with both numbers, because the alternative is a
+           screen labelled All Time that quietly is not. */
+        ? <div className="notice warn"><strong>Showing the most recent {available ? `${available.first} onwards` : "three years"}.</strong>{" "}
+            {payload.storedDaysAvailable
+              ? `The database holds ${payload.storedDaysAvailable.toLocaleString("en-IN")} days, from ${payload.storedRange?.from}. `
+              : ""}
+            A single request is capped below that, so the figures above exclude the earliest history. The CSV exports cover the full range.</div>
         : resolved.notice && <div className="notice"><strong>Date range adjusted.</strong> {resolved.notice}</div>}
       {/* Said once, here, rather than left for each tile to imply with a
           confident percentage against a period that was never recorded. */}

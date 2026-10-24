@@ -1,0 +1,284 @@
+/**
+ * All Time must widen once, not eighty-seven times.
+ *
+ * The daily response reported one range, `availableRange`, built from the
+ * first and last row of the window it had just fetched. The All Time preset
+ * read it as the extent of history. So a 320-day fetch said history began 320
+ * days ago, the widening asked for 327, that fetch said 327, and the screen
+ * crawled seven days per round trip — measured in production at 55 requests
+ * and still climbing after eleven seconds, with a Vercel invocation and a Neon
+ * query each time.
+ *
+ * The loop is a feedback cycle between a route and an effect, so the test is a
+ * model of that cycle rather than a rendered component: fetching N days
+ * reveals min(N, extent) days of history, and the next request is derived from
+ * whichever range the client believes in. Run it against the loaded window and
+ * it crawls; run it against the stored extent and it settles.
+ *
+ * The source assertions beneath it are what tie the model to the real code.
+ */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readFileSync } from "node:fs";
+
+const ZONE = process.env.TZ ?? "(unset)";
+
+const client = readFileSync(new URL("../app/dashboard-client.tsx", import.meta.url), "utf8");
+const route = readFileSync(new URL("../app/api/metrics/daily/route.ts", import.meta.url), "utf8");
+const postgres = readFileSync(new URL("../lib/sources/postgres.ts", import.meta.url), "utf8");
+const hook = readFileSync(new URL("../lib/dashboard/use-dashboard-data.ts", import.meta.url), "utf8");
+
+/** As the hook computes it: days back to `date`, plus a margin. */
+const INITIAL_DAYS = 120;
+const MAX_DAYS = 3650;
+const MARGIN = 7;
+
+/**
+ * The widening cycle, parameterised by which range the client trusts.
+ *
+ * `storedExtent` is how many days of history the database really holds.
+ * Fetching `days` reveals min(days, storedExtent) of it — which is exactly why
+ * believing the loaded window makes the answer chase the question.
+ */
+function widenUntilSettled(
+  believes: "loaded-window" | "stored-extent" | "selected-range",
+  storedExtent: number,
+  startAt = INITIAL_DAYS,
+  selectedRangeDays = 10_000,
+) {
+  let days = startAt;
+  let requests = 0;
+  const asked: number[] = [];
+
+  for (let guard = 0; guard < 2_000; guard += 1) {
+    requests += 1;
+    asked.push(days);
+    const loadedDays = Math.min(days, storedExtent);
+
+    const earliestNeeded =
+      believes === "loaded-window" ? loadedDays
+      : believes === "stored-extent" ? storedExtent
+      : Math.min(selectedRangeDays, storedExtent);
+
+    const wanted = Math.min(MAX_DAYS, earliestNeeded + MARGIN);
+    // setDays((current) => (wanted > current ? wanted : current))
+    if (wanted <= days) return { requests, days, asked, settled: true };
+    days = wanted;
+  }
+  return { requests, days, asked, settled: false };
+}
+
+test(`[${ZONE}] believing the loaded window makes All Time crawl`, () => {
+  // The bug, reproduced. Two years of history, the initial 120-day window, and
+  // a client that reads the extent off what it already has.
+  const bug = widenUntilSettled("loaded-window", 815);
+  assert.ok(
+    bug.requests > 50,
+    `the loop must be reproduced, got ${bug.requests} requests`,
+  );
+  // And it crawls by the margin, which is the signature seen in production:
+  // days=320, 328, 336 ... each request revealing seven more days.
+  const steps = bug.asked.slice(1).map((d, i) => d - bug.asked[i]);
+  // Every step but the last advances by the margin alone — the last is
+  // whatever remains once the extent is reached, which is how it finally
+  // stops. Production showed 320, 328, 336 and so on; eight rather than seven
+  // because the real calculation ceils a millisecond difference.
+  assert.ok(
+    steps.slice(0, -1).every((step) => step === MARGIN),
+    `widenings should advance by the margin alone, got ${[...new Set(steps.slice(0, -1))].join(", ")}`,
+  );
+  assert.ok(
+    steps.length > 50,
+    `and there should be dozens of them, got ${steps.length}`,
+  );
+});
+
+test(`[${ZONE}] believing the stored extent settles in one widening`, () => {
+  const fixed = widenUntilSettled("stored-extent", 815);
+  assert.ok(fixed.settled, "it must settle");
+  assert.equal(
+    fixed.requests, 2,
+    `one request to discover the extent and one widened fetch, got ${fixed.requests}`,
+  );
+  assert.deepEqual(fixed.asked, [INITIAL_DAYS, 815 + MARGIN], "straight from 120 to the full extent");
+});
+
+test(`[${ZONE}] the fix holds as history grows`, () => {
+  // Not a hardcoded 815: the extent is read, so a longer history is reached in
+  // the same single step. AIRTH's data keeps growing and this must not need
+  // revisiting.
+  for (const extent of [30, 400, 815, 1_200, 3_000]) {
+    const fixed = widenUntilSettled("stored-extent", extent);
+    assert.ok(fixed.settled, `${extent} days must settle`);
+    assert.ok(
+      fixed.requests <= 2,
+      `${extent} days should take at most two requests, took ${fixed.requests}`,
+    );
+  }
+  // And beyond the clamp it stops at the clamp rather than looping on it.
+  const huge = widenUntilSettled("stored-extent", 9_000);
+  assert.ok(huge.settled, "an extent past MAX_DAYS must still settle");
+  assert.equal(huge.days, MAX_DAYS, "clamped, not looping");
+});
+
+test(`[${ZONE}] a second All Time selection asks for nothing`, () => {
+  // Already loaded: the widening is a no-op because setDays only ever grows.
+  const again = widenUntilSettled("stored-extent", 815, 815 + MARGIN);
+  assert.equal(again.requests, 1, "one check, no fetch");
+  assert.equal(again.days, 815 + MARGIN, "and the window is unchanged");
+});
+
+test(`[${ZONE}] an unreadable extent falls back to something stable`, () => {
+  // storedRange can be null — no database, an empty table, a failed read. The
+  // fallback is the selected range's own start, which does not move as data
+  // loads. A fallback derived from the loaded window would put the loop back
+  // exactly when the extent could not be read.
+  const safe = widenUntilSettled("selected-range", 815, INITIAL_DAYS, 400);
+  assert.ok(safe.settled, "it must settle");
+  assert.ok(safe.requests <= 2, `at most two requests, got ${safe.requests}`);
+
+  // Empty history: nothing to widen to, and no retry.
+  const empty = widenUntilSettled("stored-extent", 0);
+  assert.ok(empty.settled, "an empty database must not loop");
+  assert.ok(empty.requests <= 2, `got ${empty.requests}`);
+});
+
+test(`[${ZONE}] every preset settles, short and long`, () => {
+  // Today through All Time. Each is a selected range in days; none may crawl.
+  for (const [label, selected] of [
+    ["Today", 1], ["Yesterday", 2], ["7D", 7], ["14D", 14],
+    ["30D", 30], ["90D", 90], ["1Y", 365], ["custom 18 months", 548],
+  ] as const) {
+    const run = widenUntilSettled("selected-range", 815, INITIAL_DAYS, selected);
+    assert.ok(run.settled, `${label} must settle`);
+    assert.ok(run.requests <= 2, `${label} took ${run.requests} requests`);
+    // A preset inside the initial window must not widen at all.
+    if (selected + MARGIN <= INITIAL_DAYS) {
+      assert.equal(run.requests, 1, `${label} is inside the initial window and must not widen`);
+      assert.equal(run.days, INITIAL_DAYS, `${label} must not change the loaded window`);
+    }
+  }
+});
+
+// ------------------------------------------------- tying the model to the code
+
+test(`[${ZONE}] All Time reads the stored extent, not the loaded window`, () => {
+  assert.match(
+    client, /payload\.storedRange\?\.from \|\| resolved\.requiredStart/,
+    "the All Time preset must widen to the stored extent",
+  );
+  assert.ok(
+    !/preset === "all"[\s\S]{0,400}payload\.availableRange/.test(client),
+    "and must not read the loaded window to decide how far back to go",
+  );
+});
+
+test(`[${ZONE}] the route reports both ranges, and the extent ignores days`, () => {
+  assert.match(route, /storedRange: storedRange \?\? undefined/, "the route must report the stored extent");
+  assert.match(route, /availableRange: daily\.value\.length/, "and still report the loaded window");
+
+  // The extent must not take a day count, or it is the loaded window again
+  // under a new name.
+  const fn = postgres.slice(
+    postgres.indexOf("export async function dailyExtent"),
+    postgres.indexOf("export async function daily("),
+  );
+  assert.match(fn, /dailyExtent\(\): Promise/, "dailyExtent takes no arguments");
+  assert.match(fn, /MIN\(date\)::text AS from_date, MAX\(date\)::text AS to_date/, "two aggregates");
+  assert.ok(!/days/.test(fn), "and no day count anywhere in it");
+  // Null, not a guess: a wrong extent here is what caused the loop.
+  assert.match(fn, /return null;/, "an unreadable extent is null");
+});
+
+test(`[${ZONE}] the stale-response guard still covers the widening`, () => {
+  // Widening and the realtime poll can both start a history request, so the
+  // sequence token added for the poll is what stops a narrow response landing
+  // after a wide one and shrinking every chart.
+  assert.match(hook, /const seq = \+\+historySeq\.current;/, "the token is taken per request");
+  assert.match(hook, /if \(!current\(\)\) return;\n\n      setPayload/, "and checked before writing");
+});
+
+// ------------------------------------------- the ceiling, and saying so
+
+/** The route's clamp and its truncation bit, as app/api/metrics/daily computes them. */
+function serve(requestedDays: number, storedExtentDays: number) {
+  const ROUTE_MAX = Number(/const MAX_DAYS = (\d+)/.exec(route)![1]);
+  const MIN = 7;
+  const days = Math.min(ROUTE_MAX, Math.max(MIN, requestedDays));
+  const servedDays = Math.min(days, storedExtentDays);
+  return {
+    days,
+    servedDays,
+    // storedRange.from < availableRange.from, expressed in day counts
+    historyTruncated: days >= ROUTE_MAX && storedExtentDays > servedDays,
+    routeMax: ROUTE_MAX,
+  };
+}
+
+test(`[${ZONE}] the two day limits are not the same limit`, () => {
+  const clientMax = Number(/const MAX_DAYS = (\d+)/.exec(hook)![1]);
+  const routeMax = Number(/const MAX_DAYS = (\d+)/.exec(route)![1]);
+  // The client asks for up to ten years and the route serves at most three, so
+  // the route's is the one that actually binds. Worth pinning: a reader of the
+  // client alone would conclude All Time reaches ten years back.
+  assert.ok(routeMax < clientMax, `the route's ceiling (${routeMax}) is the binding one`);
+});
+
+test(`[${ZONE}] today's history is well inside the ceiling`, () => {
+  // 815 days stored against a 1,095-day ceiling: nothing is cut today, which
+  // is why this is a guard rather than a fix for a present fault.
+  const now = serve(815 + MARGIN, 815);
+  assert.equal(now.historyTruncated, false, "no truncation at the current extent");
+  assert.equal(now.servedDays, 815, "and the whole history is served");
+});
+
+test(`[${ZONE}] past the ceiling, the truncation is reported rather than implied`, () => {
+  // Roughly 280 days from now at the current rate of accumulation.
+  const later = serve(1_200 + MARGIN, 1_200);
+  assert.equal(later.days, later.routeMax, "the request is clamped");
+  assert.equal(later.servedDays, later.routeMax, "and only three years are served");
+  assert.equal(later.historyTruncated, true, "which must be reported, not inferred");
+
+  // Far future: still reported, still no loop — the widening settles because
+  // it is driven by the stored extent, which does not move.
+  const muchLater = serve(4_000, 4_000);
+  assert.equal(muchLater.historyTruncated, true);
+  const settles = widenUntilSettled("stored-extent", 4_000);
+  assert.ok(settles.settled, "a clamped extent must still settle");
+  assert.ok(settles.requests <= 2, `got ${settles.requests} requests`);
+});
+
+test(`[${ZONE}] a clamped window stops claiming the figures will fill in`, () => {
+  // The notice is the point. "Loading more history ... the figures will fill
+  // in" is true while a wider request is in flight and a standing lie once the
+  // ceiling is reached, because nothing further is coming.
+  assert.match(
+    client, /&& !payload\.historyTruncated,/,
+    "wideningHistory must exclude the truncated case",
+  );
+  assert.match(
+    client, /payload\.historyTruncated\n?\s*\/\* Named explicitly/,
+    "and the truncated case gets its own notice",
+  );
+  assert.match(client, /The database holds \$\{payload\.storedDaysAvailable/, "naming the real extent");
+  assert.match(client, /CSV exports cover the full range/, "and where the full data is still available");
+
+  assert.match(route, /historyTruncated: Boolean\(/, "the route decides it, not the client");
+  assert.match(route, /days >= MAX_DAYS/, "from its own ceiling");
+  assert.match(route, /storedRange\.from < daily\.value\[0\]\.date/, "against the stored extent");
+});
+
+test(`[${ZONE}] the extent query does not take a day count and reads the same view`, () => {
+  // Reading the three base tables directly would be faster and would fork the
+  // view's date axis — add a fourth source and the extent silently narrows.
+  // The view is one definition; the cost is measured from the `extent`
+  // Server-Timing phase after deployment.
+  const fn = postgres.slice(
+    postgres.indexOf("export async function dailyExtent"),
+    postgres.indexOf("export async function daily("),
+  );
+  assert.match(fn, /FROM daily_rollup/, "the extent comes from the same view the series does");
+  assert.ok(!/commerce_daily|sessions_daily|platform_daily/.test(fn), "not from its base tables");
+  assert.match(route, /timed\("extent"/, "and its cost is measured");
+});

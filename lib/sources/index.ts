@@ -128,6 +128,22 @@ export async function getGeoByPlace(
   }
 }
 
+/**
+ * The stored extent, or null when it cannot be read.
+ *
+ * Null rather than a guess: the caller uses this to decide how far back to
+ * ask, and a wrong answer here is what produced the widening loop.
+ */
+export async function getDailyExtent(): Promise<{ from: string; to: string } | null> {
+  if (!databaseConfigured()) return null;
+  try {
+    return await postgres.dailyExtent();
+  } catch (error) {
+    console.error("[sources] daily extent read failed:", error);
+    return null;
+  }
+}
+
 export async function getCampaigns(start: string, end: string): Promise<CampaignRow[]> {
   if (!databaseConfigured()) return [];
   try {

@@ -8,7 +8,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
-import { getDaily, getSourceStatus } from "@/lib/sources";
+import { getDaily, getSourceStatus, getDailyExtent } from "@/lib/sources";
 import { scheduleRefresh, FRESHNESS_JOB } from "@/lib/sync/ensure-fresh";
 import { syncHealth } from "@/lib/sync/coordination";
 
@@ -52,10 +52,13 @@ export async function GET(request: NextRequest) {
     // learns the new figures have landed from the poll it is already making.
     scheduleRefresh();
 
-    const [daily, status, health] = await Promise.all([
+    const [daily, status, health, storedRange] = await Promise.all([
       timed("daily", () => getDaily(days)),
       timed("status", () => getSourceStatus()),
       timed("health", () => syncHealth().catch(() => [])),
+      // Two aggregates, alongside the others rather than after them, so the
+      // extent costs nothing beyond the round trip it shares.
+      timed("extent", () => getDailyExtent()),
     ]);
 
     // Tell the browser how old the data is. Showing yesterday's numbers as if
@@ -82,8 +85,51 @@ export async function GET(request: NextRequest) {
         sourceStatus: status.value,
         servedFrom: daily.from,
         freshness,
+        /*
+         * Three ranges, and they are three different facts.
+         *
+         * `availableRange` is the window currently loaded — the first and last
+         * row of what this response carries. It was the only one reported, and
+         * the All Time preset read it as the extent of history: so a 320-day
+         * fetch said history began 320 days ago, the widening asked for 327,
+         * that fetch said 327, and the screen crawled eight days per round
+         * trip. 55 requests and still climbing after eleven seconds.
+         *
+         * `storedRange` is what the database holds, read independently of
+         * `days`, so it does not move when the loaded window grows. That is
+         * what a caller asking "how far back can I go" needs.
+         *
+         * The selected range is the client's own business and is not here.
+         */
         availableRange: daily.value.length
           ? { from: daily.value[0].date, to: daily.value.at(-1)!.date }
+          : undefined,
+        storedRange: storedRange ?? undefined,
+        /*
+         * The ceiling bit, so "still loading" cannot be mistaken for "this is
+         * all there is".
+         *
+         * `days` is clamped to MAX_DAYS, three years. The stored history is 815
+         * days today, so nothing is cut — but at roughly 1,100 days the clamp
+         * starts biting, and the screen would then ask for the full extent
+         * every time, be handed three years, and show "Loading more history,
+         * the figures will fill in" permanently, for history that is never
+         * coming.
+         *
+         * Reported rather than inferred: the client would otherwise have to
+         * know this route's limit to tell a clamp from a slow response.
+         */
+        historyTruncated: Boolean(
+          days >= MAX_DAYS
+          && storedRange
+          && daily.value.length
+          && storedRange.from < daily.value[0].date,
+        ),
+        storedDaysAvailable: storedRange
+          ? Math.round(
+              (Date.parse(`${storedRange.to}T00:00:00Z`) - Date.parse(`${storedRange.from}T00:00:00Z`))
+              / 86_400_000,
+            ) + 1
           : undefined,
       },
       {

@@ -84,7 +84,26 @@ export type Payload = {
   realtime?: Realtime;
   sourceStatus?: SourceStatus[];
   generatedAt?: string;
+  /** The window currently loaded in memory: the first and last row held. */
   availableRange?: { from?: string; to?: string };
+  /**
+   * What the database holds, independent of how much is loaded.
+   *
+   * The two are not interchangeable. Reading the loaded window as the extent
+   * of history is what made All Time widen eight days at a time, once per
+   * round trip, for 55 requests and counting.
+   */
+  storedRange?: { from?: string; to?: string };
+  /**
+   * The server clamped the window below the stored history.
+   *
+   * Distinct from "a wider request is in flight": one fills in, the other
+   * never will. Conflating them is how a correct notice becomes a permanent
+   * false one.
+   */
+  historyTruncated?: boolean;
+  /** Days the database actually holds, for a notice that can name the gap. */
+  storedDaysAvailable?: number;
   error?: string;
 };
 

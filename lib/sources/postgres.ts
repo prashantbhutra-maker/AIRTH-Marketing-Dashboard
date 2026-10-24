@@ -47,6 +47,32 @@ export const dateKey = (value: unknown): string => {
   return String(value).slice(0, 10);
 };
 
+/**
+ * The earliest and latest dates the database actually holds.
+ *
+ * Deliberately independent of how many days a caller asked for, which is the
+ * whole point. The daily response used to report the first and last row of the
+ * window it had just fetched under the name `availableRange`, and the All Time
+ * preset treated that as the extent of history — so asking for 320 days
+ * reported 320 days of history, the widening asked for 327, that fetch
+ * reported 327, and the screen crawled eight days per round trip. Measured at
+ * 55 requests and still going after eleven seconds.
+ *
+ * Two aggregates over a few hundred rows, so it costs about as much as the
+ * round trip it rides along with, and it does not move when the loaded window
+ * grows.
+ */
+export async function dailyExtent(): Promise<{ from: string; to: string } | null> {
+  const sql = getSql();
+  if (!sql) return null;
+  const rows = await sql`
+    SELECT MIN(date)::text AS from_date, MAX(date)::text AS to_date FROM daily_rollup
+  `;
+  const row = rows[0] as { from_date?: string | null; to_date?: string | null } | undefined;
+  if (!row?.from_date || !row?.to_date) return null;
+  return { from: String(row.from_date), to: String(row.to_date) };
+}
+
 export async function daily(days: number): Promise<Day[]> {
   const sql = getSql();
   if (!sql) return [];
