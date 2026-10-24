@@ -8,8 +8,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
-import { getGeo } from "@/lib/sources";
-import { summariseGeo } from "@/lib/metrics/geo";
+import { getGeoByPlace } from "@/lib/sources";
 import { resolveRange } from "@/lib/metrics/range";
 
 export const dynamic = "force-dynamic";
@@ -20,9 +19,11 @@ export async function GET(request: NextRequest) {
 
   try {
     const { start, end } = resolveRange(request.nextUrl.searchParams);
-    const rows = await getGeo(start, end);
-
-    const allCities = summariseGeo(rows, "city");
+    // Grouped in SQL, in one round trip for both rollups. This used to read
+    // one row per date per place and group them here, which for a year meant
+    // ~150,000 rows crossing the wire to produce 911 — a 1.3s response and
+    // 193KB of JSON, nearly all of it spent on rows about to be summed away.
+    const { cities: allCities, states } = await getGeoByPlace(start, end);
 
     /**
      * Cities that cannot change anything on screen are not sent.
@@ -95,10 +96,25 @@ export async function GET(request: NextRequest) {
         ok: true,
         range: { start, end },
         cities,
-        // States are at most a few dozen, so they go in whole.
-        states: summariseGeo(rows, "state"),
+        /*
+         * Not "at most a few dozen", which is what this comment used to claim.
+         *
+         * There are 1,072 over a year: geo_daily has no country column — the
+         * GA4 sync collapses country away — so every world region GA4 names
+         * lands in `state` beside the Indian ones. India has 36 states and
+         * union territories; the rest is traffic from everywhere else.
+         *
+         * They still go in whole, because the screen's state table reads the
+         * top ten by revenue and nothing else reads the list, so a trim would
+         * save bytes without changing anything a reader sees. Left as is and
+         * written down, because the number being two orders of magnitude off
+         * the comment is worth someone knowing. Filtering to India needs the
+         * country kept at sync time, which is a data-model change and not
+         * this task's.
+         */
+        states,
         omittedCities: allCities.length - cities.length,
-        available: rows.length > 0,
+        available: allCities.length > 0,
       },
       { headers: { "Cache-Control": "private, max-age=60, stale-while-revalidate=300" } },
     );

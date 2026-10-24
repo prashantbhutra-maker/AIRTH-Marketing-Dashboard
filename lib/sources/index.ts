@@ -22,6 +22,7 @@ import type {
   CampaignRow,
   Day,
   GeoRow,
+  GeoSummary,
   NewsItem,
   Realtime,
   SourceStatus,
@@ -101,6 +102,29 @@ export async function getGeo(start: string, end: string): Promise<GeoRow[]> {
   } catch (error) {
     console.error("[sources] geo read failed:", error);
     return [];
+  }
+}
+
+/**
+ * The same geography, rolled up by place in the database.
+ *
+ * Separate from getGeo rather than replacing it: the spike screen filters
+ * those rows by date, so the per-date shape still has a reader. This one is
+ * for the screens that group by place and discard the date.
+ *
+ * Degrades the same way — an empty result rather than a thrown error, because
+ * geography missing takes a panel away and should not take the screen down.
+ */
+export async function getGeoByPlace(
+  start: string,
+  end: string,
+): Promise<{ cities: GeoSummary[]; states: GeoSummary[] }> {
+  if (!databaseConfigured()) return { cities: [], states: [] };
+  try {
+    return await postgres.geoByPlace(start, end);
+  } catch (error) {
+    console.error("[sources] geo rollup read failed:", error);
+    return { cities: [], states: [] };
   }
 }
 

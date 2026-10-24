@@ -12,6 +12,7 @@ import type {
   CampaignRow,
   Day,
   GeoRow,
+  GeoSummary,
   NewsItem,
   Realtime,
   SourceStatus,
@@ -178,6 +179,76 @@ export async function sourceStatus(): Promise<SourceStatus[]> {
  * no qualifying orders still appears with zero. Dropping it would make the
  * conversion-rate column read as if nobody had visited.
  */
+/**
+ * City and state rollups, aggregated in the database.
+ *
+ * `geo()` below returns one row per date per place, because the spike screen
+ * needs the dates. The geography screen does not: it groups by place and
+ * throws the date away. Over ninety days that meant reading ~36,000 rows to
+ * render 313, and over a year 193KB of JSON and a 1.3s response, almost all of
+ * it spent moving rows that were about to be summed and discarded.
+ *
+ * One query rather than two. GROUPING SETS gives the city rollup and the state
+ * rollup from a single scan, with GROUPING(city) saying which is which — the
+ * flag matters because `city` is NOT NULL DEFAULT '', so an empty city is a
+ * real value and cannot be told from a grouping NULL by inspection.
+ *
+ * The arithmetic is deliberately the same arithmetic. sessions, orders and
+ * revenue are the same sums over the same filtered rows; cvr and aov are
+ * derived in TypeScript by the same expressions summariseGeo() used, so there
+ * is one definition of each and it is the one that was there before.
+ *
+ * One difference, declared rather than discovered: revenue is summed as
+ * numeric and cast once, where the old path cast each date's subtotal to float
+ * and added those in JavaScript. The SQL answer is the more exact of the two.
+ * Ties on revenue are now ordered by state then city, where before they kept
+ * the order the places first appeared; every tie that this can reorder is
+ * between places with equal revenue.
+ */
+export async function geoByPlace(
+  start: string,
+  end: string,
+): Promise<{ cities: GeoSummary[]; states: GeoSummary[] }> {
+  const sql = getSql();
+  if (!sql) return { cities: [], states: [] };
+
+  const rows = await sql`
+    SELECT GROUPING(city)                                          AS state_level,
+           state,
+           COALESCE(city, '')                                      AS city,
+           SUM(sessions)::bigint                                   AS sessions,
+           COALESCE(SUM(orders)  FILTER (WHERE counted), 0)::int    AS orders,
+           COALESCE(SUM(revenue) FILTER (WHERE counted), 0)::float8 AS revenue
+    FROM geo_daily_counted
+    WHERE date BETWEEN ${start}::date AND ${end}::date
+    GROUP BY GROUPING SETS ((state, city), (state))
+    ORDER BY revenue DESC, state, city
+  `;
+
+  const cities: GeoSummary[] = [];
+  const states: GeoSummary[] = [];
+  for (const row of rows) {
+    const orders = num(row.orders);
+    const revenue = num(row.revenue);
+    const sessions = num(row.sessions);
+    const entry: GeoSummary = {
+      state: String(row.state ?? ""),
+      city: Number(row.state_level) === 1 ? "" : String(row.city ?? ""),
+      sessions,
+      orders,
+      revenue,
+      // The same two expressions summariseGeo() used, so the definitions do
+      // not fork between the screen and the endpoint.
+      cvr: sessions ? (orders / sessions) * 100 : 0,
+      aov: orders ? revenue / orders : 0,
+    };
+    if (Number(row.state_level) === 1) states.push(entry);
+    else cities.push(entry);
+  }
+
+  return { cities, states };
+}
+
 export async function geo(start: string, end: string): Promise<GeoRow[]> {
   const sql = getSql();
   if (!sql) return [];
