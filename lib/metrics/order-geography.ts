@@ -27,12 +27,21 @@ export type OrderGeoRank = "orders" | "revenue" | "aov";
  * shown even when a state is selected.
  *
  * `tiebreak` resolves a tie on both the ranked field and orders. The old path
- * left those to insertion order, which was first-appearance by date and cannot
- * be reconstructed once the date is grouped away, so the caller names a stable
- * field instead.
+ * left those to insertion order: it read rows ordered by date, inserted into a
+ * Map, and a stable sort then kept equal-ranked places in first-seen order.
+ *
+ * That is reproducible after all. Each row carries firstSeen — MIN(date) per
+ * group, one more aggregate in the same pass — so the order is the same order.
+ * It matters more than it sounds: comparing the live response before and after
+ * found 23 differences across the ranked lists, every one a genuine tie, and
+ * one of them was the top row of the Top 20 Pincodes table.
+ *
+ * The caller's tiebreak is the last resort, for places first seen on the same
+ * date. Those were already arbitrary — the old query ordered by date alone —
+ * so this makes them stable rather than changing them.
  */
 export function rankOrderGeo<T extends {
-  state: string; city: string; pincode?: string;
+  state: string; city: string; pincode?: string; firstSeen: string;
   orders: number; revenue: number;
   cancelled: number; cancelledRevenue: number;
   returned: number; returnedRevenue: number;
@@ -56,12 +65,15 @@ export function rankOrderGeo<T extends {
     share: totalOrders ? (row.orders / totalOrders) * 100 : 0,
   }));
   const original = new Map(summaries.map((s, i) => [s, rows[i]]));
-  return summaries.sort(
-    (a, b) =>
-      (b[rank] - a[rank])
+  return summaries.sort((a, b) => {
+    const left = original.get(a)!;
+    const right = original.get(b)!;
+    return (b[rank] - a[rank])
       || (b.orders - a.orders)
-      || tiebreak(original.get(a)!, original.get(b)!),
-  );
+      // Ascending: the place seen first comes first, as insertion order gave.
+      || left.firstSeen.localeCompare(right.firstSeen)
+      || tiebreak(left, right);
+  });
 }
 
 export function summariseOrderGeo(

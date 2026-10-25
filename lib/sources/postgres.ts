@@ -436,6 +436,8 @@ export type OrderGeoLevelRow = {
   level: "state" | "city";
   state: string;
   city: string;
+  /** This place's earliest date in range, for reproducing the old tie order. */
+  firstSeen: string;
   orders: number;
   revenue: number;
   cancelled: number;
@@ -485,6 +487,11 @@ export async function orderGeoRollup(
            SUM(returned_revenue)::float8          AS returned_revenue,
            -- Only meaningful on the grand-total row, where they describe the
            -- whole filtered set rather than one place.
+           -- On a place row this is that place's first appearance, which is
+           -- what the old JavaScript rollup broke ties by: it iterated rows
+           -- ordered by date and inserted into a Map, and a stable sort then
+           -- left equal-ranked places in first-seen order. On the grand-total
+           -- row it is the coverage start.
            MIN(date)::text                        AS first_date,
            MAX(date)::text                        AS last_date,
            COUNT(DISTINCT date)::int              AS days,
@@ -526,6 +533,7 @@ export async function orderGeoRollup(
       level: atCity ? "state" : "city",
       state: String(row.state ?? ""),
       city: atCity ? "" : String(row.city ?? ""),
+      firstSeen: String(row.first_date ?? ""),
       orders: num(row.orders), revenue: num(row.revenue),
       cancelled: num(row.cancelled), cancelledRevenue: num(row.cancelled_revenue),
       returned: num(row.returned), returnedRevenue: num(row.returned_revenue),
@@ -537,6 +545,8 @@ export async function orderGeoRollup(
 
 export type OrderGeoPincodeRow = {
   pincode: string;
+  /** This pincode's earliest date in range, for reproducing the old tie order. */
+  firstSeen: string;
   /** The spelling most of this pincode's orders used. */
   state: string;
   city: string;
@@ -590,7 +600,8 @@ export async function orderGeoPincodes(
              SUM(cancelled)::int            AS cancelled,
              SUM(cancelled_revenue)::numeric AS cancelled_revenue,
              SUM(returned)::int             AS returned,
-             SUM(returned_revenue)::numeric AS returned_revenue
+             SUM(returned_revenue)::numeric AS returned_revenue,
+             MIN(date)                      AS first_seen
       FROM order_geo_daily_counted
       WHERE date BETWEEN ${start}::date AND ${end}::date
         AND source = ${source}
@@ -604,7 +615,8 @@ export async function orderGeoPincodes(
              SUM(cancelled)::int           AS cancelled,
              SUM(cancelled_revenue)::float8 AS cancelled_revenue,
              SUM(returned)::int            AS returned,
-             SUM(returned_revenue)::float8 AS returned_revenue
+             SUM(returned_revenue)::float8 AS returned_revenue,
+             MIN(first_seen)::text         AS first_seen
       FROM per_label GROUP BY pincode
     ),
     label AS (
@@ -616,12 +628,13 @@ export async function orderGeoPincodes(
     )
     SELECT t.pincode, l.state, l.city,
            t.orders, t.revenue, t.cancelled, t.cancelled_revenue,
-           t.returned, t.returned_revenue
+           t.returned, t.returned_revenue, t.first_seen
     FROM totals t JOIN label l ON l.pincode = t.pincode AND l.rn = 1
   `;
 
   return rows.map((row) => ({
     pincode: String(row.pincode ?? ""),
+    firstSeen: String(row.first_seen ?? ""),
     state: String(row.state ?? ""),
     city: String(row.city ?? ""),
     orders: num(row.orders),
