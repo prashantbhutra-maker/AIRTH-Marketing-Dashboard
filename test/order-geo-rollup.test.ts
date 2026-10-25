@@ -389,7 +389,9 @@ async function newPincodes(instance: Db, start: string, end: string) {
      ),
      label AS (
        SELECT pincode, state, city,
-              ROW_NUMBER() OVER (PARTITION BY pincode ORDER BY orders DESC, state, city) AS rn
+              ROW_NUMBER() OVER (
+                PARTITION BY pincode ORDER BY orders DESC, first_seen, state, city
+              ) AS rn
        FROM per_label
      )
      SELECT t.pincode, l.state, l.city, t.orders, t.revenue, t.cancelled,

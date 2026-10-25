@@ -621,9 +621,15 @@ export async function orderGeoPincodes(
     ),
     label AS (
       SELECT pincode, state, city,
-             -- state, city as the tiebreak: two spellings with exactly equal
-             -- orders now resolve alphabetically rather than by first sight.
-             ROW_NUMBER() OVER (PARTITION BY pincode ORDER BY orders DESC, state, city) AS rn
+             -- first_seen before the alphabet: two spellings with exactly
+             -- equal orders resolve to the one seen first, which is what the
+             -- JavaScript tally did — it iterated date-ordered rows and a
+             -- stable sort left the earliest-seen label on top. Comparing the
+             -- live response before and after caught this: 641028 flipped from
+             -- "Coimbatore," to "Coimbatore" on equal orders.
+             ROW_NUMBER() OVER (
+               PARTITION BY pincode ORDER BY orders DESC, first_seen, state, city
+             ) AS rn
       FROM per_label
     )
     SELECT t.pincode, l.state, l.city,
