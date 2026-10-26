@@ -322,6 +322,186 @@ export async function fetchOrderCount(
   return { count: result.count, precision: String(result.precision ?? "UNKNOWN"), search };
 }
 
+/* ===========================================================================
+ * TEMPORARY — financial evidence for the refund-formula question (T-23).
+ *
+ * Revenue is computed as `currentTotalPriceSet - totalRefundedSet` in nine
+ * places. Shopify documents `currentTotalPriceSet` as the total AFTER returns,
+ * so that expression may deduct a refund twice. Settling it needs fields the
+ * ordinary fetch does not carry — transactions, the edit flag, and the
+ * before/after totals side by side.
+ *
+ * Read-only, and deliberately placed here rather than in a parallel client so
+ * the token handling, throttle retry and error checks above are the only ones
+ * in this file. DELETE THIS BLOCK, its two exports and the route that calls
+ * them once the formula is documented.
+ * =========================================================================== */
+
+/** One money field, as Shopify returns it. */
+type MoneyField = { shopMoney?: { amount?: string | null; currencyCode?: string | null } | null };
+
+export type OrderFinancials = {
+  name: string;
+  createdAt: string;
+  processedAt: string;
+  cancelledAt: string | null;
+  test: boolean;
+  /** Null when this API version does not expose the flag at all. */
+  edited: boolean | null;
+  financialStatus: string;
+  currency: string;
+  /** The channel as reported, for telling an Admin order from a storefront one. */
+  channel: string;
+  /** Field name to shop-currency amount. Absent fields are simply missing. */
+  money: Record<string, number>;
+  /** Movements of money. The anchor every computed field is checked against. */
+  transactions: Array<{ kind: string; status: string; amount: number | null }>;
+  refundRecords: number;
+  returns: Array<{ status: string }>;
+};
+
+/**
+ * Which Order fields this API version actually exposes.
+ *
+ * Asked rather than assumed. A single mistyped or version-shifted field name
+ * fails the whole query, and the only remedy would be another deploy — so the
+ * selection set is built from what the schema reports.
+ */
+export async function introspectOrderFields(): Promise<Map<string, string>> {
+  const body = await graphql<{
+    errors?: Array<{ message?: string }>;
+    data?: { __type?: { fields?: Array<{ name: string; type: unknown }> } };
+  }>(
+    {},
+    `query OrderFields {
+       __type(name: "Order") { fields { name type { name kind ofType { name kind ofType { name kind } } } } }
+     }`,
+  );
+  const fields = body.data?.__type?.fields;
+  if (!Array.isArray(fields)) throw new Error("Shopify returned no Order type to introspect.");
+
+  const unwrap = (t: unknown): { name?: string; kind?: string } => {
+    const node = t as { name?: string; kind?: string; ofType?: unknown } | null;
+    return node?.ofType ? unwrap(node.ofType) : (node ?? {});
+  };
+  return new Map(fields.map((field) => {
+    const resolved = unwrap(field.type);
+    return [field.name, `${resolved.kind ?? ""}:${resolved.name ?? ""}`];
+  }));
+}
+
+/** Every money field worth comparing. Filtered against the schema before use. */
+export const FINANCIAL_MONEY_FIELDS = [
+  "totalPriceSet", "currentTotalPriceSet", "originalTotalPriceSet",
+  "totalRefundedSet", "totalRefundedShippingSet",
+  "netPaymentSet", "totalReceivedSet", "totalOutstandingSet",
+  "subtotalPriceSet", "currentSubtotalPriceSet",
+  "totalTaxSet", "currentTotalTaxSet",
+  "totalDiscountsSet", "currentTotalDiscountsSet",
+  "totalShippingPriceSet", "currentShippingPriceSet",
+] as const;
+
+/**
+ * A bounded sample of orders with their financial fields.
+ *
+ * `search` is a Shopify order-search expression (for example
+ * `financial_status:partially_refunded`), so each scenario costs one small
+ * query rather than a crawl. No customer, email, phone or address field is
+ * requested: the question is about money, and an order name is a reference.
+ */
+export async function fetchOrderFinancials(
+  search: string,
+  limit: number,
+  options: { oldest?: boolean; available?: Map<string, string> } = {},
+): Promise<OrderFinancials[]> {
+  const available = options.available ?? (await introspectOrderFields());
+  const has = (field: string) => available.has(field);
+  const isMoney = (field: string) => available.get(field) === "OBJECT:MoneyBag";
+
+  const money = FINANCIAL_MONEY_FIELDS.filter(isMoney);
+  const scalars = ["name", "createdAt", "processedAt", "cancelledAt", "test", "edited",
+    "displayFinancialStatus", "currencyCode", "sourceName"].filter(has);
+
+  const selection = [
+    ...scalars,
+    ...money.map((field) => `${field} { shopMoney { amount currencyCode } }`),
+    has("transactions")
+      ? "transactions(first: 30) { id kind status amountSet { shopMoney { amount } } }" : "",
+    has("refunds") ? "refunds { id }" : "",
+    has("returns") ? "returns(first: 10) { nodes { status } }" : "",
+    has("channelInformation")
+      ? "channelInformation { channelDefinition { channelName handle } }" : "",
+    has("app") ? "app { name }" : "",
+  ].filter(Boolean).join("\n        ");
+
+  const body = await graphql<{
+    errors?: Array<{ message?: string }>;
+    data?: { orders?: { nodes?: Array<Record<string, unknown>> } };
+  }>(
+    { search, limit },
+    `query OrderFinancials($search: String!, $limit: Int!) {
+       orders(first: $limit, query: $search, sortKey: CREATED_AT, reverse: ${options.oldest ? "false" : "true"}) {
+         nodes {
+        ${selection}
+         }
+       }
+     }`,
+  );
+
+  const nodes = body.data?.orders?.nodes;
+  if (!Array.isArray(nodes)) throw new Error("Shopify returned no orders connection.");
+
+  const toAmount = (value: unknown): number | null => {
+    const amount = (value as MoneyField | null)?.shopMoney?.amount;
+    return amount == null ? null : Number(amount);
+  };
+
+  return nodes.map((node) => {
+    const bag: Record<string, number> = {};
+    for (const field of money) {
+      const amount = toAmount(node[field]);
+      // Absent rather than zero: a missing field must never read as ₹0.00 and
+      // enter a total as though it had been measured.
+      if (amount != null) bag[field] = amount;
+    }
+
+    const channelInfo = node.channelInformation as
+      { channelDefinition?: { channelName?: string | null; handle?: string | null } | null } | null;
+    const app = node.app as { name?: string | null } | null;
+    const txns = (node.transactions as Array<Record<string, unknown>> | { nodes?: Array<Record<string, unknown>> } | null);
+    const txnList = Array.isArray(txns) ? txns : (txns?.nodes ?? []);
+    const refunds = node.refunds as unknown[] | { nodes?: unknown[] } | null;
+    const refundList = Array.isArray(refunds) ? refunds : (refunds?.nodes ?? []);
+    const returns = node.returns as { nodes?: Array<{ status?: string | null }> } | null;
+
+    return {
+      name: String(node.name ?? ""),
+      createdAt: String(node.createdAt ?? ""),
+      processedAt: String(node.processedAt ?? node.createdAt ?? ""),
+      cancelledAt: node.cancelledAt ? String(node.cancelledAt) : null,
+      test: node.test === true,
+      edited: has("edited") ? node.edited === true : null,
+      financialStatus: String(node.displayFinancialStatus ?? ""),
+      currency: String(
+        (node.totalPriceSet as MoneyField | null)?.shopMoney?.currencyCode ?? node.currencyCode ?? "",
+      ),
+      channel: String(
+        channelInfo?.channelDefinition?.channelName ??
+        channelInfo?.channelDefinition?.handle ??
+        app?.name ?? node.sourceName ?? "",
+      ),
+      money: bag,
+      transactions: txnList.map((txn) => ({
+        kind: String(txn.kind ?? ""),
+        status: String(txn.status ?? ""),
+        amount: toAmount(txn.amountSet),
+      })),
+      refundRecords: refundList.length,
+      returns: (returns?.nodes ?? []).map((item) => ({ status: String(item.status ?? "") })),
+    };
+  });
+}
+
 export async function fetchOrders(startDate: string, endDate: string): Promise<NormalisedOrder[]> {
   const search = ordersSearch(startDate, endDate);
   // Keyed by id. Cursor pagination is stable under inserts, unlike Shiprocket's
