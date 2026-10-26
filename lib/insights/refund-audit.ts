@@ -61,6 +61,8 @@ export type Verdict =
   | "CURRENT-IS-NET"
   | "CURRENT-IS-GROSS"
   | "INDETERMINATE-EDITED"
+  /** Whether the order was edited could not be established, so nothing can be. */
+  | "INDETERMINATE-EDIT-UNKNOWN"
   | "PARTIAL-ADJUSTMENT";
 
 export type OrderEvidence = {
@@ -70,12 +72,28 @@ export type OrderEvidence = {
   financialStatus: string;
   currency: string;
   cancelled: boolean;
+  /** Shopify's own flag, null when this API version does not expose it. */
   edited: boolean | null;
+  /**
+   * Whether the order was edited, by any available evidence.
+   *
+   * Null means neither signal was available — which must withhold a verdict
+   * rather than default to "not edited". The flag being absent used to mean
+   * `edited === true` was never true, so nothing was ever withheld and an
+   * edited order would have been read as clean evidence.
+   */
+  wasEdited: boolean | null;
+  /** How that was established. */
+  editEvidence: "flag" | "totals" | "none";
+  /** originalTotalPriceSet minus totalPriceSet: non-zero means the order moved. */
+  editShift: number | null;
   hasReturn: boolean;
   returnStatuses: string[];
   refundRecords: number;
 
-  /** (1) as ordered. */
+  /** The total at creation, before any edit. Distinct from (1). */
+  originalAtCreation: number | null;
+  /** (1) as ordered, before returns. */
   gross: number | null;
   /** (2) after returns and edits. */
   current: number | null;
@@ -138,6 +156,7 @@ export function analyseOrder(order: OrderFinancials): OrderEvidence {
 
   const gross = money("totalPriceSet");
   const current = money("currentTotalPriceSet");
+  const originalAtCreation = money("originalTotalPriceSet");
   const refundedField = money("totalRefundedSet") ?? 0;
   const refundedShipping = money("totalRefundedShippingSet") ?? 0;
   const netPaymentField = money("netPaymentSet");
@@ -145,6 +164,30 @@ export function analyseOrder(order: OrderFinancials): OrderEvidence {
   const flow = cashFlow(order);
   const drop = gross != null && current != null ? r2(gross - current) : null;
   const refunded = refundedField > REFUND_FLOOR;
+
+  /*
+   * Was the order edited? Two independent signals, because relying on the flag
+   * alone is unsafe: if this API version does not expose `edited`, the field
+   * reads null, `edited === true` is never true, and NOTHING would be withheld
+   * — so an edited order would be counted as clean evidence, which is the one
+   * failure this whole diagnostic is built to avoid.
+   *
+   * `originalTotalPriceSet` is the total at creation and `totalPriceSet` the
+   * total before returns, so a difference between them is an edit and nothing
+   * else. Where neither signal exists the answer is "unknown", and unknown
+   * withholds rather than assuming innocence.
+   */
+  const editShift =
+    originalAtCreation != null && gross != null ? r2(originalAtCreation - gross) : null;
+  let wasEdited: boolean | null = null;
+  let editEvidence: "flag" | "totals" | "none" = "none";
+  if (order.edited != null) {
+    wasEdited = order.edited;
+    editEvidence = "flag";
+  } else if (editShift != null) {
+    wasEdited = !near(editShift, 0);
+    editEvidence = "totals";
+  }
 
   /*
    * The verdict, and the cases that must not produce one.
@@ -159,9 +202,15 @@ export function analyseOrder(order: OrderFinancials): OrderEvidence {
   let verdict: Verdict = "no-refund";
   let because = "no refund on this order, so it carries no evidence either way";
   if (refunded) {
-    if (order.edited === true) {
+    if (wasEdited === null) {
+      verdict = "INDETERMINATE-EDIT-UNKNOWN";
+      because =
+        "neither the edited flag nor originalTotalPriceSet is available, so an edit cannot be " +
+        "ruled out and the drop cannot be attributed";
+    } else if (wasEdited) {
       verdict = "INDETERMINATE-EDITED";
-      because = "the order was edited, so the drop cannot be attributed to the refund";
+      because = `the order was edited (by ${editEvidence}), so the drop cannot be attributed ` +
+        `to the refund`;
     } else if (near(drop, refundedField)) {
       verdict = "CURRENT-IS-NET";
       because = "the current total fell by exactly the refund";
@@ -201,10 +250,14 @@ export function analyseOrder(order: OrderFinancials): OrderEvidence {
     currency: order.currency,
     cancelled: order.cancelledAt != null,
     edited: order.edited,
+    wasEdited,
+    editEvidence,
+    editShift,
     hasReturn: order.returns.length > 0,
     returnStatuses: order.returns.map((item) => item.status),
     refundRecords: order.refundRecords,
 
+    originalAtCreation,
     gross,
     current,
     refundedField,
@@ -230,11 +283,11 @@ export function analyseOrder(order: OrderFinancials): OrderEvidence {
 export function scenarioOf(evidence: OrderEvidence): string {
   if (evidence.cancelled) return "Cancelled order";
   if (evidence.refundedField <= REFUND_FLOOR) {
-    return evidence.edited === true ? "Edited, no refund" : "No refund";
+    return evidence.wasEdited === true ? "Edited, no refund" : "No refund";
   }
   // Edited AND refunded is its own bucket: the case no arithmetic can settle,
   // so it is named rather than folded into one of the clean ones.
-  if (evidence.edited === true) return "Edited AND refunded";
+  if (evidence.wasEdited === true) return "Edited AND refunded";
   if (near(evidence.refundedField, evidence.gross) || near(evidence.current, 0)) {
     return "Fully refunded";
   }
@@ -264,7 +317,9 @@ export function conclude(rows: OrderEvidence[]): Conclusion {
   const withRefund = rows.filter((row) => row.refundedField > REFUND_FLOOR && !row.cancelled);
   const net = withRefund.filter((row) => row.verdict === "CURRENT-IS-NET");
   const gross = withRefund.filter((row) => row.verdict === "CURRENT-IS-GROSS");
-  const editedOut = withRefund.filter((row) => row.verdict === "INDETERMINATE-EDITED");
+  const editedOut = withRefund.filter(
+    (row) => row.verdict === "INDETERMINATE-EDITED" || row.verdict === "INDETERMINATE-EDIT-UNKNOWN",
+  );
   const odd = withRefund.filter((row) => row.verdict === "PARTIAL-ADJUSTMENT");
   const usable = net.length + gross.length;
 
@@ -382,7 +437,7 @@ export async function refundAudit(perBucket = 8): Promise<RefundAudit> {
   // return-specific and the main verdict is materially stronger. If it does
   // open one, withholding edited orders is demonstrably necessary.
   const editedClean = rows.filter(
-    (row) => row.edited === true && row.refundedField <= REFUND_FLOOR && !row.cancelled,
+    (row) => row.wasEdited === true && row.refundedField <= REFUND_FLOOR && !row.cancelled,
   );
   const moved = editedClean.filter((row) => !near(row.drop, 0));
   const editControl = {
@@ -419,6 +474,7 @@ export async function refundAudit(perBucket = 8): Promise<RefundAudit> {
     editControl,
     scenarios: [...byScenario].map(([scenario, orders]) => ({ scenario, orders })),
     totals: {
+      originalAtCreation: sum("originalAtCreation"),
       grossOrderValue: sum("gross"),
       currentOrderValue: sum("current"),
       refundedField: sum("refundedField"),

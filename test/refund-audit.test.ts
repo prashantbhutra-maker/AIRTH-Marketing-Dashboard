@@ -413,3 +413,78 @@ test(`[${ZONE}] the oldest refunded orders are sampled, not only the newest`, ()
     "including a partial-refund bucket, which is the discriminating case",
   );
 });
+
+// ---------------------------------------------------------------------------
+// Edit detection must not depend on one optional field
+//
+// `edited` is read from the schema and may be absent in an API version. The
+// first implementation read `order.edited === true`, so an absent flag meant
+// nothing was ever withheld — and an edited order would have been counted as
+// clean evidence, which is the single failure this diagnostic exists to avoid.
+// ---------------------------------------------------------------------------
+
+test(`[${ZONE}] an absent edited flag does not silently mean "not edited"`, () => {
+  // No flag, no originalTotalPriceSet: an edit cannot be ruled out, so no
+  // verdict may be given. Previously this produced a confident CURRENT-IS-NET.
+  const evidence = analyseOrder(order({
+    edited: null, money: money(10000, 7500, 2500),
+  }));
+  assert.equal(evidence.wasEdited, null, "it is unknown, not false");
+  assert.equal(evidence.editEvidence, "none");
+  assert.equal(evidence.verdict, "INDETERMINATE-EDIT-UNKNOWN");
+  assert.match(evidence.because, /cannot be ruled out/);
+});
+
+test(`[${ZONE}] with no flag, the totals establish whether an order was edited`, () => {
+  // originalTotalPriceSet is the total at creation and totalPriceSet the total
+  // before returns, so a difference between them is an edit and nothing else.
+  const edited = analyseOrder(order({
+    edited: null,
+    money: { ...money(10000, 7500, 2500), originalTotalPriceSet: 12000 },
+  }));
+  assert.equal(edited.wasEdited, true);
+  assert.equal(edited.editEvidence, "totals");
+  assert.equal(edited.editShift, 2000);
+  assert.equal(edited.verdict, "INDETERMINATE-EDITED");
+
+  const untouched = analyseOrder(order({
+    edited: null,
+    money: { ...money(10000, 7500, 2500), originalTotalPriceSet: 10000 },
+  }));
+  assert.equal(untouched.wasEdited, false, "equal totals mean no edit");
+  assert.equal(untouched.editEvidence, "totals");
+  assert.equal(untouched.verdict, "CURRENT-IS-NET", "so the evidence is usable");
+});
+
+test(`[${ZONE}] the flag wins over the totals when both are present`, () => {
+  // Shopify's own answer is better evidence than an inference from two fields.
+  const evidence = analyseOrder(order({
+    edited: true,
+    money: { ...money(10000, 7500, 2500), originalTotalPriceSet: 10000 },
+  }));
+  assert.equal(evidence.editEvidence, "flag");
+  assert.equal(evidence.wasEdited, true);
+  assert.equal(evidence.verdict, "INDETERMINATE-EDITED");
+});
+
+test(`[${ZONE}] the original total is reported alongside the current one`, () => {
+  // The brief asks for original order totals and current totals as distinct
+  // quantities. They differ only on an edited order, which is why the field
+  // was fetched; it was being fetched and then dropped.
+  const evidence = analyseOrder(order({
+    money: { ...money(10000, 7500, 2500), originalTotalPriceSet: 12000 },
+  }));
+  assert.equal(evidence.originalAtCreation, 12000, "at creation");
+  assert.equal(evidence.gross, 10000, "before returns");
+  assert.equal(evidence.current, 7500, "after returns and edits");
+});
+
+test(`[${ZONE}] an unknown-edit order is withheld from the conclusion, not counted`, () => {
+  const rows = [1, 2, 3].map((i) => analyseOrder(order({
+    name: `#${i}`, edited: null, money: money(10000, 7500, 2500),
+  })));
+  const result = conclude(rows);
+  assert.equal(result.counts.editedOut, 3, "all three are withheld");
+  assert.equal(result.verdict, "INSUFFICIENT EVIDENCE");
+  assert.equal(result.safeToAct, false);
+});

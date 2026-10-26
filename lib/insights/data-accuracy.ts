@@ -148,6 +148,23 @@ export type DataAccuracyAudit = {
       spend: number;
     }>;
     staleness: Array<{ platform: string; oldestSync: string | null; newestSync: string | null }>;
+    /**
+     * Which platform accounts actually have data stored.
+     *
+     * Answers "which Meta accounts are synchronised" from the data rather than
+     * from META_AD_ACCOUNT_IDS, so it needs no credential and cannot disagree
+     * with reality the way a configuration value can. More than one Meta
+     * account here is what makes the multi-currency question live: spend is
+     * summed across accounts with no currency normalisation.
+     */
+    syncedAccounts: Array<{
+      platform: string;
+      accountId: string;
+      days: number;
+      spend: number;
+      firstDate: string | null;
+      lastDate: string | null;
+    }>;
   };
   derivedDatasets: Array<{
     dataset: string;
@@ -378,6 +395,15 @@ export async function dataAccuracyAudit(
     WHERE date >= ${HISTORY_START}::date
     GROUP BY 1, 2 ORDER BY 1, 2
   `;
+  const accountRows = await sql`
+    SELECT platform, account_id,
+           COUNT(DISTINCT date)::int        AS days,
+           COALESCE(SUM(spend), 0)::float   AS spend,
+           to_char(MIN(date), 'YYYY-MM-DD') AS first_date,
+           to_char(MAX(date), 'YYYY-MM-DD') AS last_date
+    FROM platform_daily
+    GROUP BY 1, 2 ORDER BY 1, 4 DESC
+  `;
   const stalenessRows = await sql`
     SELECT platform,
            to_char(MIN(synced_at) AT TIME ZONE ${REPORTING_TIME_ZONE}, 'YYYY-MM-DD HH24:MI') AS oldest,
@@ -443,6 +469,14 @@ export async function dataAccuracyAudit(
         platform: String(row.platform),
         oldestSync: row.oldest ? String(row.oldest) : null,
         newestSync: row.newest ? String(row.newest) : null,
+      })),
+      syncedAccounts: accountRows.map((row) => ({
+        platform: String(row.platform),
+        accountId: String(row.account_id ?? ""),
+        days: n(row.days),
+        spend: r2(n(row.spend)),
+        firstDate: row.first_date ? String(row.first_date) : null,
+        lastDate: row.last_date ? String(row.last_date) : null,
       })),
     },
     derivedDatasets: derivedRows.map((row) => {

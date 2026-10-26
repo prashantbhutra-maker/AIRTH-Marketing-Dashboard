@@ -481,3 +481,36 @@ test(`[${ZONE}] both diagnostics are marked temporary and removable separately`,
     assert.match(source, /DELETE TH/i, `${path} must say what to remove`);
   }
 });
+
+test(`[${ZONE}] which platform accounts are synchronised is answered from the data`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // Answering this from META_AD_ACCOUNT_IDS would report what is configured;
+  // this reports what actually has rows, which is the thing that matters and
+  // needs no credential to establish.
+  const audit = await dataAccuracyAudit(clientFor(db!));
+  const accounts = audit.verifiedRevenue.syncedAccounts;
+  assert.equal(accounts.length, 2, "the fixture syncs one Meta and one Google account");
+
+  const meta = accounts.find((entry) => entry.platform === "meta");
+  assert.equal(meta!.accountId, "123");
+  assert.equal(meta!.spend, 5000);
+  assert.equal(meta!.days, 1);
+  assert.equal(meta!.firstDate, "2025-02-10");
+});
+
+test(`[${ZONE}] a second Meta account is visible, which is what makes currency live`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // Spend is summed across accounts with no currency normalisation, so more
+  // than one Meta account is the precondition for that fault. The audit has to
+  // be able to show it.
+  await db!.exec(`INSERT INTO platform_daily (date, platform, account_id, spend)
+                  VALUES ('2025-02-11', 'meta', '999', 700.00)`);
+  try {
+    const audit = await dataAccuracyAudit(clientFor(db!));
+    const metaAccounts = audit.verifiedRevenue.syncedAccounts.filter((e) => e.platform === "meta");
+    assert.equal(metaAccounts.length, 2, "both Meta accounts must be reported separately");
+    assert.deepEqual(metaAccounts.map((e) => e.accountId).sort(), ["123", "999"]);
+  } finally {
+    await db!.exec(`DELETE FROM platform_daily WHERE account_id = '999'`);
+  }
+});
