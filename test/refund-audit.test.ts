@@ -75,11 +75,14 @@ test(`[${ZONE}] the route is GET-only`, () => {
 
 test(`[${ZONE}] the route authorises before it does any work`, () => {
   const route = read("app/api/admin/refund-audit/route.ts");
-  assert.match(route, /requireSession/, "it must use the shared session guard");
+  // requireDiagnostic, not requireSession: this app has one shared password
+  // and no role concept, so a session proves only that somebody knew it. See
+  // the authorisation test in data-accuracy.test.ts for the full reasoning.
+  assert.match(route, /requireDiagnostic\(request\)/, "it must use the second-factor guard");
 
   // Order matters: a guard placed after the fetch would spend Shopify quota
   // for an anonymous caller and only then refuse them.
-  const guardAt = route.indexOf("await requireSession()");
+  const guardAt = route.indexOf("await requireDiagnostic(request)");
   const workAt = route.indexOf("refundAudit(");
   assert.ok(guardAt > 0 && workAt > 0, "both must be present");
   assert.ok(guardAt < workAt, "the guard must run before the Shopify work");

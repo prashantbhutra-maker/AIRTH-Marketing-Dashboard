@@ -18,7 +18,7 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { requireSession, failure } from "@/lib/api/guard";
+import { requireDiagnostic, failure } from "@/lib/api/guard";
 import { refundAudit, MAX_PER_BUCKET } from "@/lib/insights/refund-audit";
 
 export const dynamic = "force-dynamic";
@@ -26,7 +26,7 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 export async function GET(request: NextRequest) {
-  const denied = await requireSession();
+  const denied = await requireDiagnostic(request);
   if (denied) return denied;
 
   // Bounded before it reaches the connector. An unbounded `per` would turn a

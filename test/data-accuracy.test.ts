@@ -1,0 +1,483 @@
+/**
+ * T-23 — the database consistency audit, and proof that it only reads.
+ *
+ * The important test here is not a source scan. A scan can only find the
+ * writes it was told to look for, and this endpoint runs against production
+ * with credentials nothing local can obtain. So the audit is run against a
+ * real Postgres (PGlite), seeded with data shaped like production's, and every
+ * table is hashed before and after: if the audit modified anything at all —
+ * including something no scan would think to forbid — a hash changes.
+ *
+ * The rest pins the two things most likely to be got wrong quietly: the grain
+ * of each table, and the authorisation.
+ */
+
+import assert from "node:assert/strict";
+import { test, before } from "node:test";
+import { readFileSync } from "node:fs";
+import { dataAccuracyAudit, HISTORY_START } from "../lib/insights/data-accuracy.ts";
+import type { SqlClient } from "../lib/db/client.ts";
+
+const ZONE = process.env.TZ ?? "(unset)";
+const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+
+/** Source with prose removed, so a comment explaining a rule cannot trip it. */
+const code = (path: string) =>
+  read(path)
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .split("\n")
+    .filter((line) => !/^\s*(\/\/|\*)/.test(line))
+    .join("\n");
+
+const schema = read("lib/db/schema.sql")
+  .split(/;\s*$/m)
+  .map((statement) => statement.trim())
+  .filter((s) => s.length > 0 && !s.split("\n").every((l) => l.trim().startsWith("--")));
+
+type Db = {
+  exec(s: string): Promise<unknown>;
+  query(s: string, p?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
+};
+
+/** Every table the audit touches, plus the ones it must not. */
+const TABLES = [
+  "commerce_daily", "order_geo_daily", "geo_daily", "traffic_daily",
+  "sales_channels", "platform_daily", "zone_air_response", "daily_rollup",
+];
+
+let db: Db | null = null;
+let unavailable = "";
+
+/**
+ * A Neon-shaped tagged template over PGlite.
+ *
+ * The real client resolves to rows directly rather than { rows }, so the shim
+ * does too — a shim that returned the wrong shape would make the audit's own
+ * row handling untested.
+ */
+function clientFor(instance: Db): SqlClient {
+  const tagged = (strings: TemplateStringsArray, ...params: unknown[]) => {
+    const text = strings.reduce(
+      (acc, part, i) => acc + part + (i < params.length ? `$${i + 1}` : ""),
+      "",
+    );
+    return instance.query(text, params).then((result) => result.rows);
+  };
+  return tagged as unknown as SqlClient;
+}
+
+/** Content hash per table, insensitive to row order. */
+async function snapshot(instance: Db): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const table of TABLES) {
+    const { rows } = await instance.query(
+      `SELECT COALESCE(md5(string_agg(t::text, '|' ORDER BY t::text)), 'empty') AS h,
+              count(*)::int AS n
+         FROM ${table} t`,
+    );
+    out[table] = `${rows[0].h}:${rows[0].n}`;
+  }
+  return out;
+}
+
+before(async () => {
+  try {
+    const { PGlite } = await import("@electric-sql/pglite");
+    const instance = (await new PGlite()) as unknown as Db;
+    for (const statement of schema) await instance.exec(statement);
+
+    // Shaped like production, including the three faults being hunted:
+    //
+    //  - 2024-06 exists in the ledger but NOT in pincode geography, so the
+    //    tables disagree the way 22 real months do.
+    //  - an excluded channel ('shiprocket smart cart') sits in the raw tables
+    //    and must not reach a counted total.
+    //  - a 'web' row exists, which the seed marks included = false.
+    //  - Shiprocket rows sit in commerce_daily and order_geo_daily under
+    //    source = 'shiprocket' and must be excluded by the source filter.
+    await instance.exec(`
+      INSERT INTO commerce_daily (date, source, channel, orders, revenue) VALUES
+        ('2024-06-10', 'shopify', 'fastrr checkout', 10, 30000.00),
+        ('2024-06-10', 'shopify', 'shiprocket smart cart', 2, 5000.00),
+        ('2024-06-10', 'shopify', 'web', 1, 1500.00),
+        ('2024-06-10', 'shiprocket', '', 99, 999999.00),
+        ('2025-02-10', 'shopify', 'online store', 5, 12000.00),
+        ('2025-02-10', 'shopify', '', 3, 7000.00);
+
+      INSERT INTO order_geo_daily (date, source, state, city, pincode, channel, orders, revenue) VALUES
+        ('2024-06-10', 'shopify', 'Delhi', 'New Delhi', '110001', 'fastrr checkout', 6, 18000.00),
+        ('2024-06-10', 'shopify', 'Delhi', 'New Delhi', '110002', 'fastrr checkout', 2, 6000.00),
+        ('2024-06-10', 'shopify', 'shiprocket smart cart-land', 'X', '000000', 'shiprocket smart cart', 2, 5000.00),
+        ('2024-06-10', 'shiprocket', 'Delhi', 'New Delhi', '110001', '', 99, 999999.00),
+        ('2025-02-10', 'shopify', 'Delhi', 'New Delhi', '110001', 'online store', 5, 12000.00),
+        ('2025-02-10', 'shopify', 'Delhi', 'New Delhi', '110003', '', 3, 7000.00);
+
+      INSERT INTO geo_daily (date, state, city, channel, sessions, orders, revenue) VALUES
+        ('2024-06-10', 'Delhi', 'New Delhi', '', 4000, 0, 0.00),
+        ('2024-06-10', 'Delhi', 'New Delhi', 'fastrr checkout', 0, 10, 30000.00),
+        ('2025-02-10', 'Delhi', 'New Delhi', '', 2000, 3, 7000.00),
+        ('2025-02-10', 'Delhi', 'New Delhi', 'online store', 0, 5, 12000.00);
+
+      INSERT INTO traffic_daily (date, source, medium, campaign, landing_page, channel, sessions, orders, revenue) VALUES
+        ('2024-06-10', 'google', 'organic', '', '/', '', 500, 0, 0.00),
+        ('2024-06-10', 'shopify', 'referral', '', '/', 'fastrr checkout', 10, 10, 30000.00),
+        ('2025-02-10', '(direct)', '(none)', '', '/', 'online store', 100, 5, 12000.00),
+        ('2025-02-10', 'google', 'cpc', 'brand', '/', '', 300, 3, 7000.00);
+
+      INSERT INTO platform_daily (date, platform, account_id, spend, verified_orders, verified_revenue) VALUES
+        ('2025-02-10', 'meta', '123', 5000.00, 2, 6000.00),
+        ('2025-02-10', 'google', '456', 3000.00, 1, 2500.00);
+    `);
+
+    // The policy is set explicitly rather than inherited from the schema seed.
+    //
+    // Not cosmetic: on origin/main the seed still carries ('web', included =
+    // true), and on the channel-policy branch it does not. A fixture that
+    // relied on the ambient seed produced different totals on each branch and
+    // these tests failed on one of them -- which is the right failure, but it
+    // belongs to the policy commit, not to the audit's aggregation logic.
+    await instance.exec(`
+      DELETE FROM sales_channels;
+      INSERT INTO sales_channels (channel, label, included, note) VALUES
+        ('fastrr checkout',       'fastrr checkout',       true,  ''),
+        ('online store',          'Online Store',          true,  ''),
+        ('draft orders',          'Draft Orders',          true,  ''),
+        ('web',                   'Online Store',          false, ''),
+        ('shiprocket smart cart', 'Shiprocket Smart Cart', false, '');
+    `);
+    db = instance;
+  } catch (error) {
+    if ((error as { code?: string }).code === "ERR_MODULE_NOT_FOUND") {
+      unavailable = "@electric-sql/pglite is not installed";
+      return;
+    }
+    throw error;
+  }
+});
+
+// ===========================================================================
+// The proof that matters: it writes nothing
+// ===========================================================================
+
+test(`[${ZONE}] the audit leaves every table byte-identical`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  assert.ok(db, "the fixture database must exist");
+
+  const before_ = await snapshot(db!);
+  await dataAccuracyAudit(clientFor(db!));
+  const after = await snapshot(db!);
+
+  assert.deepEqual(
+    after, before_,
+    "the audit modified the database — compare the hashes to find which table",
+  );
+
+  // And the snapshot itself must be capable of noticing. A hash that never
+  // changes would make the assertion above vacuous.
+  await db!.exec(`INSERT INTO sales_channels (channel, label, included, note)
+                  VALUES ('canary', 'Canary', false, '') ON CONFLICT (channel) DO NOTHING`);
+  const poisoned = await snapshot(db!);
+  assert.notDeepEqual(poisoned, before_, "the snapshot must detect a single inserted row");
+  await db!.exec(`DELETE FROM sales_channels WHERE channel = 'canary'`);
+});
+
+test(`[${ZONE}] every statement in the audit is a read`, () => {
+  const source = code("lib/insights/data-accuracy.ts");
+
+  for (const forbidden of [
+    "upsert(", "replaceRange(", "replaceSharedRange(", "clearRange(",
+    "clearSharedColumns(", "dropEmptyRows(", "syncCommerce(", "acquireLease(",
+    "INSERT ", "UPDATE ", "DELETE ", "TRUNCATE", "ALTER ", "DROP ", "CREATE ",
+    "GRANT ", "COPY ", "nextval", "setval",
+  ]) {
+    assert.ok(
+      !source.includes(forbidden),
+      `data-accuracy.ts must not contain ${forbidden.trim()}`,
+    );
+  }
+  assert.ok(!source.includes('from "@/lib/sync/'), "it must not import the sync layer");
+  assert.ok(!source.includes('from "@/lib/db/upsert"'), "nor any write helper");
+
+  // Every SQL template must begin with a read. Checked positively rather than
+  // only by absence, so an unfamiliar writing statement is still caught.
+  const templates = [...source.matchAll(/await sql`\s*([A-Za-z]+)/g)].map((m) => m[1].toUpperCase());
+  assert.ok(templates.length >= 4, `expected several queries, found ${templates.length}`);
+  for (const first of templates) {
+    assert.ok(["SELECT", "WITH"].includes(first), `a query begins with ${first}, which is not a read`);
+  }
+});
+
+// ===========================================================================
+// Grain: the part that would be wrong in silence
+// ===========================================================================
+
+test(`[${ZONE}] Shiprocket rows never enter the Shopify figures`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const audit = await dataAccuracyAudit(clientFor(db!));
+  const june = audit.months.find((month) => month.month === "2024-06");
+  assert.ok(june, "2024-06 must be in the series");
+
+  // The fixture puts 99 orders / ₹9,99,999 of Shiprocket in both tables that
+  // carry a system `source`. Without the filter they would dominate.
+  assert.equal(june!.ledger.orders, 10, "ledger counts only approved Shopify channels");
+  assert.equal(june!.ledger.revenue, 30000);
+  assert.equal(june!.pincodeGeography.orders, 8, "pincode geography likewise");
+});
+
+test(`[${ZONE}] traffic_daily is not filtered on its UTM source column`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // The trap. `source` on traffic_daily is "google" or "(direct)", not
+  // 'shopify'. A system-source filter here would report almost nothing, and
+  // the fixture is built so that mistake is visible: the only row whose UTM
+  // source is literally "shopify" carries all 10 of June's orders, so a wrong
+  // filter would still produce 10 for June but 0 for February.
+  const audit = await dataAccuracyAudit(clientFor(db!));
+  const february = audit.months.find((month) => month.month === "2025-02");
+  assert.equal(february!.traffic.orders, 8, "both traffic rows count: 5 online store + 3 legacy");
+  assert.equal(february!.traffic.revenue, 19000);
+
+  const source = code("lib/insights/data-accuracy.ts");
+  const traffic = source.slice(source.indexOf("traffic AS ("), source.indexOf("SELECT m.month"));
+  assert.ok(
+    !/source\s*=\s*'shopify'/.test(traffic),
+    "the traffic CTE must not filter on source: it is a UTM value, not a partition",
+  );
+});
+
+test(`[${ZONE}] city geography and pincode geography are different tables`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const audit = await dataAccuracyAudit(clientFor(db!));
+  const june = audit.months.find((month) => month.month === "2024-06");
+
+  // geo_daily holds 10 for June; order_geo_daily holds 8. Distinct figures, so
+  // a report that conflated them would be visibly wrong here.
+  assert.equal(june!.cityGeography.orders, 10);
+  assert.equal(june!.pincodeGeography.orders, 8);
+  assert.notEqual(june!.cityGeography.orders, june!.pincodeGeography.orders);
+
+  // And the gap is measured against the ledger per table, separately.
+  assert.equal(june!.gaps.pincode.orders, -2, "pincode geography is short by two");
+  assert.equal(june!.gaps.city.orders, 0, "city geography agrees");
+  assert.equal(june!.reconciles, false, "so the month does not reconcile");
+});
+
+test(`[${ZONE}] GA4 sessions do not inflate an order count`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // geo_daily and traffic_daily carry sessions at channel = '' beside the
+  // commerce rows. Those rows contribute zero orders and must not be excluded
+  // either, because a legacy row at channel = '' can carry real orders.
+  const audit = await dataAccuracyAudit(clientFor(db!));
+  const february = audit.months.find((month) => month.month === "2025-02");
+  assert.equal(february!.cityGeography.orders, 8, "5 counted + 3 legacy, sessions add nothing");
+});
+
+test(`[${ZONE}] an excluded channel is absent from counted totals but present in raw`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const audit = await dataAccuracyAudit(clientFor(db!));
+  const june = audit.months.find((month) => month.month === "2024-06");
+
+  // This distinction is the brief's requirement: raw stored data told apart
+  // from official counted revenue.
+  assert.equal(june!.ledger.orders, 10, "counted excludes smart cart and web");
+  assert.equal(june!.raw.ledger.orders, 13, "raw holds all three Shopify channels");
+  assert.equal(june!.raw.ledger.revenue, 36500);
+});
+
+test(`[${ZONE}] months with no rows at all are reported, not omitted`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const audit = await dataAccuracyAudit(clientFor(db!));
+
+  // The nine absent months are the single largest finding, so a report that
+  // simply skipped empty months would hide it.
+  assert.equal(audit.months[0].month, HISTORY_START.slice(0, 7), "the series starts at history");
+  const absent = audit.months.filter((month) => month.absent);
+  assert.ok(absent.length > 0, "the fixture has many empty months");
+  assert.ok(
+    absent.some((month) => month.month === "2023-11"),
+    "including November 2023, where Shopify history begins",
+  );
+  assert.equal(audit.summary.monthsAbsent, absent.length);
+});
+
+test(`[${ZONE}] the web channel's footprint and impact are reported honestly`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const audit = await dataAccuracyAudit(clientFor(db!));
+  const web = audit.channelImpact.find((entry) => entry.channel === "web");
+  assert.ok(web, "web must be audited");
+
+  const ledger = web!.tables.find((table) => table.table === "commerce_daily");
+  assert.equal(ledger!.orders, 1, "the fixture has one web order");
+  assert.equal(ledger!.revenue, 1500);
+
+  // This fixture excludes web, so excluding it again changes nothing, and
+  // reporting its revenue as "impact" would overstate what a correction does.
+  assert.equal(web!.countedNow, false);
+  assert.equal(web!.revenueImpactIfExcluded, 0, "an already-excluded channel has no impact");
+});
+
+test(`[${ZONE}] a channel that IS counted reports its real removal impact`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // The other branch of the same calculation, and the one that matters in
+  // production: web is currently included there, so the audit must report
+  // what excluding it would actually cost rather than zero.
+  await db!.exec(`UPDATE sales_channels SET included = true WHERE channel = 'web'`);
+  try {
+    const audit = await dataAccuracyAudit(clientFor(db!));
+    const web = audit.channelImpact.find((entry) => entry.channel === "web");
+    assert.equal(web!.countedNow, true);
+    assert.equal(web!.orderImpactIfExcluded, -1, "one order would stop counting");
+    assert.equal(web!.revenueImpactIfExcluded, -1500, "and Rs 1,500 of revenue");
+
+    // And it must show up in the counted ledger while it is included, which is
+    // the whole reason the production row matters.
+    const june = audit.months.find((month) => month.month === "2024-06");
+    assert.equal(june!.ledger.orders, 11, "10 fastrr + 1 web");
+    assert.equal(june!.ledger.revenue, 31500);
+  } finally {
+    await db!.exec(`UPDATE sales_channels SET included = false WHERE channel = 'web'`);
+  }
+});
+
+test(`[${ZONE}] the five channels the brief names are each resolved explicitly`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const audit = await dataAccuracyAudit(clientFor(db!));
+  const named = audit.policy.approved.map((entry) => entry.channel);
+  for (const channel of [
+    "fastrr checkout", "online store", "draft orders", "web", "airth admin dashboard",
+  ]) {
+    assert.ok(named.includes(channel), `${channel} must be reported`);
+  }
+  // Absent is distinguished from present-and-excluded: one is a configuration
+  // gap, the other a decision.
+  const admin = audit.policy.approved.find((entry) => entry.channel === "airth admin dashboard");
+  assert.ok(admin!.included === null || admin!.included === false, "it must never be included");
+});
+
+test(`[${ZONE}] verified_revenue is described as a subset, not a total`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const audit = await dataAccuracyAudit(clientFor(db!));
+
+  // The misreading worth preventing: platform-attributed revenue is NOT total
+  // Shopify revenue, and equality would be a fault rather than agreement.
+  assert.match(audit.verifiedRevenue.definition, /NOT total Shopify revenue/);
+  assert.match(audit.verifiedRevenue.definition, /subset/);
+  assert.ok(
+    audit.verifiedRevenue.rebuildRequiredAfter.some((reason) => /cannot be re-filtered on read/.test(reason)),
+    "it must say why this one needs rebuilding when the policy changes",
+  );
+  assert.ok(audit.verifiedRevenue.byMonth.length >= 2, "both platforms are reported");
+});
+
+// ===========================================================================
+// Authorisation
+// ===========================================================================
+
+test(`[${ZONE}] a session alone is not enough for either diagnostic`, () => {
+  // requireSession proves only that somebody knew the single shared dashboard
+  // password: the token is expires.HMAC(expires) and carries no identity or
+  // role. So both diagnostics require a second factor.
+  for (const route of [
+    "app/api/admin/refund-audit/route.ts",
+    "app/api/admin/data-accuracy-audit/route.ts",
+  ]) {
+    const source = code(route);
+    assert.match(source, /requireDiagnostic\(request\)/, `${route} must use the second factor`);
+    assert.ok(
+      !/\brequireSession\(\)/.test(source),
+      `${route} must not fall back to a session-only guard`,
+    );
+  }
+
+  const guard = code("lib/api/guard.ts");
+  assert.match(guard, /timingSafeEqual/, "the secret must be compared in constant time");
+  assert.match(guard, /status: 503/, "and it must refuse when no secret is configured");
+  assert.match(guard, /await requireSession\(\)/, "the session is still required as well");
+});
+
+test(`[${ZONE}] the audit route is GET-only, uncached and controlled on error`, () => {
+  const route = code("app/api/admin/data-accuracy-audit/route.ts");
+  assert.match(route, /export async function GET/);
+  for (const verb of ["POST", "PUT", "PATCH", "DELETE", "HEAD"]) {
+    assert.ok(!new RegExp(`export async function ${verb}\\b`).test(route), `no ${verb}`);
+  }
+  assert.match(route, /"Cache-Control": "private, no-store"/);
+  assert.match(route, /force-dynamic/);
+  // failure() returns the message and drops the stack, so a malformed query
+  // cannot answer with a trace naming the schema or the connection.
+  assert.match(route, /return failure\(error\)/);
+  assert.ok(!route.includes("error.stack"), "a stack must never be returned");
+});
+
+test(`[${ZONE}] no connection detail or credential can reach the response`, () => {
+  const source = code("lib/insights/data-accuracy.ts");
+  for (const leak of [
+    "DATABASE_URL", "POSTGRES_", "readCredential", "requireCredential",
+    "process.env", "connectionString", "TOKEN", "SECRET",
+  ]) {
+    assert.ok(!source.includes(leak), `data-accuracy.ts must not touch ${leak}`);
+  }
+});
+
+test(`[${ZONE}] every value reaching SQL is a bound parameter`, () => {
+  const source = read("lib/insights/data-accuracy.ts");
+
+  // Extract the SQL template literals themselves rather than scanning the
+  // whole file: ordinary TypeScript template strings elsewhere contain ${...}
+  // legitimately, and including them made an earlier version of this test fail
+  // for a reason that had nothing to do with SQL.
+  const templates = source
+    .split("await sql`")
+    .slice(1)
+    .map((chunk) => chunk.slice(0, chunk.indexOf("`")));
+  assert.ok(templates.length >= 4, `expected several SQL templates, found ${templates.length}`);
+
+  // The tagged template turns every ${...} into a placeholder, so the risk is
+  // not interpolation per se — it is interpolating something a request
+  // controls. Only these three names may appear, and all three are either a
+  // module constant or a locally bound channel name.
+  const allowed = new Set(["HISTORY_START", "REPORTING_TIME_ZONE", "channel"]);
+  for (const template of templates) {
+    for (const [, expression] of template.matchAll(/\$\{([^}]*)\}/g)) {
+      assert.ok(
+        allowed.has(expression.trim()),
+        `SQL interpolates ${JSON.stringify(expression)}, which is not an allowed bound value`,
+      );
+    }
+  }
+
+  // And no statement may be assembled by concatenation, which is the shape
+  // that would bypass the tagged template entirely.
+  const scanned = code("lib/insights/data-accuracy.ts");
+  assert.ok(
+    !/sql\(\s*[`"']/.test(scanned),
+    "no statement may be built as a plain string and passed to sql()",
+  );
+  assert.ok(!scanned.includes("sql.unsafe"), "and nothing may opt out of parameterisation");
+});
+
+test(`[${ZONE}] the audit aggregates in SQL rather than downloading rows`, () => {
+  const source = code("lib/insights/data-accuracy.ts");
+  // order_geo_daily is at pincode grain: three years of it is hundreds of
+  // thousands of rows, and totalling them in JavaScript would be both slow and
+  // a far larger response than anyone needs.
+  assert.ok(source.includes("SUM(orders)"), "it must aggregate");
+  assert.ok(source.includes("GROUP BY"), "and group");
+  assert.ok(!/SELECT \*/.test(source), "it must never select every column");
+  assert.ok(
+    source.includes("FILTER (WHERE counted)"),
+    "counted and raw totals must come from one pass, per the project's own convention",
+  );
+});
+
+test(`[${ZONE}] both diagnostics are marked temporary and removable separately`, () => {
+  for (const path of [
+    "lib/insights/data-accuracy.ts",
+    "app/api/admin/data-accuracy-audit/route.ts",
+    "lib/insights/refund-audit.ts",
+    "app/api/admin/refund-audit/route.ts",
+  ]) {
+    const source = read(path);
+    assert.match(source, /TEMPORARY/, `${path} must say so`);
+    assert.match(source, /DELETE TH/i, `${path} must say what to remove`);
+  }
+});
