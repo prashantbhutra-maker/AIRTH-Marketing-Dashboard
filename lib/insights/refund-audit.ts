@@ -387,6 +387,14 @@ export const MAX_PER_BUCKET = 15;
 export type RefundAudit = {
   readOnly: true;
   perBucket: number;
+  /**
+   * Fields the access token is refused.
+   *
+   * Reported rather than hidden: `returns` needs read_returns, which this app
+   * lacks, and its absence means a partial refund cannot be told apart from
+   * one against a returned item. The core question does not depend on it.
+   */
+  fieldsDenied: string[];
   buckets: Array<{ key: string; fetched: number; added: number; error?: string }>;
   conclusion: Conclusion;
   /** Did edits alone open a gross/current gap? The control for the whole test. */
@@ -409,12 +417,20 @@ export async function refundAudit(perBucket = 8): Promise<RefundAudit> {
   const seen = new Set<string>();
   const rows: OrderEvidence[] = [];
   const buckets: RefundAudit["buckets"] = [];
+  /*
+   * Shared across buckets, so a field this token cannot read is discovered
+   * once rather than seven times. The first run of this diagnostic lost all
+   * seven buckets to "Access denied for returns field" because introspection
+   * reports what the schema HAS, not what the token may READ.
+   */
+  const denied = new Set<string>();
 
   for (const bucket of BUCKETS) {
     try {
-      const orders = await shopify.fetchOrderFinancials(bucket.search, limit, {
-        oldest: bucket.oldest, available,
+      const result = await shopify.fetchOrderFinancials(bucket.search, limit, {
+        oldest: bucket.oldest, available, denied,
       });
+      const orders = result.orders;
       let added = 0;
       for (const order of orders) {
         if (order.test || seen.has(order.name)) continue;
@@ -469,6 +485,8 @@ export async function refundAudit(perBucket = 8): Promise<RefundAudit> {
   return {
     readOnly: true,
     perBucket: limit,
+    /** Fields Shopify refused this token, dropped from the query rather than fatal. */
+    fieldsDenied: [...denied],
     buckets,
     conclusion: conclude(rows),
     editControl,

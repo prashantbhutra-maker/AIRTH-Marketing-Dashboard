@@ -409,54 +409,98 @@ export const FINANCIAL_MONEY_FIELDS = [
  * query rather than a crawl. No customer, email, phone or address field is
  * requested: the question is about money, and an order name is a reference.
  */
+/**
+ * The fields the access token is refused, learned from Shopify's own errors.
+ *
+ * Introspection says what the SCHEMA has; it says nothing about what this
+ * token may READ. `returns` exists on Order in 2025-07 and needs read_returns,
+ * which this app was never granted — so the first run of this diagnostic lost
+ * every bucket to "Access denied for returns field." and returned no evidence
+ * at all. One unauthorised field must cost that field, not the query.
+ */
+const DENIED_FIELD = /Access denied for (\w+) field/i;
+
 export async function fetchOrderFinancials(
   search: string,
   limit: number,
-  options: { oldest?: boolean; available?: Map<string, string> } = {},
-): Promise<OrderFinancials[]> {
+  options: {
+    oldest?: boolean;
+    available?: Map<string, string>;
+    /** Fields already known to be refused, so each bucket need not relearn them. */
+    denied?: Set<string>;
+  } = {},
+): Promise<{ orders: OrderFinancials[]; denied: string[] }> {
   const available = options.available ?? (await introspectOrderFields());
-  const has = (field: string) => available.has(field);
-  const isMoney = (field: string) => available.get(field) === "OBJECT:MoneyBag";
+  const denied = options.denied ?? new Set<string>();
+  const has = (field: string) => available.has(field) && !denied.has(field);
+  const isMoney = (field: string) =>
+    available.get(field) === "OBJECT:MoneyBag" && !denied.has(field);
 
-  const money = FINANCIAL_MONEY_FIELDS.filter(isMoney);
-  const scalars = ["name", "createdAt", "processedAt", "cancelledAt", "test", "edited",
-    "displayFinancialStatus", "currencyCode", "sourceName"].filter(has);
+  const selectionFor = () => {
+    const money = FINANCIAL_MONEY_FIELDS.filter(isMoney);
+    const scalars = ["name", "createdAt", "processedAt", "cancelledAt", "test", "edited",
+      "displayFinancialStatus", "currencyCode", "sourceName"].filter(has);
+    return [
+      ...scalars,
+      ...money.map((field) => `${field} { shopMoney { amount currencyCode } }`),
+      has("transactions")
+        ? "transactions(first: 30) { id kind status amountSet { shopMoney { amount } } }" : "",
+      has("refunds") ? "refunds { id }" : "",
+      has("returns") ? "returns(first: 10) { nodes { status } }" : "",
+      has("channelInformation")
+        ? "channelInformation { channelDefinition { channelName handle } }" : "",
+      has("app") ? "app { name }" : "",
+    ].filter(Boolean).join("\n        ");
+  };
 
-  const selection = [
-    ...scalars,
-    ...money.map((field) => `${field} { shopMoney { amount currencyCode } }`),
-    has("transactions")
-      ? "transactions(first: 30) { id kind status amountSet { shopMoney { amount } } }" : "",
-    has("refunds") ? "refunds { id }" : "",
-    has("returns") ? "returns(first: 10) { nodes { status } }" : "",
-    has("channelInformation")
-      ? "channelInformation { channelDefinition { channelName handle } }" : "",
-    has("app") ? "app { name }" : "",
-  ].filter(Boolean).join("\n        ");
-
-  const body = await graphql<{
+  /*
+   * Drop a refused field and ask again, rather than losing the bucket.
+   *
+   * Bounded by the number of fields that could be refused, and each iteration
+   * strictly shrinks the selection, so it cannot loop: a repeat of the same
+   * field name would already be in `denied` and fall through to the throw.
+   */
+  type FinancialsResponse = {
     errors?: Array<{ message?: string }>;
     data?: { orders?: { nodes?: Array<Record<string, unknown>> } };
-  }>(
-    { search, limit },
-    `query OrderFinancials($search: String!, $limit: Int!) {
-       orders(first: $limit, query: $search, sortKey: CREATED_AT, reverse: ${options.oldest ? "false" : "true"}) {
-         nodes {
-        ${selection}
-         }
-       }
-     }`,
-  );
+  };
+  let body: FinancialsResponse | null = null;
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      body = await graphql<FinancialsResponse>(
+        { search, limit },
+        `query OrderFinancials($search: String!, $limit: Int!) {
+           orders(first: $limit, query: $search, sortKey: CREATED_AT, reverse: ${options.oldest ? "false" : "true"}) {
+             nodes {
+            ${selectionFor()}
+             }
+           }
+         }`,
+      );
+      break;
+    } catch (error) {
+      const match = DENIED_FIELD.exec(error instanceof Error ? error.message : String(error));
+      const field = match?.[1];
+      if (!field || denied.has(field)) throw error;
+      denied.add(field);
+    }
+  }
+  if (!body) throw new Error("Shopify refused every selection this diagnostic could build.");
 
   const nodes = body.data?.orders?.nodes;
   if (!Array.isArray(nodes)) throw new Error("Shopify returned no orders connection.");
+
+  // Recomputed after the loop: `denied` may have grown while retrying, and the
+  // mapper must read exactly the fields the successful query asked for.
+  const money = FINANCIAL_MONEY_FIELDS.filter(isMoney);
 
   const toAmount = (value: unknown): number | null => {
     const amount = (value as MoneyField | null)?.shopMoney?.amount;
     return amount == null ? null : Number(amount);
   };
 
-  return nodes.map((node) => {
+  const mapped = nodes.map((node) => {
     const bag: Record<string, number> = {};
     for (const field of money) {
       const amount = toAmount(node[field]);
@@ -500,6 +544,8 @@ export async function fetchOrderFinancials(
       returns: (returns?.nodes ?? []).map((item) => ({ status: String(item.status ?? "") })),
     };
   });
+
+  return { orders: mapped, denied: [...denied] };
 }
 
 export async function fetchOrders(startDate: string, endDate: string): Promise<NormalisedOrder[]> {

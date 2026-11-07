@@ -488,3 +488,73 @@ test(`[${ZONE}] an unknown-edit order is withheld from the conclusion, not count
   assert.equal(result.verdict, "INSUFFICIENT EVIDENCE");
   assert.equal(result.safeToAct, false);
 });
+
+// ---------------------------------------------------------------------------
+// A field the token cannot read must cost that field, not the whole run
+//
+// The first production run returned nothing: every one of the seven buckets
+// failed with "Access denied for returns field." Introspection had confirmed
+// `returns` exists on Order in API 2025-07 — which is true, and irrelevant:
+// reading it needs the read_returns scope, which this app was never granted.
+// Schema presence and permission are different things.
+// ---------------------------------------------------------------------------
+
+test(`[${ZONE}] the denied-field pattern matches Shopify's actual wording`, () => {
+  // Taken verbatim from the failed production run. If Shopify rewords this,
+  // the retry stops working and the diagnostic goes back to returning nothing,
+  // so the exact string is pinned here rather than paraphrased.
+  const real = "Shopify GraphQL error: Access denied for returns field.";
+  const connector = read("lib/connectors/shopify.ts");
+  const pattern = /const DENIED_FIELD = (\/.*\/[a-z]*);/.exec(connector)?.[1];
+  assert.ok(pattern, "the connector must expose a pattern for this");
+
+  const body = pattern!.slice(1, pattern!.lastIndexOf("/"));
+  const flags = pattern!.slice(pattern!.lastIndexOf("/") + 1);
+  const match = new RegExp(body, flags).exec(real);
+  assert.ok(match, `the pattern does not match ${JSON.stringify(real)}`);
+  assert.equal(match![1], "returns", "and it must capture the field name");
+});
+
+test(`[${ZONE}] the retry drops the field rather than the query`, () => {
+  const connector = read("lib/connectors/shopify.ts");
+  const fn = connector.slice(connector.indexOf("export async function fetchOrderFinancials"));
+
+  // It must add the field to `denied` and go round again, not rethrow.
+  assert.match(fn, /denied\.add\(field\)/, "a refused field must be recorded");
+  assert.match(fn, /if \(!field \|\| denied\.has\(field\)\) throw error;/,
+    "and an unrecognised error, or a repeat, must still throw");
+
+  // Bounded, and each pass strictly shrinks the selection, so it cannot spin.
+  assert.match(fn, /attempt < 8/, "the retry must be bounded");
+  assert.match(fn, /!denied\.has\(field\)/, "the selection must exclude denied fields");
+});
+
+test(`[${ZONE}] the denied set is shared across buckets, not relearned`, () => {
+  // Seven buckets each discovering the same refusal is seven wasted calls.
+  const audit = read("lib/insights/refund-audit.ts");
+  assert.match(audit, /const denied = new Set<string>\(\);/, "one set for the run");
+  assert.match(audit, /oldest: bucket\.oldest, available, denied,/, "passed to every bucket");
+  assert.match(audit, /fieldsDenied: \[\.\.\.denied\]/, "and reported, not hidden");
+});
+
+test(`[${ZONE}] losing \`returns\` does not block the verdict`, () => {
+  // Without read_returns, a partial refund cannot be told apart from one
+  // against a returned item — but the discriminator never needed that. It
+  // needs the two totals, the refund field, transactions and the edit signal.
+  const withoutReturns = analyseOrder(order({
+    money: money(10000, 7500, 2500),
+    transactions: [txn("SALE", 10000), txn("REFUND", 2500)],
+    returns: [],
+  }));
+  assert.equal(withoutReturns.verdict, "CURRENT-IS-NET", "still decidable");
+  assert.equal(withoutReturns.hasReturn, false);
+  assert.match(withoutReturns.corroboration, /supports NET/);
+
+  const result = conclude([withoutReturns]);
+  assert.equal(result.verdict, "CURRENT IS NET OF REFUNDS");
+  assert.equal(result.safeToAct, true, "a missing return list does not make it unsafe");
+
+  // Only the scenario label degrades: it reads as "without return" because
+  // the return list is empty, which is now an unknown rather than a fact.
+  assert.equal(scenarioOf(withoutReturns), "Partial refund WITHOUT return");
+});
