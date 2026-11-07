@@ -18,8 +18,11 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { requireDiagnostic, failure } from "@/lib/api/guard";
+import { requireDiagnostic } from "@/lib/api/guard";
 import { dataAccuracyAudit } from "@/lib/insights/data-accuracy";
+
+/** Names this route in the server log; never returned to the caller. */
+const ROUTE = "data-accuracy-audit";
 
 export const dynamic = "force-dynamic";
 /** Five aggregate queries over three years of daily rows. */
@@ -36,8 +39,24 @@ export async function GET(request: NextRequest) {
       { headers: { "Cache-Control": "private, no-store" } },
     );
   } catch (error) {
-    // failure() keeps the message and drops the stack, so a malformed query
-    // cannot return a trace naming the schema or the connection.
-    return failure(error);
+    /*
+     * Generic to the caller, detailed in the log.
+     *
+     * failure() returns error.message, and a Postgres or Shopify message can
+     * name a column, a table, a query shape or a host — implementation detail
+     * that a diagnostic endpoint has no business handing back. The detail goes
+     * to the Vercel function log, which only the project's own members can
+     * read, and the caller gets a reference and nothing else.
+     */
+    const reference = Math.random().toString(36).slice(2, 10);
+    console.error(`[%s] %s failed:`, reference, ROUTE, error);
+    return NextResponse.json(
+      {
+        ok: false,
+        error: "The diagnostic could not complete. Check the function logs for reference " + reference + ".",
+        reference,
+      },
+      { status: 502, headers: { "Cache-Control": "private, no-store" } },
+    );
   }
 }

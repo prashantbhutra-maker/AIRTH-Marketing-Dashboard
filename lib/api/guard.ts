@@ -63,9 +63,14 @@ export function requireCron(request: NextRequest): NextResponse | null {
  * live financial records from being reachable by anyone merely holding the
  * dashboard password, and from being hit by accident.
  *
- * Fail-closed, like requireCron: with no secret configured it refuses rather
- * than running open. DIAGNOSTIC_SECRET is preferred; CRON_SECRET is accepted
- * so the endpoints need no new variable provisioned to be usable.
+ * Fail-closed, like requireCron: with no DIAGNOSTIC_SECRET configured it
+ * refuses rather than running open. CRON_SECRET is deliberately NOT accepted —
+ * one secret, one purpose, so revoking this one cannot disturb the cron.
+ *
+ * The secret is read from the Authorization header ONLY, never a query
+ * parameter: a URL ends up in browser history, in Vercel's request logs and in
+ * any Referer header the page emits, and a secret that travels in one is a
+ * secret that leaks without anybody doing anything wrong.
  *
  * DELETE THIS FUNCTION with the diagnostic routes.
  */
@@ -73,23 +78,23 @@ export async function requireDiagnostic(request: NextRequest): Promise<NextRespo
   const denied = await requireSession();
   if (denied) return denied;
 
-  const expected = readCredential("DIAGNOSTIC_SECRET") ?? readCredential("CRON_SECRET");
+  const expected = readCredential("DIAGNOSTIC_SECRET");
   if (!expected) {
     return NextResponse.json(
       {
         ok: false,
         error:
-          "No DIAGNOSTIC_SECRET or CRON_SECRET is configured; refusing to expose financial " +
-          "diagnostics behind a session alone.",
+          "No DIAGNOSTIC_SECRET is configured; refusing to expose financial diagnostics " +
+          "behind a session alone.",
       },
       { status: 503 },
     );
   }
 
+  // Header only. A `?key=` fallback existed here and has been removed: it would
+  // have put the secret in browser history and request logs.
   const header = request.headers.get("authorization") ?? "";
-  const provided = header.startsWith("Bearer ")
-    ? header.slice(7)
-    : (request.nextUrl.searchParams.get("key") ?? "");
+  const provided = header.startsWith("Bearer ") ? header.slice(7) : "";
 
   // Length is compared first because timingSafeEqual throws on a mismatch, and
   // the comparison itself is constant-time so a wrong secret leaks nothing

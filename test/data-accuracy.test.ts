@@ -394,6 +394,92 @@ test(`[${ZONE}] a session alone is not enough for either diagnostic`, () => {
   assert.match(guard, /await requireSession\(\)/, "the session is still required as well");
 });
 
+test(`[${ZONE}] the diagnostic secret travels in a header, never a URL`, () => {
+  // A `?key=` fallback existed and was removed. A secret in a URL ends up in
+  // browser history, in Vercel's request logs and in any Referer the page
+  // emits — leaking without anybody doing anything wrong.
+  const guard = code("lib/api/guard.ts");
+  const fn = guard.slice(guard.indexOf("export async function requireDiagnostic"));
+  assert.match(fn, /request\.headers\.get\("authorization"\)/, "it must read the header");
+  assert.ok(
+    !/searchParams/.test(fn),
+    "requireDiagnostic must not read any query parameter",
+  );
+});
+
+test(`[${ZONE}] the diagnostic secret is its own, not the cron's`, () => {
+  // One secret, one purpose: revoking this one must not disturb the cron.
+  const guard = code("lib/api/guard.ts");
+  const fn = guard.slice(guard.indexOf("export async function requireDiagnostic"));
+  assert.match(fn, /readCredential\("DIAGNOSTIC_SECRET"\)/);
+  assert.ok(!/CRON_SECRET/.test(fn), "CRON_SECRET must not be accepted as a fallback");
+});
+
+test(`[${ZONE}] neither route returns a raw database or Shopify error`, () => {
+  // A Postgres or Shopify message can name a column, a table, a query shape or
+  // a host. The caller gets a reference; the detail goes to the function log.
+  for (const path of [
+    "app/api/admin/refund-audit/route.ts",
+    "app/api/admin/data-accuracy-audit/route.ts",
+  ]) {
+    const route = code(path);
+    assert.ok(!/failure\(error\)/.test(route), `${path} must not return the upstream message`);
+    assert.ok(!/error\.message/.test(route), `${path} must not read error.message into a response`);
+    assert.ok(!/error\.stack/.test(route), `${path} must never return a stack`);
+    assert.match(route, /console\.error/, `${path} must log the detail server-side`);
+    assert.match(route, /could not complete/, `${path} must answer generically`);
+    assert.match(route, /status: 502/);
+  }
+});
+
+test(`[${ZONE}] the read-only proof runs against an isolated in-memory database`, () => {
+  // The content-hash test and its canary insert must never have touched
+  // production. Two independent reasons they cannot:
+  //
+  //  1. `new PGlite()` with no argument is an ephemeral in-memory instance —
+  //     no file, no socket, no connection string.
+  //  2. dataAccuracyAudit is called with an explicit client, so the
+  //     `getSql()` default is never evaluated and DATABASE_URL is never read.
+  const self = read("test/data-accuracy.test.ts");
+  assert.match(self, /new PGlite\(\)/, "an in-memory instance, constructed with no target");
+  assert.ok(
+    !/new PGlite\(["'`]/.test(self),
+    "it must not be pointed at a path or a connection string",
+  );
+  // No route to a real database: no environment read, and the only import from
+  // the db layer is a type. Patterns are assembled so this test's own text
+  // cannot satisfy them.
+  // process.env.TZ is read for the test label, as every test here does; what
+  // must be absent is any read of a DATABASE variable.
+  assert.ok(
+    !new RegExp("process" + "\\.env\\.(DATABASE|POSTGRES|PG)").test(self),
+    "no database environment variable is read",
+  );
+  assert.ok(
+    !new RegExp("import \\{ get" + "Sql").test(self),
+    "the real client is never imported",
+  );
+  assert.match(
+    self, /import type \{ SqlClient \} from "\.\.\/lib\/db\/client\.ts";/,
+    "only the type comes from the db layer",
+  );
+  // Every call must pass the fixture client explicitly, so the default
+  // argument is never evaluated and no real client is ever constructed.
+  // Counted as exact strings rather than matched with a regex: the argument
+  // itself contains parentheses, and [^)]* stopped at the inner one.
+  // Assembled from parts so this test's own source does not contain the
+  // strings it counts, which inflated both tallies by one.
+  const CALL = "dataAccuracy" + "Audit(";
+  const WITH_FIXTURE = CALL + "clientFor(db!))";
+  const total = self.split(CALL).length - 1;
+  const withFixture = self.split(WITH_FIXTURE).length - 1;
+  assert.ok(total >= 5, `expected several calls, found ${total}`);
+  assert.equal(
+    withFixture, total,
+    `${total - withFixture} call(s) do not pass the fixture client`,
+  );
+});
+
 test(`[${ZONE}] the audit route is GET-only, uncached and controlled on error`, () => {
   const route = code("app/api/admin/data-accuracy-audit/route.ts");
   assert.match(route, /export async function GET/);
@@ -402,10 +488,10 @@ test(`[${ZONE}] the audit route is GET-only, uncached and controlled on error`, 
   }
   assert.match(route, /"Cache-Control": "private, no-store"/);
   assert.match(route, /force-dynamic/);
-  // failure() returns the message and drops the stack, so a malformed query
-  // cannot answer with a trace naming the schema or the connection.
-  assert.match(route, /return failure\(error\)/);
+  // Error handling is asserted in its own test below; here only that nothing
+  // raw escapes.
   assert.ok(!route.includes("error.stack"), "a stack must never be returned");
+  assert.ok(!route.includes("error.message"), "nor the upstream message");
 });
 
 test(`[${ZONE}] no connection detail or credential can reach the response`, () => {
