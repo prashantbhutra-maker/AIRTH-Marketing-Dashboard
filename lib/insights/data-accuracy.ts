@@ -86,6 +86,16 @@ export type MonthLine = {
   reconciles: boolean;
   /** No row in any table: a month absent from the database entirely. */
   absent: boolean;
+  /**
+   * Counted orders split by partition, per table.
+   *
+   * A month where the same table reports BOTH legacy and channelled orders is
+   * the double-count shape: the _counted views pass `channel = ''` through
+   * unconditionally so pre-channel history keeps reporting, so an order
+   * written to both partitions is counted once from each.
+   */
+  partitions: Record<"ledger" | "pincodeGeography" | "cityGeography" | "traffic",
+    { legacy: number; channelled: number; bothPresent: boolean }>;
 };
 
 export type ChannelSetting = {
@@ -287,7 +297,12 @@ export async function dataAccuracyAudit(
              COALESCE(SUM(orders) FILTER (WHERE counted), 0)::int    AS c_orders,
              COALESCE(SUM(revenue) FILTER (WHERE counted), 0)::float AS c_revenue,
              COALESCE(SUM(orders), 0)::int                           AS r_orders,
-             COALESCE(SUM(revenue), 0)::float                        AS r_revenue
+             COALESCE(SUM(revenue), 0)::float                        AS r_revenue,
+             -- Split the counted total by partition. An order present in BOTH
+             -- is counted twice, because the _counted views pass channel = ''
+             -- unconditionally to protect pre-channel history.
+             COALESCE(SUM(orders) FILTER (WHERE counted AND channel = ''), 0)::int  AS lg_orders,
+             COALESCE(SUM(orders) FILTER (WHERE counted AND channel <> ''), 0)::int AS ch_orders
       FROM commerce_daily_counted
       WHERE source = 'shopify' AND date >= ${HISTORY_START}::date
       GROUP BY 1
@@ -297,7 +312,12 @@ export async function dataAccuracyAudit(
              COALESCE(SUM(orders) FILTER (WHERE counted), 0)::int    AS c_orders,
              COALESCE(SUM(revenue) FILTER (WHERE counted), 0)::float AS c_revenue,
              COALESCE(SUM(orders), 0)::int                           AS r_orders,
-             COALESCE(SUM(revenue), 0)::float                        AS r_revenue
+             COALESCE(SUM(revenue), 0)::float                        AS r_revenue,
+             -- Split the counted total by partition. An order present in BOTH
+             -- is counted twice, because the _counted views pass channel = ''
+             -- unconditionally to protect pre-channel history.
+             COALESCE(SUM(orders) FILTER (WHERE counted AND channel = ''), 0)::int  AS lg_orders,
+             COALESCE(SUM(orders) FILTER (WHERE counted AND channel <> ''), 0)::int AS ch_orders
       FROM order_geo_daily_counted
       WHERE source = 'shopify' AND date >= ${HISTORY_START}::date
       GROUP BY 1
@@ -309,7 +329,12 @@ export async function dataAccuracyAudit(
              COALESCE(SUM(orders) FILTER (WHERE counted), 0)::int    AS c_orders,
              COALESCE(SUM(revenue) FILTER (WHERE counted), 0)::float AS c_revenue,
              COALESCE(SUM(orders), 0)::int                           AS r_orders,
-             COALESCE(SUM(revenue), 0)::float                        AS r_revenue
+             COALESCE(SUM(revenue), 0)::float                        AS r_revenue,
+             -- Split the counted total by partition. An order present in BOTH
+             -- is counted twice, because the _counted views pass channel = ''
+             -- unconditionally to protect pre-channel history.
+             COALESCE(SUM(orders) FILTER (WHERE counted AND channel = ''), 0)::int  AS lg_orders,
+             COALESCE(SUM(orders) FILTER (WHERE counted AND channel <> ''), 0)::int AS ch_orders
       FROM geo_daily_counted
       WHERE date >= ${HISTORY_START}::date
       GROUP BY 1
@@ -321,7 +346,12 @@ export async function dataAccuracyAudit(
              COALESCE(SUM(orders) FILTER (WHERE counted), 0)::int    AS c_orders,
              COALESCE(SUM(revenue) FILTER (WHERE counted), 0)::float AS c_revenue,
              COALESCE(SUM(orders), 0)::int                           AS r_orders,
-             COALESCE(SUM(revenue), 0)::float                        AS r_revenue
+             COALESCE(SUM(revenue), 0)::float                        AS r_revenue,
+             -- Split the counted total by partition. An order present in BOTH
+             -- is counted twice, because the _counted views pass channel = ''
+             -- unconditionally to protect pre-channel history.
+             COALESCE(SUM(orders) FILTER (WHERE counted AND channel = ''), 0)::int  AS lg_orders,
+             COALESCE(SUM(orders) FILTER (WHERE counted AND channel <> ''), 0)::int AS ch_orders
       FROM traffic_daily_counted
       WHERE date >= ${HISTORY_START}::date
       GROUP BY 1
@@ -331,6 +361,10 @@ export async function dataAccuracyAudit(
            COALESCE(p.c_orders, 0) AS p_orders, COALESCE(p.c_revenue, 0) AS p_revenue,
            COALESCE(g.c_orders, 0) AS g_orders, COALESCE(g.c_revenue, 0) AS g_revenue,
            COALESCE(t.c_orders, 0) AS t_orders, COALESCE(t.c_revenue, 0) AS t_revenue,
+           COALESCE(l.lg_orders, 0) AS l_legacy, COALESCE(l.ch_orders, 0) AS l_chan,
+           COALESCE(p.lg_orders, 0) AS p_legacy, COALESCE(p.ch_orders, 0) AS p_chan,
+           COALESCE(g.lg_orders, 0) AS g_legacy, COALESCE(g.ch_orders, 0) AS g_chan,
+           COALESCE(t.lg_orders, 0) AS t_legacy, COALESCE(t.ch_orders, 0) AS t_chan,
            COALESCE(l.r_orders, 0) AS lr_orders, COALESCE(l.r_revenue, 0) AS lr_revenue,
            COALESCE(p.r_orders, 0) AS pr_orders, COALESCE(p.r_revenue, 0) AS pr_revenue,
            COALESCE(g.r_orders, 0) AS gr_orders, COALESCE(g.r_revenue, 0) AS gr_revenue,
@@ -365,9 +399,21 @@ export async function dataAccuracyAudit(
     const agrees = (value: { orders: number; revenue: number }) =>
       value.orders === 0 && Math.abs(value.revenue) <= 1;
 
+    const split = (legacyKey: string, chanKey: string) => {
+      const legacy = n(row[legacyKey]);
+      const channelled = n(row[chanKey]);
+      return { legacy, channelled, bothPresent: legacy > 0 && channelled > 0 };
+    };
+
     return {
       month: String(row.month),
       ledger, pincodeGeography, cityGeography, traffic, gaps,
+      partitions: {
+        ledger: split("l_legacy", "l_chan"),
+        pincodeGeography: split("p_legacy", "p_chan"),
+        cityGeography: split("g_legacy", "g_chan"),
+        traffic: split("t_legacy", "t_chan"),
+      },
       raw: {
         ledger: { orders: n(row.lr_orders), revenue: r2(n(row.lr_revenue)) },
         pincodeGeography: { orders: n(row.pr_orders), revenue: r2(n(row.pr_revenue)) },

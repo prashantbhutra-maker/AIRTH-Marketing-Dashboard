@@ -600,3 +600,40 @@ test(`[${ZONE}] a second Meta account is visible, which is what makes currency l
     await db!.exec(`DELETE FROM platform_daily WHERE account_id = '999'`);
   }
 });
+
+test(`[${ZONE}] the double-count shape is reported per table`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  // The leading hypothesis for the city-geography gap: the same order written
+  // to both the legacy (channel = '') and channelled partitions, counted once
+  // from each because the _counted views pass channel = '' unconditionally.
+  // The audit has to be able to show that, not just the gap it produces.
+  const audit = await dataAccuracyAudit(clientFor(db!));
+
+  // The fixture's February has exactly this shape in the ledger: an
+  // 'online store' row and a legacy row on the same date.
+  const february = audit.months.find((month) => month.month === "2025-02");
+  assert.equal(february!.partitions.ledger.channelled, 5);
+  assert.equal(february!.partitions.ledger.legacy, 3);
+  assert.equal(february!.partitions.ledger.bothPresent, true, "both partitions carry orders");
+
+  // June has channelled rows only, so it is not the double-count shape even
+  // though its tables disagree — which is the distinction that matters.
+  const june = audit.months.find((month) => month.month === "2024-06");
+  assert.equal(june!.partitions.ledger.legacy, 0);
+  assert.equal(june!.partitions.ledger.bothPresent, false);
+
+  // And the split must add up to the counted total, or it is measuring
+  // something other than what the gap is computed from.
+  for (const month of audit.months.filter((m) => !m.absent)) {
+    assert.equal(
+      month.partitions.ledger.legacy + month.partitions.ledger.channelled,
+      month.ledger.orders,
+      `${month.month}: the ledger split must sum to its counted total`,
+    );
+    assert.equal(
+      month.partitions.cityGeography.legacy + month.partitions.cityGeography.channelled,
+      month.cityGeography.orders,
+      `${month.month}: the city split must sum to its counted total`,
+    );
+  }
+});
