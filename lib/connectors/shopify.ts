@@ -420,6 +420,55 @@ export const FINANCIAL_MONEY_FIELDS = [
  */
 const DENIED_FIELD = /Access denied for (\w+) field/i;
 
+/**
+ * Fields the diagnostic can lose and still answer the question.
+ *
+ * An allowlist, not a denylist, and the direction matters: dropping ANY
+ * refused field would let the run proceed without `totalRefundedSet` or
+ * `transactions` and still reach a confident verdict from whatever remained.
+ * Losing one of these costs detail — the "with returned items" label, a
+ * channel name, a display figure — and nothing the verdict rests on.
+ */
+export const DROPPABLE_FIELDS: ReadonlySet<string> = new Set([
+  "returns", "refunds", "channelInformation", "app", "sourceName",
+  "displayFinancialStatus", "currencyCode", "createdAt",
+  "totalRefundedShippingSet", "netPaymentSet", "totalReceivedSet",
+  "totalOutstandingSet", "subtotalPriceSet", "currentSubtotalPriceSet",
+  "totalTaxSet", "currentTotalTaxSet", "totalDiscountsSet",
+  "currentTotalDiscountsSet", "totalShippingPriceSet", "currentShippingPriceSet",
+  "originalTotalAdditionalFeesSet", "currentTotalAdditionalFeesSet",
+  "fullyPaid", "refundable", "unpaid", "presentmentCurrencyCode",
+]);
+
+/**
+ * Fields the verdict actually rests on. Losing one ends the run.
+ *
+ *   totalPriceSet, currentTotalPriceSet, totalRefundedSet  the discriminator
+ *   transactions                                           the cash corroboration
+ *   name, processedAt, cancelledAt                          identity and exclusion
+ *
+ * `edited` and `originalTotalPriceSet` are deliberately absent: losing both
+ * leaves every refunded order INDETERMINATE-EDIT-UNKNOWN, which already
+ * yields INSUFFICIENT EVIDENCE without needing a special case.
+ */
+export const ESSENTIAL_FIELDS: readonly string[] = [
+  "totalPriceSet", "currentTotalPriceSet", "totalRefundedSet",
+  "transactions", "name", "processedAt", "cancelledAt",
+];
+
+/** Thrown when Shopify refuses a field the verdict depends on. */
+export class EssentialFieldDeniedError extends Error {
+  readonly field: string;
+  constructor(field: string) {
+    super(
+      `Shopify denied access to ${field}, which the refund verdict depends on. ` +
+      `Refusing to answer from incomplete financial evidence.`,
+    );
+    this.name = "EssentialFieldDeniedError";
+    this.field = field;
+  }
+}
+
 export async function fetchOrderFinancials(
   search: string,
   limit: number,
@@ -483,6 +532,10 @@ export async function fetchOrderFinancials(
       const match = DENIED_FIELD.exec(error instanceof Error ? error.message : String(error));
       const field = match?.[1];
       if (!field || denied.has(field)) throw error;
+      // Only an explicitly nonessential field may be dropped. Anything the
+      // verdict rests on stops the run instead of quietly shrinking the
+      // evidence the verdict is drawn from.
+      if (!DROPPABLE_FIELDS.has(field)) throw new EssentialFieldDeniedError(field);
       denied.add(field);
     }
   }

@@ -89,10 +89,13 @@ export type MonthLine = {
   /**
    * Counted orders split by partition, per table.
    *
-   * A month where the same table reports BOTH legacy and channelled orders is
-   * the double-count shape: the _counted views pass `channel = ''` through
-   * unconditionally so pre-channel history keeps reporting, so an order
-   * written to both partitions is counted once from each.
+   * `bothPresent` means the table reports orders in both the legacy
+   * (`channel = ''`) and channelled partitions for that month. That is NOT
+   * proof of duplication: a month spanning the migration legitimately holds
+   * distinct orders in each. It is a precondition for the double-count
+   * hypothesis, nothing more — the overlap cannot be resolved into "the same
+   * order twice" without per-order identity, which these daily aggregates do
+   * not carry.
    */
   partitions: Record<"ledger" | "pincodeGeography" | "cityGeography" | "traffic",
     { legacy: number; channelled: number; bothPresent: boolean }>;
@@ -182,6 +185,19 @@ export type DataAccuracyAudit = {
     rebuildNeeded: string;
     detail: string;
   }>;
+  /**
+   * What these numbers establish, and what they merely permit.
+   *
+   * Kept apart on purpose. The gaps are measurements and are not in doubt;
+   * the cause is an inference from aggregates that cannot identify individual
+   * orders, and presenting the two at the same confidence would make a
+   * hypothesis look like a finding.
+   */
+  interpretation: {
+    confirmed: string[];
+    suspected: string[];
+    notEstablished: string[];
+  };
 };
 
 /**
@@ -524,6 +540,33 @@ export async function dataAccuracyAudit(
         firstDate: row.first_date ? String(row.first_date) : null,
         lastDate: row.last_date ? String(row.last_date) : null,
       })),
+    },
+    interpretation: {
+      confirmed: [
+        "The per-month gaps between each table and the ledger, as reported above. These are " +
+        "direct aggregate measurements over the stored rows.",
+        "Which months carry orders in the legacy partition, the channelled partition, or both.",
+        "That the three most recent channelled months reconcile exactly, so the current write " +
+        "path does not reproduce the defect.",
+      ],
+      suspected: [
+        "That part of the city-geography overcount is the same order counted twice — once from " +
+        "a legacy row and once from a channelled row — because the _counted views pass " +
+        "channel = '' through unconditionally. CONSISTENT with the overlap reported here, and " +
+        "not demonstrated by it.",
+        "That geo_daily is the most exposed table because it is written by two syncs and, " +
+        "unlike commerce_daily and order_geo_daily, has no source column to separate them.",
+      ],
+      notEstablished: [
+        "Whether any specific order actually appears in two partitions. These are daily " +
+        "aggregates with no order identity, so overlap cannot be resolved into duplication " +
+        "here; settling it needs a per-order comparison against Shopify.",
+        "Whether the city-geography gap is duplication, a wider channel filter at write time, " +
+        "a different place-name normalisation, or some combination. The aggregate cannot tell " +
+        "these apart.",
+        "The corrected revenue totals, which depend on the refund formula and must not be " +
+        "computed from the current one until that is settled.",
+      ],
     },
     derivedDatasets: derivedRows.map((row) => {
       const dataset = String(row.dataset);

@@ -558,3 +558,52 @@ test(`[${ZONE}] losing \`returns\` does not block the verdict`, () => {
   // the return list is empty, which is now an unknown rather than a fact.
   assert.equal(scenarioOf(withoutReturns), "Partial refund WITHOUT return");
 });
+
+// ---------------------------------------------------------------------------
+// A refused field may cost detail, never the verdict's foundation
+// ---------------------------------------------------------------------------
+
+test(`[${ZONE}] only explicitly nonessential fields can be dropped`, async () => {
+  const { DROPPABLE_FIELDS, ESSENTIAL_FIELDS } = await import("../lib/connectors/shopify.ts");
+
+  // The two sets must not overlap, or an essential field could be dropped by
+  // the very allowlist meant to protect it.
+  for (const field of ESSENTIAL_FIELDS) {
+    assert.ok(!DROPPABLE_FIELDS.has(field), `${field} is both essential and droppable`);
+  }
+  // The fields the discriminator and the cash check actually read.
+  for (const field of [
+    "totalPriceSet", "currentTotalPriceSet", "totalRefundedSet", "transactions",
+  ]) {
+    assert.ok(ESSENTIAL_FIELDS.includes(field), `${field} must be essential`);
+  }
+  // And the one we know is refused in production must be droppable.
+  assert.ok(DROPPABLE_FIELDS.has("returns"), "returns must remain droppable");
+});
+
+test(`[${ZONE}] the retry refuses to drop an essential field`, () => {
+  const connector = read("lib/connectors/shopify.ts");
+  const fn = connector.slice(connector.indexOf("export async function fetchOrderFinancials"));
+  assert.match(
+    fn, /if \(!DROPPABLE_FIELDS\.has\(field\)\) throw new EssentialFieldDeniedError\(field\);/,
+    "an essential refusal must end the run, not shrink the evidence",
+  );
+  // The order matters: the droppable check must precede denied.add, or an
+  // essential field would be recorded and silently omitted.
+  assert.ok(
+    fn.indexOf("DROPPABLE_FIELDS.has(field)") < fn.indexOf("denied.add(field)"),
+    "the guard must come before the field is recorded as dropped",
+  );
+});
+
+test(`[${ZONE}] an essential refusal forces INSUFFICIENT EVIDENCE`, () => {
+  const audit = read("lib/insights/refund-audit.ts");
+  assert.match(audit, /EssentialFieldDeniedError/, "the error must be recognised");
+  assert.match(audit, /essentialDenied\.add\(error\.field\)/, "and recorded");
+  // Overridden rather than merged, and safeToAct forced false.
+  const block = audit.slice(audit.indexOf("const reached = conclude(rows)"));
+  assert.match(block, /verdict: "INSUFFICIENT EVIDENCE"/);
+  assert.match(block, /safeToAct: false/);
+  assert.match(block, /essentialDenied\.size === 0 \? reached :/,
+    "a clean run must pass through unchanged");
+});

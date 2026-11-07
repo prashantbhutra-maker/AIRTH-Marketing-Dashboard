@@ -637,3 +637,35 @@ test(`[${ZONE}] the double-count shape is reported per table`, async (t) => {
     );
   }
 });
+
+test(`[${ZONE}] a suspected cause is never reported as a confirmed one`, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const audit = await dataAccuracyAudit(clientFor(db!));
+  const { confirmed, suspected, notEstablished } = audit.interpretation;
+
+  assert.ok(confirmed.length > 0 && suspected.length > 0 && notEstablished.length > 0);
+
+  // The gaps are measurements. The duplication story is not, and must not
+  // appear among them.
+  const confirmedText = confirmed.join(" ").toLowerCase();
+  assert.ok(
+    !/counted twice|duplicat/.test(confirmedText),
+    "duplication must not be listed as confirmed",
+  );
+  assert.ok(
+    suspected.join(" ").toLowerCase().includes("not demonstrated"),
+    "the suspected cause must say so in its own words",
+  );
+  assert.ok(
+    notEstablished.join(" ").toLowerCase().includes("no order identity"),
+    "and must say why the aggregate cannot settle it",
+  );
+
+  // The fixture is the counter-example that makes this necessary: February has
+  // 5 channelled and 3 legacy orders which are DISTINCT, not duplicates, so
+  // bothPresent is true while nothing is double-counted.
+  const february = audit.months.find((month) => month.month === "2025-02");
+  assert.equal(february!.partitions.ledger.bothPresent, true);
+  assert.equal(february!.ledger.orders, 8, "all eight are real and distinct");
+  assert.equal(february!.gaps.pincode.orders, 0, "and the ledger agrees with pincode geography");
+});

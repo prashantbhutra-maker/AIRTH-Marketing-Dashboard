@@ -393,8 +393,18 @@ export type RefundAudit = {
    * Reported rather than hidden: `returns` needs read_returns, which this app
    * lacks, and its absence means a partial refund cannot be told apart from
    * one against a returned item. The core question does not depend on it.
+   *
+   * Only fields on shopify.DROPPABLE_FIELDS can appear here.
    */
   fieldsDenied: string[];
+  /**
+   * Essential fields Shopify refused.
+   *
+   * Non-empty forces INSUFFICIENT EVIDENCE whatever the rows say. A verdict
+   * drawn from knowably incomplete financial evidence is worse than none,
+   * because it reads exactly like a complete one.
+   */
+  essentialFieldsDenied: string[];
   buckets: Array<{ key: string; fetched: number; added: number; error?: string }>;
   conclusion: Conclusion;
   /** Did edits alone open a gross/current gap? The control for the whole test. */
@@ -424,6 +434,8 @@ export async function refundAudit(perBucket = 8): Promise<RefundAudit> {
    * reports what the schema HAS, not what the token may READ.
    */
   const denied = new Set<string>();
+  /** Fields the verdict rests on that this token cannot read. */
+  const essentialDenied = new Set<string>();
 
   for (const bucket of BUCKETS) {
     try {
@@ -440,6 +452,9 @@ export async function refundAudit(perBucket = 8): Promise<RefundAudit> {
       }
       buckets.push({ key: bucket.key, fetched: orders.length, added });
     } catch (error) {
+      // An essential field being refused is not a per-bucket mishap: no bucket
+      // can produce usable evidence, and it has to reach the verdict.
+      if (error instanceof shopify.EssentialFieldDeniedError) essentialDenied.add(error.field);
       // One failing bucket must not lose the others: a partial sample with the
       // failure named is more useful than a 502 with nothing in it.
       buckets.push({
@@ -482,13 +497,28 @@ export async function refundAudit(perBucket = 8): Promise<RefundAudit> {
     byScenario.get(key)!.push(row);
   }
 
+  /*
+   * Overridden, not annotated. If a field the verdict rests on was refused,
+   * the sample is incomplete in a way the surviving rows cannot reveal.
+   */
+  const reached = conclude(rows);
+  const conclusion: Conclusion = essentialDenied.size === 0 ? reached : {
+    ...reached,
+    verdict: "INSUFFICIENT EVIDENCE",
+    detail:
+      `Shopify refused ${[...essentialDenied].join(", ")}, which the verdict depends on. ` +
+      `No conclusion can be drawn from the remaining fields.`,
+    contradicted: false,
+    safeToAct: false,
+  };
+
   return {
     readOnly: true,
     perBucket: limit,
-    /** Fields Shopify refused this token, dropped from the query rather than fatal. */
     fieldsDenied: [...denied],
+    essentialFieldsDenied: [...essentialDenied],
     buckets,
-    conclusion: conclude(rows),
+    conclusion,
     editControl,
     scenarios: [...byScenario].map(([scenario, orders]) => ({ scenario, orders })),
     totals: {
