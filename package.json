@@ -17,7 +17,8 @@
     "test-connections": "node scripts/test-connections.mjs",
     "ga4-setup": "node scripts/ga4-setup.mjs",
     "test": "node test/run.mjs",
-    "data-coverage": "node scripts/data-coverage.mjs"
+    "data-coverage": "node scripts/data-coverage.mjs",
+    "test:concurrency": "node test/concurrency.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.1.0",
@@ -28,10 +29,12 @@
   "devDependencies": {
     "@electric-sql/pglite": "^0.5.11",
     "@types/node": "22.19.19",
+    "@types/pg": "^8.15.6",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "eslint": "9.39.4",
     "eslint-config-next": "16.2.6",
+    "pg": "^8.23.1",
     "typescript": "5.9.3"
   },
   "type": "module",
