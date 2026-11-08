@@ -15,6 +15,7 @@
 
 import { useCallback, useRef, useState } from "react";
 import { Panel } from "../ui";
+import { Rebuild } from "./rebuild";
 
 type Phase = "idle" | "running" | "done" | "stopped";
 
@@ -197,6 +198,16 @@ export function Maintenance() {
   const running = phase === "running";
 
   return <div className="page-stack">
+    {/*
+      * First, because it is the one to reach for.
+      *
+      * The panel below drives its loop from this browser, which is right for a
+      * month or two and wrong for three years: closing the laptop stops it. The
+      * rebuild queues the work in the database instead, so the server carries
+      * it out whether or not anybody is watching.
+      */}
+    <Rebuild />
+
     <Panel
       title="Re-fetch history"
       subtitle="Pull months the scheduled sync never covered, or refresh months already stored. Safe to repeat."
@@ -238,7 +249,9 @@ export function Maintenance() {
       {log.length > 0 && <div className="backfill-log">{log.map((line, index) => <div key={index}>{line}</div>)}</div>}
 
       <p className="footnote">
-        Runs one month per request, because a request is stopped after 60 seconds. Keep this screen open while it works.
+        Runs one month per request, because a request is stopped after 60 seconds. <strong>Keep this screen open while
+        it works</strong> — the loop is in this browser, so closing it stops the run. For a long rebuild use the panel
+        above, which does not depend on this page being open.
         Stopping is safe and anything already fetched is kept — every write replaces a month rather than adding to it.
         Each run is recorded alongside the scheduled syncs.
       </p>
