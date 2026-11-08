@@ -1,110 +1,256 @@
 /**
- * The claim under REAL concurrency: two Postgres connections, holding locks.
+ * The claim and the write fence under REAL concurrency: two live connections.
  *
- * Separate from `npm test` on purpose, because it needs something the suite
- * does not have. Every other database test runs against PGlite, which is one
- * Postgres session: statements are serialised and two transactions never hold
- * locks at the same time. That is enough to prove the claim is ATOMIC — a
- * SELECT followed by an UPDATE fails those tests — and it cannot reach
- * `FOR UPDATE SKIP LOCKED` at all, because there is never a locked row to skip.
- *
- * So this is the gap, closed with two real connections:
- *
- *   1. Worker A claims a month inside an OPEN transaction, holding the row
- *      lock. Worker B claims and must get the NEXT month, not block and not
- *      come back empty.
- *   2. The same contention against a claim written WITHOUT `SKIP LOCKED` must
- *      block until A commits — which is what the clause is there to prevent,
- *      and what makes its presence a measured property rather than a comment.
- *   3. Two workers racing with no transaction held open must, between them,
- *      claim every month exactly once.
- *   4. The write fence must refuse a stale worker's reporting-row write while
- *      the new owner's data stands.
+ * Separate from `npm test` because it needs something the suite does not have.
+ * Every other database test runs against PGlite, which is one Postgres
+ * session: statements are serialised and two transactions never hold locks at
+ * the same time. That is enough to prove the claim is ATOMIC — a SELECT
+ * followed by an UPDATE fails those tests — and it cannot reach
+ * `FOR UPDATE SKIP LOCKED` at all, because there is never a locked row to
+ * skip. Removing the clause leaves the whole suite passing, and closing that
+ * gap is what this exists for.
  *
  * ---------------------------------------------------------------------------
  * How to run it
  *
- *   TEST_DATABASE_URL=postgres://... npm run test:concurrency
+ *   1. Put the connection string in .env.test.local, which git ignores:
  *
- * The URL must point at a database that may be WIPED. This script creates its
- * own schema, uses it, and drops it on the way out — it never writes to
- * `public` — but a mistake here must not be able to reach real figures, so it
- * refuses to run against anything whose URL looks like the production branch
- * unless TEST_DATABASE_ALLOW_UNSAFE=1 is also set.
+ *        TEST_DATABASE_URL=postgres://...
  *
- * A Neon branch is the intended target: isolated, free, created in one click,
- * and deleted afterwards. Any local Postgres works too.
+ *   2. npm run test:concurrency
+ *
+ * Or export TEST_DATABASE_URL in a shell and run it there. Either way the
+ * string never enters a chat, a commit, or this file.
+ *
+ * ---------------------------------------------------------------------------
+ * What it refuses to do
+ *
+ * This script creates a schema, writes to it, and drops it. Every refusal
+ * below exists because "I pasted the wrong URL" is the only realistic way that
+ * would ever reach real figures:
+ *
+ *   - It NEVER reads DATABASE_URL as a target. The production string is read
+ *     for one purpose only: to refuse a target that resolves to the same place.
+ *   - It refuses a target whose reporting tables hold any rows. A schema-only
+ *     branch and a synthetic database both have none; a branch copied with
+ *     data has thousands, and that is the check that cannot be fooled by a
+ *     hostname.
+ *   - It refuses a transaction-pooled endpoint. PgBouncer in transaction mode
+ *     hands a different backend to each statement, so an open transaction's
+ *     locks would not be held across statements and every result here would be
+ *     meaningless rather than wrong.
+ *   - It works only inside its own schema, with `search_path` set to that
+ *     schema alone, so an unqualified CREATE or INSERT cannot land in `public`.
+ *     It verifies `public` is untouched before it finishes.
+ *   - Every session carries bounded statement, lock and idle-in-transaction
+ *     timeouts, so nothing can hang.
+ *   - Nothing prints the connection string. Messages are scrubbed of anything
+ *     URL-shaped before they reach the console.
  */
 
 import { readFileSync } from "node:fs";
 import pg from "pg";
 
-const url = process.env.TEST_DATABASE_URL;
+// ===========================================================================
+// Nothing here may leak a credential
+// ===========================================================================
+
+/** Removes anything URL-shaped or password-shaped from text bound for the console. */
+const scrub = (text) =>
+  String(text ?? "")
+    .replace(/postgres(?:ql)?:\/\/\S+/gi, "postgres://[redacted]")
+    .replace(/password\s*=\s*\S+/gi, "password=[redacted]")
+    .replace(/:[^:@/\s]+@/g, ":[redacted]@");
+
+const say = (...parts) => console.log(parts.map(scrub).join(" "));
+const complain = (...parts) => console.error(parts.map(scrub).join(" "));
+
+/** Host and database only, for a message that identifies a target without exposing it. */
+function describe(url) {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.split(".");
+    // First label masked: enough to tell two branches apart, not enough to reuse.
+    const masked = host.length > 1 ? [`${host[0].slice(0, 4)}…`, ...host.slice(1)].join(".") : "…";
+    return `${masked}${parsed.pathname}`;
+  } catch {
+    return "(unparseable)";
+  }
+}
+
+// ===========================================================================
+// The target, and every reason to refuse it
+// ===========================================================================
+
+const raw = process.env.TEST_DATABASE_URL;
+const url = typeof raw === "string" ? raw.trim() : "";
+
 if (!url) {
-  console.log(
-    "TEST_DATABASE_URL is not set, so the real-concurrency checks did not run.\n" +
-    "They need two live Postgres connections, which PGlite cannot provide.\n\n" +
-    "  TEST_DATABASE_URL=postgres://... npm run test:concurrency\n",
-  );
+  // console.log rather than say(): this block is a fixed instruction with no
+  // secret in it, and the scrubber would redact the example placeholder.
+  console.log([
+    "",
+    "TEST_DATABASE_URL is not set, so the real-concurrency checks did not run.",
+    "They need two live Postgres connections, which PGlite cannot provide.",
+    "",
+    "  1. Put the connection string in .env.test.local, which git ignores:",
+    "",
+    "       TEST_DATABASE_URL=<the connection string>",
+    "",
+    "  2. npm run test:concurrency",
+    "",
+    "Use a schema-only branch, or a separate database holding synthetic data only,",
+    "and the DIRECT endpoint rather than the pooled one. This script creates a",
+    "schema, writes to it, and drops it, and it refuses any target whose reporting",
+    "tables hold rows.",
+    "",
+  ].join("\n"));
   process.exit(0);
 }
 
 /**
- * Refuses a URL that looks like the live database.
- *
- * This script drops a schema. Nothing about that is safe to point at
- * production by accident, and "I pasted the wrong URL" is the most likely way
- * it would ever happen.
+ * The production string is read for exactly one reason: to refuse a target
+ * that resolves to the same database. It is never used to connect.
  */
-const PRODUCTION_HINTS = [/\bep-[a-z0-9-]+\.[a-z0-9-]+\.aws\.neon\.tech\b/i];
-if (process.env.TEST_DATABASE_ALLOW_UNSAFE !== "1") {
-  const live = process.env.DATABASE_URL;
-  if (live && url.trim() === live.trim()) {
-    console.error("TEST_DATABASE_URL is the same as DATABASE_URL. Refusing: this script drops a schema.");
-    process.exit(1);
-  }
-  for (const hint of PRODUCTION_HINTS) {
-    if (hint.test(url) && !/\btest\b|\bstaging\b|\bbranch\b|\bconcurrency\b/i.test(url)) {
-      console.error(
-        "TEST_DATABASE_URL looks like a Neon production endpoint and does not name a test branch.\n" +
-        "Create a branch and use its URL, or set TEST_DATABASE_ALLOW_UNSAFE=1 if you are certain.",
-      );
-      process.exit(1);
-    }
+const live = typeof process.env.DATABASE_URL === "string" ? process.env.DATABASE_URL.trim() : "";
+
+const refuse = (why, remedy) => {
+  complain(`\nRefusing to run: ${why}\n`);
+  if (remedy) complain(`${remedy}\n`);
+  process.exit(1);
+};
+
+let target;
+try {
+  target = new URL(url);
+} catch {
+  refuse("TEST_DATABASE_URL is not a URL this script can parse.");
+}
+if (!/^postgres(ql)?:$/i.test(target.protocol)) {
+  refuse("TEST_DATABASE_URL is not a postgres:// URL.");
+}
+
+// ---- 1. It must not be production, by identity rather than by appearance.
+if (live) {
+  let production;
+  try { production = new URL(live); } catch { production = null; }
+  const sameHost = production && production.hostname.toLowerCase() === target.hostname.toLowerCase();
+  const samePath = production && production.pathname === target.pathname;
+  if (url === live || (sameHost && samePath)) {
+    refuse(
+      "TEST_DATABASE_URL resolves to the same host and database as DATABASE_URL.",
+      "Create a separate branch or database. This script drops a schema.",
+    );
   }
 }
 
-const SCHEMA = `airth_concurrency_${process.pid}`;
+// ---- 2. A transaction-pooled endpoint cannot hold a lock across statements.
+if (/-pooler\./i.test(target.hostname) || /pgbouncer=true/i.test(target.search)) {
+  refuse(
+    "TEST_DATABASE_URL is a transaction-pooled endpoint.",
+    "PgBouncer in transaction mode gives each statement a different backend, so an open " +
+    "transaction's locks are not held across statements and every result here would be " +
+    "meaningless. Use the direct endpoint — Neon's is the same host without '-pooler'.",
+  );
+}
+
+// ---- 3. Bounded, so nothing can hang.
+const STATEMENT_TIMEOUT_MS = 15_000;
+const LOCK_TIMEOUT_MS = 5_000;
+const IDLE_IN_TRANSACTION_MS = 20_000;
+const CONNECT_TIMEOUT_S = 15;
+
+/** This run's own schema. Everything is created in it and it is dropped at the end. */
+const SCHEMA = `airth_concurrency_${process.pid}_${Date.now().toString(36)}`;
+
 const schemaSql = readFileSync(new URL("../lib/db/schema.sql", import.meta.url), "utf8")
   .split(/;\s*$/m).map((s) => s.trim())
   .filter((s) => s.length > 0 && !s.split("\n").every((l) => l.trim().startsWith("--")));
+
+// ===========================================================================
+// Reporting
+// ===========================================================================
 
 let failures = 0;
 let ran = 0;
 const check = (ok, what, detail = "") => {
   ran += 1;
   if (ok) {
-    console.log(`  ok    ${what}`);
+    say(`  ${String(ran).padStart(2, " ")}. ok    ${what}`);
   } else {
     failures += 1;
-    console.error(`  FAIL  ${what}${detail ? `\n        ${detail}` : ""}`);
+    complain(`  ${String(ran).padStart(2, " ")}. FAIL  ${what}${detail ? `\n          ${detail}` : ""}`);
   }
 };
 
-/** A client already pointed at this run's own schema. */
-async function connect() {
-  const client = new pg.Client({ connectionString: url });
+// ===========================================================================
+// Connections
+// ===========================================================================
+
+/**
+ * A client bounded by timeouts and confined to this run's schema.
+ *
+ * `search_path` is the schema ALONE. Without `public` on it, an unqualified
+ * CREATE TABLE or INSERT cannot land outside this run's own space even if a
+ * statement in schema.sql forgot to qualify something.
+ */
+async function connect({ confined = true } = {}) {
+  const client = new pg.Client({
+    connectionString: url,
+    connectionTimeoutMillis: CONNECT_TIMEOUT_S * 1000,
+    // Explicit, so libpq-style PG* environment variables cannot redirect this.
+    application_name: "airth-concurrency-check",
+  });
   await client.connect();
-  await client.query(`SET search_path TO ${SCHEMA}`);
+  await client.query(`SET statement_timeout = ${STATEMENT_TIMEOUT_MS}`);
+  await client.query(`SET lock_timeout = ${LOCK_TIMEOUT_MS}`);
+  await client.query(`SET idle_in_transaction_session_timeout = ${IDLE_IN_TRANSACTION_MS}`);
+  if (confined) await client.query(`SET search_path TO ${SCHEMA}`);
   return client;
 }
 
 /**
+ * The Neon-shaped client the application's own helpers expect.
+ *
+ * So the restore-point section exercises takeSnapshot and restoreSnapshot
+ * themselves against real Postgres, rather than a copy of their SQL.
+ */
+function adapt(client) {
+  const tagged = async (strings, ...params) => {
+    const text = strings.reduce(
+      (acc, part, index) => acc + part + (index < params.length ? `$${index + 1}` : ""),
+      "",
+    );
+    return (await client.query(text, params)).rows;
+  };
+  return Object.assign(tagged, {
+    query: async (text, params) => (await client.query(text, params ?? [])).rows,
+    transaction: async (build) => {
+      const txn = { query: (text, params) => ({ text, params: params ?? [] }) };
+      const queries = build(txn);
+      await client.query("BEGIN");
+      try {
+        for (const q of queries) await client.query(q.text, q.params);
+        await client.query("COMMIT");
+        return [];
+      } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw error;
+      }
+    },
+  });
+}
+
+// ===========================================================================
+// The statement under test
+// ===========================================================================
+
+/**
  * The claim, as lib/sync/rebuild.ts issues it.
  *
- * Kept in step with the real statement by a check below that reads the source
- * and refuses to run if the two have drifted — a concurrency proof about a
- * query the application no longer sends would be worse than no proof.
+ * Kept in step by a check that reads the source and refuses to run if the two
+ * have drifted. A concurrency proof about a query the application no longer
+ * sends would be worse than no proof at all.
  */
 const CLAIM = `
   WITH next AS (
@@ -132,183 +278,357 @@ const CLAIM = `
 /** The same statement with the clause removed, to show what it is for. */
 const CLAIM_WITHOUT_SKIP_LOCKED = CLAIM.replace("FOR UPDATE SKIP LOCKED", "FOR UPDATE");
 
-const claim = (client, jobId, token) =>
-  client.query(CLAIM, [jobId, 3, 5, token]).then((r) => r.rows[0]?.month ?? null);
+/** The write fence, as lib/sync/rebuild.ts builds it. */
+const FENCE = `
+  WITH owned AS (
+    SELECT 1 FROM rebuild_months
+     WHERE job_id = $1 AND month = $2 AND lease_token = $3 AND lease_until > now()
+     FOR UPDATE)
+  SELECT 1 / (SELECT count(*)::int FROM owned)`;
+
+const claim = (client, token) =>
+  client.query(CLAIM, ["job", 3, 5, token]).then((r) => r.rows[0]?.month ?? null);
+
+// ===========================================================================
+// Run
+// ===========================================================================
 
 async function main() {
-  const setup = new pg.Client({ connectionString: url });
-  await setup.connect();
-  console.log(`\nUsing schema ${SCHEMA} on the configured test database.\n`);
-  await setup.query(`CREATE SCHEMA ${SCHEMA}`);
-  await setup.query(`SET search_path TO ${SCHEMA}`);
-  for (const statement of schemaSql) await setup.query(statement);
+  say(`\nTarget: ${describe(url)}`);
+  say(`Schema: ${SCHEMA}  (created, used, then dropped)\n`);
 
-  // The statement under test must be the one the application sends.
-  const source = readFileSync(new URL("../lib/sync/rebuild.ts", import.meta.url), "utf8");
-  const normalise = (text) => text.replace(/\$\{[^}]*\}/g, "$").replace(/\s+/g, " ").trim();
-  const appClaim = normalise(
-    source.slice(source.indexOf("WITH next AS"), source.indexOf("RETURNING m.month, m.attempts")),
-  );
-  check(
-    normalise(CLAIM).includes(appClaim.slice(0, 220)),
-    "the statement tested here is the statement the application sends",
-    "lib/sync/rebuild.ts has drifted from the copy in this file",
-  );
-
-  const a = await connect();
-  const b = await connect();
+  // An unconfined client, used ONLY for the safety checks and the final
+  // teardown — the one place that needs to look outside this run's schema.
+  const admin = await connect({ confined: false });
 
   try {
-    const seed = async (months) => {
-      await setup.query(`DELETE FROM rebuild_months`);
-      await setup.query(`DELETE FROM rebuild_jobs`);
-      await setup.query(
-        `INSERT INTO rebuild_jobs (id, from_month, to_month) VALUES ('job', $1, $2)`,
-        [months[0], months[months.length - 1]],
+    // ---- 4. The target must hold no real figures.
+    //
+    // The check that cannot be fooled by a hostname. A schema-only branch and a
+    // synthetic database both have no rows in these tables; a branch copied
+    // with data has thousands.
+    const populated = [];
+    for (const table of ["commerce_daily", "order_geo_daily", "geo_daily", "traffic_daily"]) {
+      const exists = await admin.query(
+        `SELECT to_regclass('public.' || $1) IS NOT NULL AS present`, [table],
       );
-      await setup.query(
-        `INSERT INTO rebuild_months (job_id, month) SELECT 'job', unnest($1::text[])`,
-        [months],
-      );
-    };
-
-    // ---------------------------------------------------------------- 1
-    await seed(["2023-11", "2023-12", "2024-01"]);
-    await a.query("BEGIN");
-    const aMonth = await claim(a, "job", "token-a");
-    // A's transaction is still open, so A's row lock is held right now.
-    const bMonth = await claim(b, "job", "token-b");
-    await a.query("COMMIT");
-
-    check(aMonth === "2023-11", "the first worker claims the first month", `got ${aMonth}`);
-    check(
-      bMonth === "2023-12",
-      "a second worker skips the locked row and takes the next month",
-      `got ${bMonth} — null would mean it came back empty, a hang would mean it blocked`,
-    );
-
-    // ---------------------------------------------------------------- 2
-    await seed(["2023-11", "2023-12", "2024-01"]);
-    await a.query("BEGIN");
-    await claim(a, "job", "token-a");
-    let blocked = false;
-    try {
-      await b.query("BEGIN");
-      await b.query("SET LOCAL statement_timeout = '1500ms'");
-      await b.query(CLAIM_WITHOUT_SKIP_LOCKED, ["job", 3, 5, "token-b"]);
-      await b.query("COMMIT");
-    } catch (error) {
-      blocked = error.code === "57014"; // query_canceled, i.e. it waited
-      await b.query("ROLLBACK").catch(() => {});
+      if (!exists.rows[0].present) continue;
+      const count = await admin.query(`SELECT count(*)::int AS n FROM public.${table}`);
+      const n = Number(count.rows[0].n) || 0;
+      if (n > 0) populated.push(`${table}: ${n} row(s)`);
     }
-    await a.query("COMMIT");
-    check(
-      blocked,
-      "without SKIP LOCKED the same claim BLOCKS on the locked row",
-      "it did not block, so this environment is not reproducing lock contention and " +
-      "nothing else in this file can be trusted either",
-    );
+    if (populated.length) {
+      refuse(
+        `the target's reporting tables hold data, so it is not a synthetic or schema-only ` +
+        `database:\n  ${populated.join("\n  ")}`,
+        "Use a schema-only branch, or a database with synthetic data only.",
+      );
+    }
+    say("  Target holds no reporting data. Proceeding.\n");
 
-    // ---------------------------------------------------------------- 3
-    await seed(["2023-11", "2023-12", "2024-01", "2024-02"]);
-    const raced = await Promise.all([
-      claim(a, "job", "race-a"), claim(b, "job", "race-b"),
-      claim(a, "job", "race-a2"), claim(b, "job", "race-b2"),
-    ]);
-    const taken = raced.filter(Boolean);
-    check(taken.length === 4, "four racing claims all get work", `got ${taken.join(", ")}`);
-    check(
-      new Set(taken).size === 4,
-      "and no month is claimed twice",
-      `got ${taken.join(", ")}`,
-    );
-    const fifth = await claim(a, "job", "race-a3");
-    check(fifth === null, "a fifth claim finds nothing left", `got ${fifth}`);
+    await admin.query(`CREATE SCHEMA ${SCHEMA}`);
+    await admin.query(`SET search_path TO ${SCHEMA}`);
+    for (const statement of schemaSql) await admin.query(statement);
 
-    // ---------------------------------------------------------------- 4
-    await seed(["2024-05"]);
-    const ownerToken = "owner";
-    const staleToken = "stale";
-    await a.query(
-      `UPDATE rebuild_months SET status = 'running', lease_token = $1,
-              lease_until = now() + interval '5 minutes' WHERE month = '2024-05'`,
-      [staleToken],
-    );
-    // The stale worker writes while it still owns the month.
-    const fenceSql = `WITH owned AS (
-        SELECT 1 FROM rebuild_months
-         WHERE job_id = $1 AND month = $2 AND lease_token = $3 AND lease_until > now()
-         FOR UPDATE)
-      SELECT 1 / (SELECT count(*)::int FROM owned)`;
-    const write = async (client, token, orders) => {
-      await client.query("BEGIN");
-      try {
-        await client.query(fenceSql, ["job", "2024-05", token]);
-        await client.query(`DELETE FROM commerce_daily WHERE source = 'shopify'`);
-        await client.query(
-          `INSERT INTO commerce_daily (date, source, channel, orders, revenue)
-           VALUES ('2024-05-01', 'shopify', 'online store', $1, $2)`,
-          [orders, orders * 100],
+    const a = await connect();
+    const b = await connect();
+
+    try {
+      const seed = async (months) => {
+        await admin.query(`DELETE FROM rebuild_months`);
+        await admin.query(`DELETE FROM rebuild_jobs`);
+        await admin.query(
+          `INSERT INTO rebuild_jobs (id, from_month, to_month) VALUES ('job', $1, $2)`,
+          [months[0], months[months.length - 1]],
         );
-        await client.query("COMMIT");
-        return true;
-      } catch {
-        await client.query("ROLLBACK").catch(() => {});
-        return false;
+        await admin.query(
+          `INSERT INTO rebuild_months (job_id, month) SELECT 'job', unnest($1::text[])`,
+          [months],
+        );
+      };
+
+      say("Concurrency — twelve checks over two live connections\n");
+
+      // ------------------------------------------------------------- 1
+      const source = readFileSync(new URL("../lib/sync/rebuild.ts", import.meta.url), "utf8");
+      const normalise = (text) => text.replace(/\$\{[^}]*\}/g, "$").replace(/\s+/g, " ").trim();
+      const appClaim = normalise(
+        source.slice(source.indexOf("WITH next AS"), source.indexOf("RETURNING m.month, m.attempts")),
+      );
+      check(
+        normalise(CLAIM).includes(appClaim.slice(0, 220)),
+        "the statement tested here is the statement the application sends",
+        "lib/sync/rebuild.ts has drifted from the copy in this file",
+      );
+
+      // ------------------------------------------------------- 2 and 3
+      // A claims inside an OPEN transaction, so A's row lock is held while B
+      // claims. This is the contention PGlite cannot produce.
+      await seed(["2023-11", "2023-12", "2024-01"]);
+      await a.query("BEGIN");
+      const aMonth = await claim(a, "token-a");
+      const bMonth = await claim(b, "token-b");
+      await a.query("COMMIT");
+
+      check(aMonth === "2023-11", "the first worker claims the first month", `got ${aMonth}`);
+      check(
+        bMonth === "2023-12",
+        "a second worker SKIPS the locked row and takes the next month",
+        `got ${bMonth} — null would mean it came back empty, which is the throughput ` +
+        `failure SKIP LOCKED prevents`,
+      );
+
+      // ------------------------------------------------------------- 4
+      // The same contention without the clause must WAIT. Measured by a short
+      // statement timeout, with lock_timeout disabled for this transaction so
+      // the wait is not cut short by the global bound instead.
+      await seed(["2023-11", "2023-12", "2024-01"]);
+      await a.query("BEGIN");
+      await claim(a, "token-a");
+      let blockedCode = null;
+      try {
+        await b.query("BEGIN");
+        await b.query("SET LOCAL lock_timeout = 0");
+        await b.query("SET LOCAL statement_timeout = 1500");
+        await b.query(CLAIM_WITHOUT_SKIP_LOCKED, ["job", 3, 5, "token-b"]);
+        await b.query("COMMIT");
+      } catch (error) {
+        blockedCode = error.code ?? null;
+        await b.query("ROLLBACK").catch(() => {});
       }
-    };
+      await a.query("COMMIT");
+      check(
+        // 57014 query_canceled (statement timeout) or 55P03 lock_not_available.
+        blockedCode === "57014" || blockedCode === "55P03",
+        "without SKIP LOCKED the same claim BLOCKS on the locked row",
+        blockedCode === null
+          ? "it did not block, so this environment is not reproducing lock contention and " +
+            "nothing else in this section can be trusted"
+          : `it failed with ${blockedCode}, which is not a wait`,
+      );
 
-    check(await write(a, staleToken, 10), "the owner's write is permitted");
+      // --------------------------------------------------------- 5 to 7
+      await seed(["2023-11", "2023-12", "2024-01", "2024-02"]);
+      const raced = await Promise.all([
+        claim(a, "race-a"), claim(b, "race-b"),
+        claim(a, "race-a2"), claim(b, "race-b2"),
+      ]);
+      const taken = raced.filter(Boolean);
+      check(taken.length === 4, "four racing claims all get work", `got ${taken.join(", ") || "none"}`);
+      check(new Set(taken).size === 4, "and no month is claimed twice", `got ${taken.join(", ")}`);
+      const fifth = await claim(a, "race-a3");
+      check(fifth === null, "a fifth claim finds nothing left", `got ${fifth}`);
 
-    // The lease expires and the new owner takes it.
-    await setup.query(
-      `UPDATE rebuild_months SET lease_token = $1, lease_until = now() + interval '5 minutes'
-        WHERE month = '2024-05'`,
-      [ownerToken],
-    );
-    check(await write(b, ownerToken, 42), "the new owner's write is permitted");
-    check(
-      (await write(a, staleToken, 10)) === false,
-      "the stale worker's write is REFUSED, with two real connections",
-    );
-    const left = await setup.query(
-      `SELECT orders FROM commerce_daily WHERE source = 'shopify'`,
-    );
-    check(
-      Number(left.rows[0]?.orders) === 42,
-      "and the data left standing is the new owner's",
-      `found ${left.rows[0]?.orders}`,
-    );
+      // -------------------------------------------------------- 8 to 11
+      // Lease expiry and stale-worker protection of the reporting rows.
+      await seed(["2024-05"]);
+      await admin.query(
+        `UPDATE rebuild_months SET status = 'running', lease_token = 'stale',
+                lease_until = now() + interval '5 minutes' WHERE month = '2024-05'`,
+      );
+      const write = async (client, token, orders) => {
+        await client.query("BEGIN");
+        try {
+          await client.query(FENCE, ["job", "2024-05", token]);
+          await client.query(`DELETE FROM commerce_daily WHERE source = 'shopify'`);
+          await client.query(
+            `INSERT INTO commerce_daily (date, source, channel, orders, revenue)
+             VALUES ('2024-05-01', 'shopify', 'online store', $1, $2)`,
+            [orders, orders * 100],
+          );
+          await client.query("COMMIT");
+          return true;
+        } catch {
+          await client.query("ROLLBACK").catch(() => {});
+          return false;
+        }
+      };
 
-    // ---------------------------------------------------------------- 5
-    // A fenced write holds the claim row, so a competing claim cannot steal
-    // the month out from under a write in progress.
-    await seed(["2024-05", "2024-06"]);
-    await setup.query(
-      `UPDATE rebuild_months SET status = 'running', lease_token = 'holder',
-              lease_until = now() + interval '5 minutes' WHERE month = '2024-05'`,
-    );
-    await a.query("BEGIN");
-    await a.query(fenceSql, ["job", "2024-05", "holder"]);
-    const stolen = await claim(b, "job", "thief");
-    await a.query("COMMIT");
-    check(
-      stolen === "2024-06",
-      "a claim arriving during a fenced write skips that month rather than taking it",
-      `got ${stolen}`,
-    );
+      check(await write(a, "stale", 10), "a worker that owns the month can write");
+
+      // The lease expires and a new worker takes the month.
+      await admin.query(
+        `UPDATE rebuild_months SET lease_token = 'owner', lease_until = now() + interval '5 minutes'
+          WHERE month = '2024-05'`,
+      );
+      check(await write(b, "owner", 42), "the new owner can write after the lease moved");
+      check(
+        (await write(a, "stale", 10)) === false,
+        "the STALE worker's write is refused, with two real connections",
+      );
+      const left = await admin.query(`SELECT orders FROM commerce_daily WHERE source = 'shopify'`);
+      check(
+        Number(left.rows[0]?.orders) === 42,
+        "and the data left standing is the new owner's",
+        `found ${left.rows[0]?.orders}`,
+      );
+
+      // ------------------------------------------------------------ 12
+      // A fenced write holds the claim row, so a competing claim cannot take
+      // the month out from under a write in progress.
+      await seed(["2024-05", "2024-06"]);
+      await admin.query(
+        `UPDATE rebuild_months SET status = 'running', lease_token = 'holder',
+                lease_until = now() + interval '5 minutes' WHERE month = '2024-05'`,
+      );
+      await a.query("BEGIN");
+      await a.query(FENCE, ["job", "2024-05", "holder"]);
+      const stolen = await claim(b, "thief");
+      await a.query("COMMIT");
+      check(
+        stolen === "2024-06",
+        "a claim arriving during a fenced write skips that month rather than taking it",
+        `got ${stolen}`,
+      );
+
+      // =====================================================================
+      // The restore point, against real Postgres
+      // =====================================================================
+      say("\nRestore point — a populated month and an empty one\n");
+
+      const { takeSnapshot, restoreSnapshot, readSnapshot } =
+        await import("../lib/sync/restore-point.ts");
+      const sql = adapt(admin);
+
+      // ---- populated
+      await admin.query(`
+        DELETE FROM commerce_daily; DELETE FROM order_geo_daily;
+        DELETE FROM geo_daily; DELETE FROM traffic_daily;
+      `);
+      await admin.query(`
+        INSERT INTO commerce_daily (date, source, channel, orders, revenue, cancelled, cancelled_revenue) VALUES
+          ('2023-11-05', 'shopify',    '',             120, 480000.50, 3, 12000.00),
+          ('2023-11-18', 'shopify',    'online store',  64, 255000.25, 1,  4000.00),
+          ('2023-11-18', 'shiprocket', '',              12,  48000.00, 0,     0.00),
+          ('2023-12-02', 'shopify',    'online store',  40, 160000.00, 0,     0.00);
+        INSERT INTO order_geo_daily (date, source, state, city, pincode, channel, orders, revenue) VALUES
+          ('2023-11-05', 'shopify', 'Delhi', 'New Delhi', '110001', '',             120, 480000.50),
+          ('2023-11-18', 'shopify', '',      '',          '',       'online store',  64, 255000.25);
+        INSERT INTO geo_daily (date, state, city, channel, sessions, orders, revenue) VALUES
+          ('2023-11-05', 'Delhi', 'New Delhi', '',             4100, 120, 480000.50),
+          ('2023-11-18', 'Delhi', 'Bengaluru', 'online store',    0,  64, 255000.25);
+        INSERT INTO traffic_daily (date, source, medium, campaign, landing_page, channel, sessions, orders, revenue) VALUES
+          ('2023-11-05', 'google', 'cpc', 'brand', '/', '',              2200, 120, 480000.50),
+          ('2023-11-18', '',       '',    '',      '/', 'online store',     0,  64, 255000.25);
+      `);
+      const snapshotOf = async () => ({
+        ledger: (await admin.query(
+          `SELECT date, source, channel, orders, revenue::text FROM commerce_daily ORDER BY 1,2,3`)).rows,
+        pincode: (await admin.query(
+          `SELECT date, source, state, city, pincode, orders, revenue::text FROM order_geo_daily ORDER BY 1,2,3,4,5`)).rows,
+        city: (await admin.query(
+          `SELECT date, state, city, channel, sessions, orders, revenue::text FROM geo_daily ORDER BY 1,2,3,4`)).rows,
+        traffic: (await admin.query(
+          `SELECT date, source, medium, channel, sessions, orders, revenue::text FROM traffic_daily ORDER BY 1,2,3,4`)).rows,
+      });
+      const was = await snapshotOf();
+
+      const populatedPoint = await takeSnapshot({
+        id: "pilot-2023-11", from: "2023-11", to: "2023-11",
+        note: "concurrency run", client: sql,
+      });
+      check(
+        populatedPoint.totalRows === 8,
+        "a populated month is copied: 4 tables, 8 rows in range",
+        `held ${JSON.stringify(populatedPoint.tables)}`,
+      );
+      check(
+        JSON.stringify(await snapshotOf()) === JSON.stringify(was),
+        "and taking the restore point changed no figure",
+      );
+
+      // Wrecked the way a short Shopify response would, then restored.
+      await admin.query(`
+        DELETE FROM commerce_daily  WHERE date BETWEEN '2023-11-01' AND '2023-11-30';
+        DELETE FROM order_geo_daily WHERE date BETWEEN '2023-11-01' AND '2023-11-30';
+        DELETE FROM geo_daily       WHERE date BETWEEN '2023-11-01' AND '2023-11-30';
+        DELETE FROM traffic_daily   WHERE date BETWEEN '2023-11-01' AND '2023-11-30';
+        INSERT INTO commerce_daily (date, source, channel, orders, revenue)
+        VALUES ('2023-11-05', 'shopify', 'online store', 7, 1234.56);
+      `);
+      const wrecked = JSON.stringify(await snapshotOf()) !== JSON.stringify(was);
+      await restoreSnapshot("pilot-2023-11", sql);
+      check(
+        wrecked && JSON.stringify(await snapshotOf()) === JSON.stringify(was),
+        "a wrecked populated month is restored row for row",
+      );
+      const december = (await admin.query(
+        `SELECT orders FROM commerce_daily WHERE date = '2023-12-02'`)).rows[0];
+      check(
+        Number(december?.orders) === 40,
+        "and December, in the same tables, is untouched by a November restore",
+        `found ${december?.orders}`,
+      );
+
+      // ---- empty
+      const emptyTaken = await takeSnapshot({
+        id: "pilot-2024-03", from: "2024-03", to: "2024-03", client: sql,
+      });
+      check(emptyTaken.totalRows === 0, "an empty month is a legitimate restore point");
+      await admin.query(`
+        INSERT INTO commerce_daily (date, source, channel, orders, revenue)
+        VALUES ('2024-03-09', 'shopify', 'online store', 31, 99000.00);
+      `);
+      await restoreSnapshot("pilot-2024-03", sql);
+      const marchLeft = (await admin.query(
+        `SELECT count(*)::int AS n FROM commerce_daily WHERE date BETWEEN '2024-03-01' AND '2024-03-31'`
+      )).rows[0].n;
+      check(
+        Number(marchLeft) === 0,
+        "restoring an empty month CLEARS the range rather than skipping it",
+        `${marchLeft} row(s) left — the pilot starts from months that hold nothing, so undo has ` +
+        `to remove what the rebuild wrote`,
+      );
+      const marked = await readSnapshot("pilot-2024-03", sql);
+      check(Boolean(marked?.restoredAt), "and the restore is recorded on the restore point");
+
+      // =====================================================================
+      // Nothing escaped this run's schema
+      // =====================================================================
+      say("");
+      // Nothing may have been created in `public`, and `public`'s reporting
+      // tables must still hold nothing — the state the pre-flight check
+      // established before this run touched anything.
+      let leakedRows = 0;
+      for (const table of ["commerce_daily", "order_geo_daily", "geo_daily", "traffic_daily"]) {
+        const exists = await admin.query(
+          `SELECT to_regclass('public.' || $1) IS NOT NULL AS present`, [table],
+        );
+        if (!exists.rows[0].present) continue;
+        const count = await admin.query(`SELECT count(*)::int AS n FROM public.${table}`);
+        leakedRows += Number(count.rows[0].n) || 0;
+      }
+      const strayTables = await admin.query(
+        `SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'
+          AND tablename IN ('rebuild_jobs', 'rebuild_months', 'rebuild_snapshots')
+          AND NOT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = $1)`, [SCHEMA],
+      );
+      check(
+        leakedRows === 0 && Number(strayTables.rows[0].n) === 0,
+        "every write stayed inside this run's own schema; public holds no reporting rows",
+        `public reporting rows: ${leakedRows}`,
+      );
+    } finally {
+      await a.end().catch(() => {});
+      await b.end().catch(() => {});
+    }
+  } catch (error) {
+    complain(`\nThe run failed: ${scrub(error?.message ?? error)}`);
+    failures += 1;
   } finally {
-    await a.end().catch(() => {});
-    await b.end().catch(() => {});
-    await setup.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`).catch(() => {});
-    await setup.end().catch(() => {});
+    // Always, including on a throw: a schema left behind is litter in somebody
+    // else's database.
+    await admin.query(`SET search_path TO public`).catch(() => {});
+    await admin.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`).catch(() => {});
+    await admin.end().catch(() => {});
   }
 
-  console.log(`\n${ran - failures} of ${ran} checks passed.\n`);
+  say(`\n${ran - failures} of ${ran} checks passed.`);
+  say(`Schema ${SCHEMA} dropped.\n`);
   process.exit(failures ? 1 : 0);
 }
 
 main().catch((error) => {
-  console.error("\nThe concurrency run itself failed:", error);
+  complain(`\nThe concurrency run itself failed: ${scrub(error?.message ?? error)}`);
   process.exit(1);
 });

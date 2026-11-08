@@ -18,7 +18,7 @@
     "ga4-setup": "node scripts/ga4-setup.mjs",
     "test": "node test/run.mjs",
     "data-coverage": "node scripts/data-coverage.mjs",
-    "test:concurrency": "node test/concurrency.mjs"
+    "test:concurrency": "node --experimental-strip-types --env-file-if-exists=.env.test.local --env-file-if-exists=.env.local --import ./test/register.mjs test/concurrency.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.1.0",

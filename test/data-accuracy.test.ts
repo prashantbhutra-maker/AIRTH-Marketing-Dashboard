@@ -686,3 +686,74 @@ test(`[${ZONE}] a suspected cause is never reported as a confirmed one`, async (
   assert.equal(february!.ledger.orders, 8, "all eight are real and distinct");
   assert.equal(february!.gaps.pincode.orders, 0, "and the ledger agrees with pincode geography");
 });
+
+// ===========================================================================
+// The concurrency harness must not be able to reach production
+// ===========================================================================
+
+test(`[${ZONE}] the concurrency harness never connects with DATABASE_URL`, () => {
+  /*
+   * It creates a schema, writes to it, and drops it. The single thing that
+   * must be impossible is for that to happen in the live database — so the
+   * production string is read for exactly one purpose, to REFUSE a target that
+   * resolves to the same place, and never to connect.
+   *
+   * Asserted structurally because the alternative is noticing it after the
+   * fact. Every client in the file must be constructed from the
+   * TEST_DATABASE_URL value and nothing else.
+   */
+  const harness = readFileSync(new URL("../test/concurrency.mjs", import.meta.url), "utf8");
+
+  const clients = [...harness.matchAll(/new pg\.Client\(\{([\s\S]*?)\}\)/g)];
+  assert.ok(clients.length > 0, "there must be a client for this test to be about");
+  for (const [, options] of clients) {
+    assert.match(options, /connectionString: url/,
+      "every client must be built from the TEST_DATABASE_URL value");
+    assert.ok(!/DATABASE_URL/.test(options), "and never from DATABASE_URL");
+  }
+
+  // DATABASE_URL may appear only where it is compared against, never assigned
+  // to the target. `url` is assigned once, from TEST_DATABASE_URL.
+  const targetAssignments = [...harness.matchAll(/^const url = (.+)$/gm)].map((m) => m[1]);
+  assert.deepEqual(
+    targetAssignments,
+    ['typeof raw === "string" ? raw.trim() : "";'],
+    "the target must come from one place",
+  );
+  assert.match(harness, /const raw = process\.env\.TEST_DATABASE_URL;/);
+
+  // The refusals that make a wrong paste survivable.
+  assert.match(harness, /-pooler\\\./, "a transaction-pooled endpoint must be refused");
+  assert.match(harness, /statement_timeout/, "sessions must be bounded");
+  assert.match(harness, /lock_timeout/);
+  assert.match(harness, /idle_in_transaction_session_timeout/);
+  assert.match(harness, /SET search_path TO \$\{SCHEMA\}/,
+    "work must be confined to its own schema, with public off the path");
+  assert.match(harness, /DROP SCHEMA IF EXISTS \$\{SCHEMA\} CASCADE/, "and cleaned up");
+  assert.match(harness, /the target's reporting tables hold data/,
+    "a target holding real figures must be refused outright");
+});
+
+test(`[${ZONE}] the concurrency harness cannot print a connection string`, () => {
+  // A credential in a terminal is a credential in a scrollback buffer, and
+  // scrollback outlives the run.
+  const harness = readFileSync(new URL("../test/concurrency.mjs", import.meta.url), "utf8");
+  const code = harness
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .split("\n").filter((line) => !line.trim().startsWith("//")).join("\n");
+
+  // Everything that reaches the console goes through the scrubber, with one
+  // exception: a fixed instruction block that contains no secret by
+  // construction and is marked as such.
+  const direct = [...code.matchAll(/console\.(log|error|warn|info)\(/g)];
+  assert.equal(direct.length, 3,
+    "only the scrubber's own two helpers and the fixed help block may call console directly");
+
+  assert.match(code, /replace\(\/postgres\(\?:ql\)\?:\\\/\\\/\\S\+\/gi/,
+    "the scrubber must remove anything URL-shaped");
+  assert.match(code, /password\\s\*=\\s\*\\S\+/, "and anything password-shaped");
+  // The URL itself must never be interpolated into output.
+  assert.ok(!/say\([^)]*\$\{url\}/.test(code), "the target must never be printed");
+  assert.ok(!/console\.\w+\([^)]*\$\{url\}/.test(code));
+  assert.match(code, /function describe\(url\)/, "a masked description is what gets printed instead");
+});
