@@ -544,3 +544,88 @@ export async function reconcile(start: string, end: string): Promise<Reconciliat
     warnings,
   };
 }
+
+export type StoredDimensions = {
+  range: { start: string; end: string };
+  ledger: { orders: number; revenue: number };
+  pincodeGeography: { orders: number; revenue: number };
+  cityGeography: { orders: number; revenue: number };
+  traffic: { orders: number; revenue: number };
+};
+
+/**
+ * The counted totals of all four reporting tables over one window.
+ *
+ * `compareScreens` above compares two of them. This takes all four, because a
+ * month is not rebuilt when `commerce_daily` matches Shopify — the Overview
+ * reads that table, and Geography and Traffic read three others written by the
+ * same sync at their own grains. Twenty-five of twenty-eight stored months
+ * currently disagree across these tables, and the city-level gap is +1,883
+ * orders, so "the ledger matches" has already been shown to be the wrong
+ * question to stop on.
+ *
+ * One query, no Shopify call. Each table's own partitioning is respected and
+ * the differences are not incidental:
+ *
+ *   commerce_daily    date, source, channel      — source = 'shopify'
+ *   order_geo_daily   + state, city, pincode     — source = 'shopify'
+ *   geo_daily         date, state, city, channel — NO source column at all
+ *   traffic_daily     + medium, campaign, page   — `source` is the UTM source
+ *
+ * Filtering geo_daily or traffic_daily by `source = 'shopify'` is the mistake
+ * this comment exists to prevent: geo_daily has no such column, and on
+ * traffic_daily that filter would select only the UTM source literally named
+ * "shopify" and silently report almost nothing.
+ */
+export async function storedDimensions(
+  start: string,
+  end: string,
+  client = getSql(),
+): Promise<StoredDimensions> {
+  const sql = client;
+  if (!sql) throw new Error("No database is configured.");
+
+  const rows = await sql`
+    WITH ledger AS (
+      SELECT COALESCE(SUM(orders), 0)::int AS orders, COALESCE(SUM(revenue), 0)::float AS revenue
+      FROM commerce_daily_counted
+      WHERE source = 'shopify' AND counted AND date BETWEEN ${start}::date AND ${end}::date
+    ), pincode AS (
+      SELECT COALESCE(SUM(orders), 0)::int AS orders, COALESCE(SUM(revenue), 0)::float AS revenue
+      FROM order_geo_daily_counted
+      WHERE source = 'shopify' AND counted AND date BETWEEN ${start}::date AND ${end}::date
+    ), city AS (
+      -- No source filter: this table has no source column. GA4 sessions share
+      -- it at channel = '' and contribute zero orders, so they do not disturb
+      -- an order comparison.
+      SELECT COALESCE(SUM(orders), 0)::int AS orders, COALESCE(SUM(revenue), 0)::float AS revenue
+      FROM geo_daily_counted
+      WHERE counted AND date BETWEEN ${start}::date AND ${end}::date
+    ), traffic AS (
+      -- Also no source filter, for the opposite reason: the source column
+      -- here is the UTM source, so filtering it would select one acquisition
+      -- channel rather than one system.
+      SELECT COALESCE(SUM(orders), 0)::int AS orders, COALESCE(SUM(revenue), 0)::float AS revenue
+      FROM traffic_daily_counted
+      WHERE counted AND date BETWEEN ${start}::date AND ${end}::date
+    )
+    SELECT l.orders AS l_orders, l.revenue AS l_revenue,
+           p.orders AS p_orders, p.revenue AS p_revenue,
+           g.orders AS g_orders, g.revenue AS g_revenue,
+           t.orders AS t_orders, t.revenue AS t_revenue
+    FROM ledger l, pincode p, city g, traffic t
+  `;
+
+  const row = rows[0] ?? {};
+  const pair = (orders: unknown, revenue: unknown) => ({
+    orders: Number(orders) || 0,
+    revenue: round(Number(revenue) || 0),
+  });
+  return {
+    range: { start, end },
+    ledger: pair(row.l_orders, row.l_revenue),
+    pincodeGeography: pair(row.p_orders, row.p_revenue),
+    cityGeography: pair(row.g_orders, row.g_revenue),
+    traffic: pair(row.t_orders, row.t_revenue),
+  };
+}

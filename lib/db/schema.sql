@@ -813,3 +813,105 @@ ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS held_until timestamptz;
 -- no longer owns and let C in beside B. A release that does not prove
 -- ownership can hand the lock to two writers at once.
 ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS held_by text;
+
+-- ---------------------------------------------------------------------------
+-- The historical rebuild's own state, so it does not live in a browser tab
+--
+-- Re-fetching three years of Shopify history is about 36 months of work and a
+-- serverless function is stopped at 60 seconds, so it has to be a queue rather
+-- than a loop. Keeping the queue in the database is what makes it survive a
+-- closed laptop: any worker -- the dashboard, the chained invocation, or the
+-- scheduled cron picking up the pieces -- reads the same cursor and claims the
+-- same way.
+--
+-- Nothing here touches Shopify. The rebuild READS Shopify and writes only to
+-- this database; lib/http/read-only.ts enforces that on the way out.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS rebuild_jobs (
+  id            text        PRIMARY KEY,
+  -- queued -> running -> done, with paused and cancelled as operator choices
+  -- and failed when no month landed at all.
+  --
+  -- Constrained rather than documented: a typo in a status would otherwise
+  -- make a job that no worker will ever pick up and no screen will explain.
+  status        text        NOT NULL DEFAULT 'queued'
+                CHECK (status IN ('queued', 'running', 'paused', 'done', 'failed', 'cancelled')),
+  from_month    text        NOT NULL,
+  to_month      text        NOT NULL,
+  -- What to re-fetch. One row per connector keeps the job honest about scope
+  -- rather than implying it rebuilds everything.
+  connector     text        NOT NULL DEFAULT 'commerce',
+  /*
+   * Whether each month is checked against Shopify after it is written.
+   *
+   * Stored on the job rather than passed per request, because the worker that
+   * finishes the run may not be the one that started it -- it could be a cron
+   * invocation hours later, and a setting held in a browser would be gone.
+   */
+  verify        boolean     NOT NULL DEFAULT true,
+  note          text        NOT NULL DEFAULT '',
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  updated_at    timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS rebuild_months (
+  job_id        text        NOT NULL REFERENCES rebuild_jobs(id) ON DELETE CASCADE,
+  -- 'YYYY-MM'. Text rather than a date because the unit of work is the month.
+  month         text        NOT NULL,
+  /*
+   * pending -> running -> reconciled | written | disagreed | failed
+   *
+   * Four terminal states, because collapsing any two of them loses the thing
+   * an operator needs to know:
+   *
+   *   reconciled  written, and all four tables agree with Shopify
+   *   written     written, and NOT checked -- either the connector has nothing
+   *               to reconcile against, or the check itself did not run
+   *   disagreed   written, and something does not add up
+   *   failed      not written; the attempt did not complete
+   *
+   * `disagreed` is deliberately not `failed`: the write may be perfectly good
+   * and it is the agreement that is in question, which needs a person rather
+   * than another attempt. `written` is deliberately not `reconciled`: a month
+   * whose verification was skipped or errored has not been shown to be right,
+   * and calling it reconciled is the precise false pass this table exists to
+   * prevent.
+   */
+  status        text        NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'running', 'reconciled', 'written', 'disagreed', 'failed')),
+  attempts      integer     NOT NULL DEFAULT 0,
+  rows_written  integer     NOT NULL DEFAULT 0,
+  -- Held by whichever worker claimed the month, and until when. An expired
+  -- lease is how a month interrupted mid-flight becomes claimable again
+  -- without anybody intervening.
+  lease_until   timestamptz,
+  lease_token   text,
+  /*
+   * All four reporting dimensions, separately.
+   *
+   * A month must not count as reconciled because commerce_daily matches
+   * Shopify while its geography or traffic totals still disagree -- that is
+   * exactly how the current historical discrepancy went unnoticed for two
+   * years. Null means not checked.
+   */
+  commerce_ok   boolean,
+  pincode_ok    boolean,
+  city_ok       boolean,
+  traffic_ok    boolean,
+  -- Shopify's own figures for the month, kept so a disagreement can be read
+  -- without re-crawling, and so the rebuild's own history is auditable.
+  shopify_orders  integer,
+  shopify_revenue numeric(14,2),
+  stored_orders   integer,
+  stored_revenue  numeric(14,2),
+  detail        text        NOT NULL DEFAULT '',
+  started_at    timestamptz,
+  finished_at   timestamptz,
+  PRIMARY KEY (job_id, month)
+);
+
+-- The claim query orders by month within a job and filters on status, so this
+-- is the index it wants.
+CREATE INDEX IF NOT EXISTS rebuild_months_claim_idx
+  ON rebuild_months (job_id, status, month);
