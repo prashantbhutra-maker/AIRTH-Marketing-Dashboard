@@ -71,6 +71,19 @@ export function Maintenance() {
   const [log, setLog] = useState<string[]>([]);
   const [done, setDone] = useState(0);
   const [total, setTotal] = useState(0);
+  /**
+   * Check each month against Shopify after writing it.
+   *
+   * A rebuild that only reports rows written says nothing about whether the
+   * month is now right. This re-reads the same month from Shopify and compares
+   * it with what was just stored, so a month that did not land is named while
+   * the operator is still looking — rather than discovered weeks later.
+   *
+   * It doubles the Shopify work for the months it covers, which is the correct
+   * trade for a one-time historical rebuild and the reason it can be turned
+   * off for an ordinary refresh.
+   */
+  const [verify, setVerify] = useState(true);
   const stop = useRef(false);
 
   const append = useCallback((line: string) => setLog((prev) => [line, ...prev].slice(0, 16)), []);
@@ -94,6 +107,8 @@ export function Maintenance() {
     setTotal(windows.length);
 
     let written = 0;
+    let verified = 0;
+    let disagreed = 0;
     for (const window of windows) {
       if (stop.current) {
         append(`Stopped. ${written.toLocaleString("en-IN")} rows written; re-running is safe.`);
@@ -117,6 +132,43 @@ export function Maintenance() {
           // without that on screen, a wrong total is just a number to argue
           // with rather than something anyone can act on.
           for (const warning of (body.warnings ?? []) as string[]) append(`    ${warning}`);
+
+          // Reconciled against Shopify itself, not against another of our own
+          // tables. Only the commerce connector writes orders, so only it has
+          // anything to reconcile.
+          if (verify && connector === "commerce") {
+            try {
+              const check = await fetch(
+                `/api/admin/reconcile?start=${window.start}&end=${window.end}`,
+                { cache: "no-store" },
+              );
+              const r = await check.json();
+              if (!check.ok || !r.ok) {
+                append(`    not verified: ${r.error ?? check.status}`);
+              } else {
+                const shopify = Number(r.fetched?.countedRevenue ?? 0);
+                const stored = Number(r.stored?.revenue ?? 0);
+                const orderGap = Number(r.fetched?.countedOrders ?? 0) - Number(r.stored?.orders ?? 0);
+                const revenueGap = Math.round((shopify - stored) * 100) / 100;
+                // A rupee of tolerance: both sides are numeric(14,2) summed and
+                // cast, which can leave a hair that is not a disagreement.
+                if (orderGap === 0 && Math.abs(revenueGap) <= 1) {
+                  verified += 1;
+                  append(`    reconciles with Shopify: ${r.stored?.orders ?? 0} orders, ₹${stored.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+                } else {
+                  disagreed += 1;
+                  append(
+                    `    DOES NOT RECONCILE: Shopify ${r.fetched?.countedOrders ?? 0} orders / ` +
+                    `₹${shopify.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}, ` +
+                    `stored ${r.stored?.orders ?? 0} / ₹${stored.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ` +
+                    `(${orderGap >= 0 ? "+" : ""}${orderGap} orders, ${revenueGap >= 0 ? "+" : ""}₹${revenueGap.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`,
+                  );
+                }
+              }
+            } catch {
+              append(`    not verified: could not reach the server`);
+            }
+          }
         }
       } catch {
         append(`${window.label} — failed: could not reach the server`);
@@ -129,8 +181,18 @@ export function Maintenance() {
         ? `Finished. ${written.toLocaleString("en-IN")} zones measured over all stored history.`
         : `Finished. ${written.toLocaleString("en-IN")} rows across ${windows.length} months.`,
     );
+    // Said last, so it is the line left on screen. A rebuild that wrote every
+    // month and reconciled none of them is not a finished rebuild.
+    if (verify && connector === "commerce" && verified + disagreed > 0) {
+      append(
+        disagreed === 0
+          ? `All ${verified} month(s) reconcile with Shopify.`
+          : `${disagreed} month(s) DO NOT reconcile with Shopify and ${verified} do. ` +
+            `The failing months are named above; re-running them is safe.`,
+      );
+    }
     setPhase("done");
-  }, [connector, from, to, append]);
+  }, [connector, from, to, append, verify]);
 
   const running = phase === "running";
 
@@ -154,6 +216,15 @@ export function Maintenance() {
           <span>To</span>
           <input type="month" value={to} onChange={(event) => setTo(event.target.value)} disabled={running} />
         </label>
+        {connector === "commerce" && <label className="backfill-verify">
+          <input
+            type="checkbox"
+            checked={verify}
+            onChange={(event) => setVerify(event.target.checked)}
+            disabled={running}
+          />
+          <span>Check each month against Shopify after writing it</span>
+        </label>}
         {running
           ? <button className="ghost-button" onClick={() => { stop.current = true; }}>Stop</button>
           : <button className="ghost-button" onClick={run}>Start</button>}
@@ -171,6 +242,11 @@ export function Maintenance() {
         Stopping is safe and anything already fetched is kept — every write replaces a month rather than adding to it.
         Each run is recorded alongside the scheduled syncs.
       </p>
+      {connector === "commerce" && <p className="footnote">
+        Checking a month re-reads it from Shopify and compares it with what was just stored, so a month that did not
+        land is named while you are still here rather than found weeks later. It roughly doubles the Shopify work,
+        which is worth it for a historical rebuild and not for an ordinary refresh.
+      </p>}
     </Panel>
 
     <Panel title="When to use this" subtitle="Three cases, and nothing else needs it">

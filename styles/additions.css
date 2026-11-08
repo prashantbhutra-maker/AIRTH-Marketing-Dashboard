@@ -418,6 +418,28 @@
   color: #666;
 }
 
+/*
+ * The per-month verification toggle. A checkbox beside a column of labelled
+ * selects, so it lays out along the row rather than stacking its label above
+ * the box, and its text reads as a sentence instead of a field name.
+ */
+.backfill-verify {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 8px !important;
+  padding-bottom: 8px;
+  cursor: pointer;
+}
+
+.backfill-verify span {
+  font-size: 11px;
+  letter-spacing: 0;
+  text-transform: none;
+  color: #444;
+}
+
+.backfill-verify input { cursor: pointer; }
+
 .backfill-controls select,
 .backfill-controls input {
   background: #0d0d0d;
