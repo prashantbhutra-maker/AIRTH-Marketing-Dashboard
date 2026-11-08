@@ -159,6 +159,23 @@ before(async () => {
 // The proof that matters: it writes nothing
 // ===========================================================================
 
+/**
+ * One exported function's source, bounded at the next export.
+ *
+ * These assertions used to slice from a function's name to the END OF THE
+ * FILE, which quietly asserted things about every function below it: adding
+ * `requireSessionOrCron` after `requireDiagnostic` — a function that legitimately
+ * reads CRON_SECRET — failed a test about requireDiagnostic not reading it.
+ * The claim was right and the boundary was wrong, which is the kind of test
+ * that gets deleted under pressure rather than fixed.
+ */
+function functionBody(source: string, name: string): string {
+  const start = source.indexOf(`function ${name}`);
+  assert.ok(start >= 0, `${name} must exist for this test to mean anything`);
+  const after = source.indexOf("\nexport ", start);
+  return after === -1 ? source.slice(start) : source.slice(start, after);
+}
+
 test(`[${ZONE}] the audit leaves every table byte-identical`, async (t) => {
   if (unavailable) return t.skip(unavailable);
   assert.ok(db, "the fixture database must exist");
@@ -399,7 +416,7 @@ test(`[${ZONE}] the diagnostic secret travels in a header, never a URL`, () => {
   // browser history, in Vercel's request logs and in any Referer the page
   // emits — leaking without anybody doing anything wrong.
   const guard = code("lib/api/guard.ts");
-  const fn = guard.slice(guard.indexOf("export async function requireDiagnostic"));
+  const fn = functionBody(guard, "requireDiagnostic");
   assert.match(fn, /request\.headers\.get\("authorization"\)/, "it must read the header");
   assert.ok(
     !/searchParams/.test(fn),
@@ -410,7 +427,7 @@ test(`[${ZONE}] the diagnostic secret travels in a header, never a URL`, () => {
 test(`[${ZONE}] the diagnostic secret is its own, not the cron's`, () => {
   // One secret, one purpose: revoking this one must not disturb the cron.
   const guard = code("lib/api/guard.ts");
-  const fn = guard.slice(guard.indexOf("export async function requireDiagnostic"));
+  const fn = functionBody(guard, "requireDiagnostic");
   assert.match(fn, /readCredential\("DIAGNOSTIC_SECRET"\)/);
   assert.ok(!/CRON_SECRET/.test(fn), "CRON_SECRET must not be accepted as a fallback");
 });

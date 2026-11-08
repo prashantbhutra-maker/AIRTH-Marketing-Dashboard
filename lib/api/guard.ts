@@ -12,14 +12,23 @@ import { timingSafeEqual } from "node:crypto";
 import { isAuthenticated } from "@/lib/auth";
 import { readCredential } from "@/lib/config/credentials";
 
-export const UNAUTHORIZED = NextResponse.json(
-  { ok: false, error: "Unauthorized" },
-  { status: 401 },
-);
+/**
+ * A fresh 401 each time, and that matters.
+ *
+ * This was a module-level constant, which looked like sensible reuse and was a
+ * bug: a Response carries a body stream that can be read once. The first
+ * refused request sent the body; every refused request after it, for the life
+ * of that serverless instance, returned 401 with nothing in it — so a client
+ * got a status and no reason, and the empty body looked like a different
+ * fault. A function costs nothing and cannot do that.
+ */
+export function unauthorized(): NextResponse {
+  return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+}
 
 /** Resolves to null when the caller is a signed-in teammate, or a 401 to return. */
 export async function requireSession(): Promise<NextResponse | null> {
-  return (await isAuthenticated()) ? null : UNAUTHORIZED;
+  return (await isAuthenticated()) ? null : unauthorized();
 }
 
 /**
@@ -43,7 +52,7 @@ export function requireCron(request: NextRequest): NextResponse | null {
 
   const a = Buffer.from(provided);
   const b = Buffer.from(expected);
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return UNAUTHORIZED;
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return unauthorized();
   return null;
 }
 
@@ -101,7 +110,7 @@ export async function requireDiagnostic(request: NextRequest): Promise<NextRespo
   // about how wrong it was.
   const a = Buffer.from(provided);
   const b = Buffer.from(expected);
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return UNAUTHORIZED;
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return unauthorized();
   return null;
 }
 
@@ -109,4 +118,32 @@ export async function requireDiagnostic(request: NextRequest): Promise<NextRespo
 export function failure(error: unknown, status = 502): NextResponse {
   const message = error instanceof Error ? error.message : "Request failed.";
   return NextResponse.json({ ok: false, error: message }, { status });
+}
+
+/**
+ * Authorises either a signed-in teammate or a scheduled/internal invocation.
+ *
+ * The rebuild worker has two legitimate callers and they carry different
+ * credentials: a browser with a session cookie, and the platform — Vercel Cron,
+ * or this application continuing its own run — with the cron bearer. Both are
+ * allowed to turn the queue's handle, which is the whole point of a rebuild
+ * that does not depend on a browser.
+ *
+ * Deliberately NOT used by the sync cron routes. There, accepting a session
+ * would let any logged-in teammate trigger a full platform resync by visiting
+ * a URL. Here the work is already queued and authorised; a caller can only
+ * advance a job somebody with a session created, never start one.
+ */
+export async function requireSessionOrCron(request: NextRequest): Promise<NextResponse | null> {
+  if (await isAuthenticated()) return null;
+
+  const expected = readCredential("CRON_SECRET");
+  if (!expected) return unauthorized();
+
+  const header = request.headers.get("authorization") ?? "";
+  const provided = header.startsWith("Bearer ") ? header.slice(7) : "";
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return unauthorized();
+  return null;
 }
