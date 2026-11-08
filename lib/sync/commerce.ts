@@ -12,6 +12,7 @@ import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
 import { isPaidFrom } from "@/lib/metrics/attribution";
 import { allowedChannelNames, normaliseChannel } from "@/lib/metrics/sales-channel";
+import { netOrderValue, cancelledOrderValue } from "@/lib/metrics/revenue";
 import { salesChannels } from "@/lib/sources/postgres";
 import {
   acquireLease, releaseLease, SHARED_ROW_LEASE, LEASE_MINUTES,
@@ -78,7 +79,7 @@ export function attributionFromOrders(
     // customer who once clicked an ad still carries that UTM, and would have
     // been counted as verified revenue against Meta.
     if (!allowed.includes(normaliseChannel(order.channel))) continue;
-    const net = order.revenue - order.refunded;
+    const net = netOrderValue(order);
     for (const platform of ["meta", "google"] as const) {
       // Campaign is passed for Meta's fallback: incomplete Meta UTMs still
       // count when a real campaign name is present.
@@ -263,7 +264,7 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
     for (const order of offlineOrders) {
       const entry = byChannel.get(order.channel) ?? { orders: 0, revenue: 0 };
       entry.orders += 1;
-      entry.revenue += order.revenue;
+      entry.revenue += netOrderValue(order);
       byChannel.set(order.channel, entry);
     }
     const summary = [...byChannel.entries()]
@@ -290,7 +291,7 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
     for (const order of shopifyOrders) {
       const entry = byChannel.get(order.channel) ?? { orders: 0, revenue: 0 };
       entry.orders += 1;
-      entry.revenue += order.revenue;
+      entry.revenue += netOrderValue(order);
       byChannel.set(order.channel, entry);
     }
     warnings.push(
@@ -435,10 +436,10 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
         // zeroes currentTotalPriceSet on cancellation, so using that would
         // report every cancelled order as worth nothing — which is how this
         // figure came to be Shiprocket's alone.
-        entry.cancelledRevenue += order.originalRevenue;
+        entry.cancelledRevenue += cancelledOrderValue(order);
       } else {
         entry.orders += 1;
-        entry.revenue += order.revenue - order.refunded;
+        entry.revenue += netOrderValue(order);
       }
       byDateChannel.set(rowKey, entry);
     }
@@ -489,8 +490,13 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
   // and its rows carry no channel because it cannot see one.
   const geoSource: Array<{
     date: string; state: string; city: string; channel?: string;
-    revenue: number; refunded?: number; cancelled: boolean;
-  }> = shopifyResult.status === "fulfilled" && shopifyAll.length > 0 ? shopifyAll : shiprocketOrders;
+    grossTotal: number; refunded?: number; cancelled: boolean;
+  }> = shopifyResult.status === "fulfilled" && shopifyAll.length > 0
+    ? shopifyAll
+    // Shiprocket's figure is already the order value and it reports no
+    // refunds, so it enters the one definition as a gross total with nothing
+    // left to deduct.
+    : shiprocketOrders.map((order) => ({ ...order, grossTotal: order.revenue }));
   if (shopifyResult.status === "fulfilled" || shiprocketResult.status === "fulfilled") {
     const byPlace = new Map<string, {
       date: string; state: string; city: string; channel: string; orders: number; revenue: number;
@@ -507,7 +513,7 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
       const entry = byPlace.get(placeKey) ??
         { date: order.date, state, city, channel, orders: 0, revenue: 0 };
       entry.orders += 1;
-      entry.revenue += order.revenue - (order.refunded ?? 0);
+      entry.revenue += netOrderValue(order);
       byPlace.set(placeKey, entry);
     }
 
@@ -550,7 +556,7 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
     source: "shiprocket" | "shopify",
     orders: Array<{
       date: string; state: string; city: string; pincode?: string; channel?: string;
-      revenue: number; refunded?: number; cancelled: boolean; returned?: boolean;
+      grossTotal: number; refunded?: number; cancelled: boolean; returned?: boolean;
     }>,
   ) => {
     const byOrderPlace = new Map<string, {
@@ -574,7 +580,7 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
 
       if (order.cancelled) {
         entry.cancelled += 1;
-        entry.cancelledRevenue += order.revenue;
+        entry.cancelledRevenue += cancelledOrderValue(order);
       } else {
         entry.orders += 1;
         // Net of refunds, matching the ledger.
@@ -585,11 +591,11 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
         // and set a repair running on every view of a range containing a
         // refund. The repair was working correctly; the two numbers simply
         // meant different things.
-        entry.revenue += order.revenue - (order.refunded ?? 0);
+        entry.revenue += netOrderValue(order);
       }
       if (order.returned) {
         entry.returned += 1;
-        entry.returnedRevenue += order.revenue;
+        entry.returnedRevenue += order.grossTotal;
       }
       byOrderPlace.set(placeKey, entry);
     }
@@ -651,7 +657,12 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
   if (shiprocketResult.status === "fulfilled") {
     // The clear now happens inside replaceRange, in the same transaction as
     // the write, so there is no window where this range is empty.
-    rowsWritten += await writeOrderGeography("shiprocket", shiprocketOrders);
+    rowsWritten += await writeOrderGeography(
+      "shiprocket",
+      // Same adaptation as the city table above: Shiprocket's figure is
+      // already the order value, with no refunds of its own to deduct.
+      shiprocketOrders.map((order) => ({ ...order, grossTotal: order.revenue })),
+    );
   }
   if (shopifyResult.status === "fulfilled") {
     // All of them, tagged. The exclusion is now the reader's to apply.
@@ -684,7 +695,7 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
           revenue: 0,
         };
       entry.orders += 1;
-      entry.revenue += order.revenue - order.refunded;
+      entry.revenue += netOrderValue(order);
       byUtm.set(utmKey, entry);
     }
 

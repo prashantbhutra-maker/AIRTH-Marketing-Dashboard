@@ -33,6 +33,7 @@
 import { getSql } from "@/lib/db/client";
 import * as shopify from "@/lib/connectors/shopify";
 import { normaliseChannel, allowedChannelNames } from "@/lib/metrics/sales-channel";
+import { netOrderValue } from "@/lib/metrics/revenue";
 
 export type ChannelLine = {
   channel: string;
@@ -437,7 +438,7 @@ export async function reconcile(start: string, end: string): Promise<Reconciliat
     if (order.cancelled) line.shopifyCancelled += 1;
     else {
       line.shopifyOrders += 1;
-      line.shopifyRevenue += order.revenue - order.refunded;
+      line.shopifyRevenue += netOrderValue(order);
     }
     line.shopifyRefunded += order.refunded;
     channels.set(channel, line);
@@ -476,7 +477,7 @@ export async function reconcile(start: string, end: string): Promise<Reconciliat
   const dates = [...new Set([...inRange.map((o) => o.date), ...storedByDate.keys()])].sort();
   const byDate: DateLine[] = dates.map((date) => {
     const mine = inRange.filter((o) => o.date === date && counts(o) && !o.cancelled);
-    const shopifyRevenue = round(mine.reduce((sum, o) => sum + o.revenue - o.refunded, 0));
+    const shopifyRevenue = round(mine.reduce((sum, o) => sum + netOrderValue(o), 0));
     const row = storedByDate.get(date);
     const storedOrders = Number(row?.orders) || 0;
     const storedRevenue = round(Number(row?.revenue) || 0);
@@ -504,8 +505,8 @@ export async function reconcile(start: string, end: string): Promise<Reconciliat
 
   const legacyDates = byDate.filter((line) => line.legacy);
   const countedOrders = inRange.filter((o) => counts(o) && !o.cancelled);
-  const fetchedRevenue = round(inRange.reduce((s, o) => s + (o.cancelled ? 0 : o.revenue - o.refunded), 0));
-  const countedRevenue = round(countedOrders.reduce((s, o) => s + o.revenue - o.refunded, 0));
+  const fetchedRevenue = round(inRange.reduce((s, o) => s + (o.cancelled ? 0 : netOrderValue(o)), 0));
+  const countedRevenue = round(countedOrders.reduce((s, o) => s + netOrderValue(o), 0));
   const storedTotals = storedRows.reduce<{ orders: number; revenue: number; cancelled: number }>(
     (acc, row) => ({
       orders: acc.orders + (Number(row.orders) || 0),

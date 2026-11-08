@@ -27,6 +27,7 @@ type ShopifyOrder = {
   createdAt: string;
   cancelledAt: string | null;
   test: boolean;
+  edited?: boolean | null;
   displayFinancialStatus: string | null;
   sourceName?: string | null;
   app?: { name?: string | null } | null;
@@ -246,14 +247,28 @@ export type NormalisedOrder = {
   offline: boolean;
   /** The channel as Shopify reported it, so an exclusion can be explained. */
   channel: string;
-  revenue: number;
+  /**
+   * Shopify `currentTotalPriceSet`: the total AFTER returns.
+   *
+   * NOT revenue, despite what this field used to be called. It is reduced by
+   * returns and zeroed by some cancellations, and nine places subtracted
+   * refunds from it and called the result revenue — which produced negative
+   * values. Use netOrderValue() in lib/metrics/revenue.ts. Kept because the
+   * reconciliation reports it alongside the gross total as evidence.
+   */
+  currentTotal: number;
   /**
    * The total as placed, before cancellation zeroed it.
    *
    * Carried separately so a cancelled order can report what was lost. Using
    * `revenue` for that would report every cancellation as worth nothing.
    */
-  originalRevenue: number;
+  /**
+   * Shopify `totalPriceSet`: the total BEFORE returns, after any edit.
+   *
+   * The basis of every revenue figure. See lib/metrics/revenue.ts.
+   */
+  grossTotal: number;
   cancelled: boolean;
   refunded: number;
   country: string;
@@ -685,8 +700,12 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
         name: String(order.name ?? ""),
         offline: !channel.included,
         channel: channel.label,
-        revenue: amount(order.currentTotalPriceSet),
-        originalRevenue: amount(order.totalPriceSet) || amount(order.currentTotalPriceSet),
+        currentTotal: amount(order.currentTotalPriceSet),
+        grossTotal: amount(order.totalPriceSet) || amount(order.currentTotalPriceSet),
+        // Whether the order was edited. Carried so the one revenue shape this
+        // definition is not known to handle can be counted rather than
+        // assumed absent; see revenueAnomaly().
+        edited: order.edited === true,
         cancelled: Boolean(order.cancelledAt),
         refunded: amount(order.totalRefundedSet),
         country: order.shippingAddress?.country ?? "",
