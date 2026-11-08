@@ -836,6 +836,7 @@ CREATE TABLE IF NOT EXISTS rebuild_jobs (
   -- Constrained rather than documented: a typo in a status would otherwise
   -- make a job that no worker will ever pick up and no screen will explain.
   status        text        NOT NULL DEFAULT 'queued'
+                CONSTRAINT rebuild_jobs_status_check
                 CHECK (status IN ('queued', 'running', 'paused', 'done', 'failed', 'cancelled')),
   from_month    text        NOT NULL,
   to_month      text        NOT NULL,
@@ -879,6 +880,7 @@ CREATE TABLE IF NOT EXISTS rebuild_months (
    * prevent.
    */
   status        text        NOT NULL DEFAULT 'pending'
+                CONSTRAINT rebuild_months_status_check
                 CHECK (status IN ('pending', 'running', 'reconciled', 'written', 'disagreed', 'failed')),
   attempts      integer     NOT NULL DEFAULT 0,
   rows_written  integer     NOT NULL DEFAULT 0,
@@ -911,7 +913,29 @@ CREATE TABLE IF NOT EXISTS rebuild_months (
   PRIMARY KEY (job_id, month)
 );
 
--- The claim query orders by month within a job and filters on status, so this
--- is the index it wants.
+-- The claim query orders by month within a job and filters on status and
+-- availability, so this is the index it wants.
 CREATE INDEX IF NOT EXISTS rebuild_months_claim_idx
   ON rebuild_months (job_id, status, month);
+
+-- ---------------------------------------------------------------------------
+-- The status constraints, asserted rather than assumed
+--
+-- CREATE TABLE IF NOT EXISTS has a trap in it: if either table already exists
+-- -- from an earlier run of this schema, before these CHECKs were written --
+-- the CREATE is skipped in full and the constraint is silently absent. The
+-- same trap closes on any future change to the allowed statuses: edit the
+-- CREATE TABLE above and nothing happens, because the table exists.
+--
+-- Dropped and re-added by name, which is idempotent and cannot skip. An
+-- invalid status would otherwise produce a month no worker claims and no
+-- screen explains, which is the kind of fault that gets diagnosed by reading
+-- rows by hand.
+-- ---------------------------------------------------------------------------
+ALTER TABLE rebuild_jobs DROP CONSTRAINT IF EXISTS rebuild_jobs_status_check;
+ALTER TABLE rebuild_jobs ADD CONSTRAINT rebuild_jobs_status_check
+  CHECK (status IN ('queued', 'running', 'paused', 'done', 'failed', 'cancelled'));
+
+ALTER TABLE rebuild_months DROP CONSTRAINT IF EXISTS rebuild_months_status_check;
+ALTER TABLE rebuild_months ADD CONSTRAINT rebuild_months_status_check
+  CHECK (status IN ('pending', 'running', 'reconciled', 'written', 'disagreed', 'failed'));
