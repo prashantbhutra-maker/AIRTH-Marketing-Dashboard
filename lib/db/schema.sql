@@ -907,11 +907,31 @@ CREATE TABLE IF NOT EXISTS rebuild_months (
   shopify_revenue numeric(14,2),
   stored_orders   integer,
   stored_revenue  numeric(14,2),
+  /*
+   * How much of the month Shopify could not place or attribute.
+   *
+   * An order with no shipping address still counts: it is written to the
+   * ('', '') city bucket rather than dropped, which is why the geography
+   * tables can be compared to the ledger by equality at all. One with no UTM
+   * is written to the ('', '') source bucket for the same reason.
+   *
+   * Recorded because "bucketed" and "handled" are not the same thing. A month
+   * where four hundred orders have no city reconciles perfectly and is still
+   * a month whose geography screen is mostly one unnamed row, and nobody
+   * should have to go and find that out. These do NOT fail a month: missing
+   * address data is Shopify's, not a fault in the rebuild.
+   */
+  unplaced_orders     integer,
+  unattributed_orders integer,
   detail        text        NOT NULL DEFAULT '',
   started_at    timestamptz,
   finished_at   timestamptz,
   PRIMARY KEY (job_id, month)
 );
+
+-- Added after the table, for a database that already has the earlier version.
+ALTER TABLE rebuild_months ADD COLUMN IF NOT EXISTS unplaced_orders integer;
+ALTER TABLE rebuild_months ADD COLUMN IF NOT EXISTS unattributed_orders integer;
 
 -- The claim query orders by month within a job and filters on status and
 -- availability, so this is the index it wants.

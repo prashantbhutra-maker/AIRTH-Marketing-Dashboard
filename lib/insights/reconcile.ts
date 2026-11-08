@@ -551,6 +551,22 @@ export type StoredDimensions = {
   pincodeGeography: { orders: number; revenue: number };
   cityGeography: { orders: number; revenue: number };
   traffic: { orders: number; revenue: number };
+  /**
+   * Counted orders Shopify gave no city for, and none it gave no UTM for.
+   *
+   * These are NOT a disagreement. An order with no shipping address is written
+   * to the ('', '') city bucket rather than dropped — which is precisely why
+   * the geography tables can be compared to the ledger by equality — and the
+   * same holds for attribution. If such orders were dropped instead, every
+   * month containing one would disagree forever and the check would be
+   * measuring the address data rather than the rebuild.
+   *
+   * Reported because a month can reconcile to the paise and still have most
+   * of its geography in one unnamed row, and that is worth seeing without
+   * going to look for it.
+   */
+  unplaced: { orders: number; revenue: number };
+  unattributed: { orders: number; revenue: number };
 };
 
 /**
@@ -608,12 +624,27 @@ export async function storedDimensions(
       SELECT COALESCE(SUM(orders), 0)::int AS orders, COALESCE(SUM(revenue), 0)::float AS revenue
       FROM traffic_daily_counted
       WHERE counted AND date BETWEEN ${start}::date AND ${end}::date
+    ), unplaced AS (
+      -- The ('', '') bucket: an order Shopify gave no shipping city for. Read
+      -- from the city table, which is the one a person looks at.
+      SELECT COALESCE(SUM(orders), 0)::int AS orders, COALESCE(SUM(revenue), 0)::float AS revenue
+      FROM geo_daily_counted
+      WHERE counted AND date BETWEEN ${start}::date AND ${end}::date AND city = ''
+    ), unattributed AS (
+      -- No UTM source and no medium. Both, because a medium with no source is
+      -- still something, and calling it unattributed would overstate the gap.
+      SELECT COALESCE(SUM(orders), 0)::int AS orders, COALESCE(SUM(revenue), 0)::float AS revenue
+      FROM traffic_daily_counted
+      WHERE counted AND date BETWEEN ${start}::date AND ${end}::date
+        AND source = '' AND medium = ''
     )
     SELECT l.orders AS l_orders, l.revenue AS l_revenue,
            p.orders AS p_orders, p.revenue AS p_revenue,
            g.orders AS g_orders, g.revenue AS g_revenue,
-           t.orders AS t_orders, t.revenue AS t_revenue
-    FROM ledger l, pincode p, city g, traffic t
+           t.orders AS t_orders, t.revenue AS t_revenue,
+           u.orders AS u_orders, u.revenue AS u_revenue,
+           n.orders AS n_orders, n.revenue AS n_revenue
+    FROM ledger l, pincode p, city g, traffic t, unplaced u, unattributed n
   `;
 
   const row = rows[0] ?? {};
@@ -627,5 +658,7 @@ export async function storedDimensions(
     pincodeGeography: pair(row.p_orders, row.p_revenue),
     cityGeography: pair(row.g_orders, row.g_revenue),
     traffic: pair(row.t_orders, row.t_revenue),
+    unplaced: pair(row.u_orders, row.u_revenue),
+    unattributed: pair(row.n_orders, row.n_revenue),
   };
 }
