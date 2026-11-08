@@ -194,30 +194,86 @@ async function main() {
 
   // ---------------------------------------------------------------- 2
   say("\n2. Official sales and revenue — actual figures");
+  /*
+   * The window has to be sliced, not just requested.
+   *
+   * `/api/metrics/daily?days=7` returns EIGHT rows: the route asks for
+   * `date >= CURRENT_DATE - 7`, which includes both ends. The dashboard is not
+   * wrong about this — dashboard-client.tsx slices the payload with
+   * rowsInRange(resolved.start, resolved.end), and resolveRange uses the
+   * inclusive `-(days - 1)` — so a 7D card sums exactly seven days and the
+   * extra row is over-fetch the client discards.
+   *
+   * This script was summing the whole payload, so its "7 days" figure was
+   * eight days wide, "30 days" was 31 and "365 days" was 366. The totals were
+   * real; the labels were not. Slicing the same way the dashboard does makes
+   * the figures here the figures on screen.
+   */
+  const sliceInclusive = (daily, days) => {
+    if (days >= 3650) return daily;
+    const last = daily.length ? daily[daily.length - 1].date : null;
+    if (!last) return daily;
+    const from = new Date(Date.parse(`${last}T00:00:00Z`) - (days - 1) * 86_400_000)
+      .toISOString().slice(0, 10);
+    return daily.filter((d) => d.date >= from);
+  };
+  const sum = (daily) => daily.reduce((acc, d) => ({
+    orders: acc.orders + (Number(d.orders) || 0),
+    revenue: acc.revenue + (Number(d.revenue) || 0),
+    cancelled: acc.cancelled + (Number(d.cancelled) || 0),
+    sessions: acc.sessions + (Number(d.sessions) || 0),
+  }), { orders: 0, revenue: 0, cancelled: 0, sessions: 0 });
+
   const windows = [
     ["7 days", 7], ["30 days", 30], ["90 days", 90], ["365 days", 365], ["All Time", 3650],
   ];
   say("\n   " + "window".padEnd(10) + "days".padStart(6) + "orders".padStart(10) +
     "revenue".padStart(20) + "cancelled".padStart(11) + "sessions".padStart(11));
   let allTime = null;
+  let fullHistory = null;
   for (const [label, days] of windows) {
     const res = await get(`/api/metrics/daily?days=${days}`);
     if (!res.ok || !Array.isArray(res.body?.daily)) {
       check(false, `the ${label} figures could be read`, `status ${res.status}`);
       continue;
     }
-    const t = res.body.daily.reduce((acc, d) => ({
-      orders: acc.orders + (Number(d.orders) || 0),
-      revenue: acc.revenue + (Number(d.revenue) || 0),
-      cancelled: acc.cancelled + (Number(d.cancelled) || 0),
-      sessions: acc.sessions + (Number(d.sessions) || 0),
-    }), { orders: 0, revenue: 0, cancelled: 0, sessions: 0 });
-    say("   " + label.padEnd(10) + String(res.body.daily.length).padStart(6) +
+    const rows = sliceInclusive(res.body.daily, days);
+    const t = sum(rows);
+    say("   " + label.padEnd(10) + String(rows.length).padStart(6) +
       int(t.orders).padStart(10) + rupees(t.revenue).padStart(20) +
       int(t.cancelled).padStart(11) + int(t.sessions).padStart(11));
+    check(days >= 3650 || rows.length === days,
+      `${label} covers exactly ${days} day(s)`, `covered ${rows.length}`);
     if (days === 3650) {
-      allTime = { ...t, days: res.body.daily.length, storedRange: res.body.storedRange };
+      allTime = { ...t, days: rows.length, storedRange: res.body.storedRange };
+      fullHistory = res.body.daily;
     }
+  }
+
+  /*
+   * The frozen window: everything the scheduled sync will never rewrite.
+   *
+   * Commerce refetches a 14-day trailing window, because cancellations and
+   * RTOs settle for weeks. So figures inside that window move legitimately and
+   * figures outside it move only if something wrote history — a backfill, or a
+   * rebuild. Nothing else can.
+   *
+   * That makes the total up to today minus 15 an INVARIANT rather than a
+   * figure, and the right thing to compare between two verification runs.
+   * "All Time grew by 22 orders" is expected on a live store; "the frozen
+   * window grew by 22 orders" would be a historical write nobody authorised.
+   */
+  if (fullHistory) {
+    const last = fullHistory[fullHistory.length - 1]?.date;
+    const cutoff = new Date(Date.parse(`${last}T00:00:00Z`) - 15 * 86_400_000)
+      .toISOString().slice(0, 10);
+    const frozen = fullHistory.filter((d) => d.date <= cutoff);
+    const t = sum(frozen);
+    say(`\n   Frozen window — every day up to ${cutoff}, which the 14-day refetch never touches:`);
+    say(`     ${frozen.length} days, ${int(t.orders)} orders, ${rupees(t.revenue)}`);
+    say(`     >>> FROZEN: ${int(t.orders)} orders, ${rupees(t.revenue)} <<<`);
+    say(`     This figure must be IDENTICAL between runs. If it moves, something wrote history.`);
+    check(frozen.length > 0, "the frozen window contains days to compare");
   }
   say("");
   check(allTime !== null, "the All Time figures could be read");

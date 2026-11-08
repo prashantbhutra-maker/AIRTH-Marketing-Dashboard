@@ -367,7 +367,16 @@ if (!/^https?:$/.test(origin.protocol)) {
  * actually costs. The cache-buster keeps a CDN or the platform's own cache
  * from answering instead of the database.
  */
-async function timed(path) {
+/** The last `days` calendar days of a payload, both ends inclusive. */
+function inclusive(daily, days) {
+  if (!days || days >= 3650 || daily.length === 0) return daily;
+  const last = daily[daily.length - 1].date;
+  const from = new Date(Date.parse(`${last}T00:00:00Z`) - (days - 1) * 86_400_000)
+    .toISOString().slice(0, 10);
+  return daily.filter((d) => d.date >= from);
+}
+
+async function timed(path, days) {
   const url = new URL(path, origin);
   url.searchParams.set("_bench", String(Date.now()));
   const began = performance.now();
@@ -387,6 +396,7 @@ async function timed(path) {
   }
   let body = null;
   try { body = JSON.parse(text); } catch { /* not JSON; size still counts */ }
+  if (body) body.__days = days ?? null;
   return {
     ok: true,
     ms,
@@ -410,7 +420,12 @@ async function timed(path) {
      * Summing them here makes every run a financial baseline too, which is
      * what the pilot comparison actually needs.
      */
-    totals: Array.isArray(body?.daily) ? body.daily.reduce((acc, day) => ({
+    // Sliced to the inclusive window before summing, because the route returns
+    // one row MORE than it is asked for: `days=7` means `date >= today - 7`,
+    // which is eight days. The dashboard slices the same way
+    // (dashboard-client.tsx -> rowsInRange with resolveRange's `-(days - 1)`),
+    // so this matches what a reader sees rather than what the wire carried.
+    totals: Array.isArray(body?.daily) ? inclusive(body.daily, body.__days).reduce((acc, day) => ({
       orders: acc.orders + (Number(day.orders) || 0),
       revenue: Math.round((acc.revenue + (Number(day.revenue) || 0)) * 100) / 100,
       sessions: acc.sessions + (Number(day.sessions) || 0),
@@ -443,7 +458,7 @@ async function main() {
     (only ? `, subset "${only}" (${SUBSETS[only].length} request(s))` : "") + "\n");
 
   // All Time's window comes from the store, the way the route decides it.
-  const probe = await timed("/api/metrics/daily?days=3650");
+  const probe = await timed("/api/metrics/daily?days=3650", 3650);
   if (!probe.ok) {
     complain(`Could not read the stored extent: ${probe.error}. Is the cookie current?`);
     process.exit(1);
@@ -489,7 +504,7 @@ async function main() {
         let timings = null;
         let totals = null;
         for (let attempt = 0; attempt < REPEATS; attempt += 1) {
-          const result = await timed(path);
+          const result = await timed(path, window.days);
           if (!result.ok) { failure = result.error; break; }
           if (cold === null) cold = result.ms;
           samples.push(result.ms);
