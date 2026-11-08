@@ -19,7 +19,9 @@
     "test": "node test/run.mjs",
     "data-coverage": "node scripts/data-coverage.mjs",
     "test:concurrency": "node --experimental-strip-types --env-file-if-exists=.env.test.local --env-file-if-exists=.env.local --import ./test/register.mjs test/concurrency.mjs",
-    "benchmark": "node --env-file-if-exists=.env.bench.local --env-file-if-exists=.env.local scripts/benchmark.mjs"
+    "benchmark": "node --env-file-if-exists=.env.bench.local --env-file-if-exists=.env.local scripts/benchmark.mjs",
+    "verify:production": "node scripts/verify-production.mjs",
+    "verify:recovery": "node scripts/verify-recovery-branch.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.1.0",

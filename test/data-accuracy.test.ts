@@ -791,3 +791,46 @@ test(`[${ZONE}] the benchmark reads and never writes`, () => {
   assert.ok(!/console\.\w+\([^)]*\$\{cookie\}/.test(code), "the cookie must never be printed");
   assert.ok(!/say\([^)]*\$\{cookie\}/.test(code));
 });
+
+test(`[${ZONE}] the two verification scripts read and never write`, () => {
+  /*
+   * Both are pointed at live systems on purpose — one at the production
+   * dashboard, one at the recovery branch — so the only thing that makes that
+   * safe is that neither can change anything.
+   */
+  const verify = readFileSync(new URL("../scripts/verify-production.mjs", import.meta.url), "utf8");
+  const recovery = readFileSync(new URL("../scripts/verify-recovery-branch.mjs", import.meta.url), "utf8");
+  const bare = (text: string) => text
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .split("\n").filter((l) => !l.trim().startsWith("*") && !l.trim().startsWith("//")).join("\n");
+
+  // The dashboard verifier: GET only, no other verb anywhere.
+  const v = bare(verify);
+  assert.deepEqual([...new Set([...v.matchAll(/method:\s*"([A-Z]+)"/g)].map((m) => m[1]))], ["GET"]);
+  for (const verb of ["POST", "PUT", "PATCH", "DELETE"]) {
+    assert.ok(!new RegExp(`"${verb}"`).test(v), `${verb} must not appear`);
+  }
+  assert.ok(!/writeFileSync|mkdirSync|appendFileSync/.test(v),
+    "it must write nothing to disk — the output is for reading, not keeping");
+  assert.match(v, /airth_dashboard_session=\\S\+\/gi, "airth_dashboard_session=\[redacted\]"/,
+    "the cookie must be scrubbed from output");
+  assert.ok(!/console\.\w+\([^)]*\$\{cookie\}/.test(v) && !/say\([^)]*\$\{cookie\}/.test(v),
+    "the cookie must never be printed");
+
+  // The branch verifier: SELECT only, and the session itself refuses writes.
+  const r = bare(recovery);
+  assert.match(r, /SET default_transaction_read_only = on/,
+    "the session must refuse writes, not merely avoid them");
+  for (const write of ["INSERT", "UPDATE ", "DELETE", "CREATE ", "DROP ", "TRUNCATE", "ALTER "]) {
+    assert.ok(!new RegExp(`\\b${write}`).test(r.replace(/default_transaction_read_only/g, "")),
+      `${write.trim()} must not appear in the recovery check`);
+  }
+  // A connection string, not the scheme: the scrubber's own replacement text
+  // and the help message both contain `postgres://` legitimately. What must
+  // not appear is a host with credentials in front of it.
+  assert.ok(!/postgres(?:ql)?:\/\/[^\s"'`\[]*@/.test(r),
+    "no connection string with credentials may be embedded");
+  assert.match(r, /RECOVERY_DATABASE_URL/, "it reads its own variable");
+  assert.ok(!/DATABASE_URL\b(?!.*RECOVERY)/.test(r.replace(/RECOVERY_DATABASE_URL/g, "")),
+    "and never the production one");
+});

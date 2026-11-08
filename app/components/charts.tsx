@@ -2,6 +2,7 @@
 
 import { useCallback, useRef, useState } from "react";
 import type { Day } from "@/lib/dashboard/types";
+import { contiguousRuns } from "@/lib/dashboard/gaps";
 import { n, money } from "@/lib/dashboard/analytics";
 
 type Series = { key: string; label: string; color: string };
@@ -99,6 +100,9 @@ export function LineChart({ rows, series }: { rows: Day[]; series: Series[] }) {
   const range = Math.max(1, rawMax + span * 0.08 - min);
 
   const xOf = (index: number) => LEFT + (index / (rows.length - 1)) * WIDTH;
+  // Computed once per render: a date comparison per row, which is nothing
+  // beside the value formatting already happening per row.
+  const runs = contiguousRuns(rows);
   const yOf = (value: number) => TOP + HEIGHT - ((value - min) / range) * HEIGHT;
 
   // Hovering reads that day; otherwise the caption shows the latest value.
@@ -116,7 +120,13 @@ export function LineChart({ rows, series }: { rows: Day[]; series: Series[] }) {
           </span>
         ))}
         <em className={active === null ? "chart-hint" : "chart-hint reading"}>
-          {active === null ? "hover to read a day" : dayLabel(readRow.date)}
+          {active !== null
+            ? dayLabel(readRow.date)
+            : runs.length > 1
+              // Named rather than merely drawn: a reader looking at a total
+              // needs to know it covers fewer days than the range implies.
+              ? `${runs.length - 1} gap${runs.length > 2 ? "s" : ""} in this range — no data, not zero sales`
+              : "hover to read a day"}
         </em>
       </div>
 
@@ -132,15 +142,35 @@ export function LineChart({ rows, series }: { rows: Day[]; series: Series[] }) {
               vectorEffect="non-scaling-stroke"
             />
           )}
-          {series.map((item) => (
-            <polyline
-              key={item.key}
-              points={rows.map((row, index) => `${xOf(index)},${yOf(valueAt(row, item.key))}`).join(" ")}
-              fill="none"
-              stroke={item.color}
-              strokeWidth="1.6"
-              strokeLinejoin="round"
-              strokeLinecap="round"
+          {series.flatMap((item) =>
+            runs.map(({ from, to }) => (
+              <polyline
+                key={`${item.key}-${from}`}
+                points={rows
+                  .slice(from, to + 1)
+                  .map((row, offset) => `${xOf(from + offset)},${yOf(valueAt(row, item.key))}`)
+                  .join(" ")}
+                fill="none"
+                stroke={item.color}
+                strokeWidth="1.6"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+                vectorEffect="non-scaling-stroke"
+              />
+            )),
+          )}
+          {/*
+            * A marker at each break, so a gap is something the reader can see
+            * rather than something they have to notice the absence of.
+            */}
+          {runs.slice(1).map(({ from }) => (
+            <line
+              key={`gap-${from}`}
+              className="chart-gap"
+              x1={xOf(from - 0.5)}
+              x2={xOf(from - 0.5)}
+              y1={TOP - 4}
+              y2={TOP + HEIGHT}
               vectorEffect="non-scaling-stroke"
             />
           ))}

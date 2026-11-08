@@ -109,12 +109,40 @@ const range = (w) => new URLSearchParams({ start: w.start, end: w.end }).toStrin
 // Arguments
 // ===========================================================================
 
+/**
+ * `--only heavy` measures the four requests that cost the most, and nothing
+ * else, so a run finishes in seconds rather than minutes.
+ *
+ * This exists for one job: measuring the dashboard WHILE a month is being
+ * rebuilt. A full run is 41 requests and takes minutes; a single month of 2023
+ * may take twenty seconds. The full run would therefore mostly measure the
+ * period after the worker finished and report it as "during", which is the
+ * sort of number that is worse than none.
+ *
+ * The four are the heaviest from the first baseline, so if contention shows up
+ * anywhere it shows up here. `--only all-time` narrows further, to one request
+ * per tab at the widest window.
+ */
+const SUBSETS = {
+  heavy: [["Traffic", "all"], ["Order Geography", "365d"], ["Traffic", "365d"], ["Order Geography", "all"]],
+  "all-time": [["Overview / Sales", "all"], ["Geography", "all"], ["Order Geography", "all"],
+    ["Traffic", "all"], ["Campaigns", "all"]],
+};
+
 const args = process.argv.slice(2);
 const flag = (name) => {
   const at = args.indexOf(`--${name}`);
   return at === -1 ? null : args[at + 1] ?? "";
 };
 const compare = args.indexOf("--compare");
+const only = flag("only");
+if (only && !SUBSETS[only]) {
+  console.error(`--only must be one of: ${Object.keys(SUBSETS).join(", ")}`);
+  process.exit(1);
+}
+const wanted = only ? SUBSETS[only] : null;
+const included = (tab, window) =>
+  !wanted || wanted.some(([t, w]) => t === tab && w === window);
 /*
  * Six: one cold, five warm.
  *
@@ -134,6 +162,7 @@ const REPEATS = Number(flag("repeats") ?? 6) || 6;
 /** How much slower a request may get before it is called a regression. */
 const REGRESSION_RATIO = 1.25;
 const REGRESSION_FLOOR_MS = 150;
+
 
 // ===========================================================================
 // --compare: two runs, side by side
@@ -155,46 +184,91 @@ if (compare !== -1) {
   };
   const before = load(beforeLabel);
   const after = load(afterLabel);
+  // A subset run compared against a full one would silently report only the
+  // requests they share, which is fine — but it must be visible, because a
+  // "no regression" over four requests is not the same claim as over 41.
+  if (before.subset || after.subset) {
+    say(`\n  Note: ${before.subset ? `"${beforeLabel}" is subset "${before.subset}"` : `"${beforeLabel}" is a full run`}, ` +
+      `${after.subset ? `"${afterLabel}" is subset "${after.subset}"` : `"${afterLabel}" is a full run`}. ` +
+      `Only the requests present in both are compared.`);
+  }
 
   say(`\n${beforeLabel} (${before.takenAt}) -> ${afterLabel} (${after.takenAt})\n`);
   /*
-   * Compared on the BEST sample, not the median.
+   * The verdict rests on the MEDIAN and the SLOWEST sample, not the minimum.
    *
-   * Nothing makes a request artificially fast, so a minimum that moves has
-   * moved for a reason — while a median still carries whatever interference
-   * landed in the sample. The first comparison flagged one request at +61%
-   * whose payload was byte-identical and whose own other four windows had not
-   * budged; it was one slow sample inside a two-sample mean.
+   * An earlier version compared minimums, on the reasoning that nothing makes
+   * a request artificially fast. That is true and it is the wrong test: the
+   * minimum describes the best case, and a regression that leaves the best
+   * case alone while making the typical and worst cases worse is still a
+   * regression — and it is the one a reader would actually feel. The minimum
+   * is reported for reference and decides nothing.
    *
-   * A regression now has to clear three bars: the best sample is slower by the
-   * ratio AND by the floor, and the increase is larger than the run's own
-   * measured spread. The third is what separates a real change from a busy
-   * minute.
+   * With six samples the median is over five warm readings, which is robust
+   * enough to carry a verdict. The earlier false alarm came from a median over
+   * TWO readings, which is a mean and not robust at all.
+   *
+   * A regression must clear three bars on the median: slower by the ratio,
+   * slower by the floor, and slower by more than the spread the run itself
+   * measured. The tail is flagged separately so a worsening worst case cannot
+   * hide behind a steady median. Errors are listed before either, because a
+   * request that failed is not a request that was fast.
    */
+  const failed = [];
   say(
-    "  " + "tab".padEnd(19) + "window".padEnd(7) +
-    "best was".padStart(10) + "best now".padStart(10) + "change".padStart(10) +
-    "spread".padStart(9),
+    "  " + "tab".padEnd(18) + "window".padEnd(6) +
+    "median".padStart(16) + "slowest".padStart(16) + "best".padStart(14) + "spread".padStart(8),
   );
   const regressions = [];
+  const tails = [];
   for (const row of after.rows) {
     const was = before.rows.find((r) => r.tab === row.tab && r.window === row.window && r.name === row.name);
-    if (!was || row.error || was.error) continue;
-    // Fall back to the median for a run recorded before minMs existed.
-    const wasMin = was.minMs ?? was.medianMs;
-    const nowMin = row.minMs ?? row.medianMs;
-    const delta = nowMin - wasMin;
-    const ratio = wasMin > 0 ? nowMin / wasMin : 1;
+    if (!was) continue;
+    if (row.error || was.error) {
+      failed.push(`${row.tab} ${row.window} ${row.name}: ${row.error ?? was.error}`);
+      say("  " + row.tab.padEnd(18) + row.window.padEnd(6) + "  ERROR".padStart(16));
+      continue;
+    }
+    // Fall back to the median for a run recorded before these fields existed.
+    const wasMed = was.medianMs, nowMed = row.medianMs;
+    const wasMax = was.maxMs ?? was.medianMs, nowMax = row.maxMs ?? row.medianMs;
+    const wasMin = was.minMs ?? was.medianMs, nowMin = row.minMs ?? row.medianMs;
     const noise = Math.max(row.spreadMs ?? 0, was.spreadMs ?? 0);
-    const flagged = delta > REGRESSION_FLOOR_MS && ratio > REGRESSION_RATIO && delta > noise;
-    if (flagged) regressions.push({ ...row, wasMs: wasMin, nowMs: nowMin, ratio, noise });
+
+    const dMed = nowMed - wasMed;
+    const ratioMed = wasMed > 0 ? nowMed / wasMed : 1;
+    const medianRegressed = dMed > REGRESSION_FLOOR_MS && ratioMed > REGRESSION_RATIO && dMed > noise;
+
+    const dMax = nowMax - wasMax;
+    const ratioMax = wasMax > 0 ? nowMax / wasMax : 1;
+    const tailRegressed = dMax > REGRESSION_FLOOR_MS * 2 && ratioMax > REGRESSION_RATIO;
+
+    if (medianRegressed) regressions.push({ ...row, wasMs: wasMed, nowMs: nowMed, ratio: ratioMed, noise });
+    else if (tailRegressed) tails.push({ ...row, wasMs: wasMax, nowMs: nowMax, ratio: ratioMax });
+
+    const sign = (n) => `${n >= 0 ? "+" : ""}${n}`;
     say(
-      "  " + row.tab.padEnd(19) + row.window.padEnd(7) +
-      `${wasMin}ms`.padStart(10) + `${nowMin}ms`.padStart(10) +
-      `${delta >= 0 ? "+" : ""}${delta}ms`.padStart(10) +
-      `±${noise}ms`.padStart(9) + (flagged ? "  REGRESSION" : ""),
+      "  " + row.tab.padEnd(18) + row.window.padEnd(6) +
+      `${wasMed}->${nowMed} ${sign(dMed)}`.padStart(16) +
+      `${wasMax}->${nowMax} ${sign(dMax)}`.padStart(16) +
+      `${wasMin}->${nowMin}`.padStart(14) +
+      `±${noise}`.padStart(8) +
+      (medianRegressed ? "  REGRESSION" : tailRegressed ? "  TAIL" : ""),
     );
   }
+
+  if (failed.length) {
+    complain(`\n  ${failed.length} request(s) FAILED — a failure is not a fast result:`);
+    for (const f of failed) complain(`    ${f}`);
+  }
+  if (tails.length) {
+    say(`\n  ${tails.length} request(s) have a worse slowest case while the median held:`);
+    for (const t of tails) {
+      say(`    ${t.tab} ${t.window} ${t.name}: slowest ${t.wasMs}ms -> ${t.nowMs}ms (${t.ratio.toFixed(2)}x)`);
+    }
+    say("    Worth a re-measure; a worsening tail is how contention shows up first.");
+  }
+
   /*
    * The figures, compared directly.
    *
@@ -226,17 +300,22 @@ if (compare !== -1) {
   }
 
   say("");
-  if (regressions.length) {
-    complain(`${regressions.length} request(s) got more than ${Math.round((REGRESSION_RATIO - 1) * 100)}% slower:`);
-    for (const r of regressions) {
-      complain(
-        `  ${r.tab} ${r.window} ${r.name}: ${r.wasMs}ms -> ${r.nowMs}ms (${r.ratio.toFixed(2)}x), ` +
-        `beyond the ±${r.noise}ms this run measured`,
-      );
+  if (regressions.length || failed.length) {
+    if (regressions.length) {
+      complain(`${regressions.length} request(s) got more than ${Math.round((REGRESSION_RATIO - 1) * 100)}% slower at the median:`);
+      for (const r of regressions) {
+        complain(
+          `  ${r.tab} ${r.window} ${r.name}: ${r.wasMs}ms -> ${r.nowMs}ms (${r.ratio.toFixed(2)}x), ` +
+          `beyond the ±${r.noise}ms this run measured`,
+        );
+      }
     }
     process.exit(1);
   }
-  say("No regression beyond the threshold.\n");
+  say(
+    `No median regression beyond the threshold` +
+    (tails.length ? `, but ${tails.length} slowest-case(s) worsened — see above.` : ".") + "\n",
+  );
   process.exit(0);
 }
 
@@ -360,7 +439,8 @@ const median = (values) => {
 const fastest = (values) => Math.min(...values);
 
 async function main() {
-  say(`\nMeasuring ${origin.host} — label "${label}", ${REPEATS} repeat(s) per request\n`);
+  say(`\nMeasuring ${origin.host} — label "${label}", ${REPEATS} repeat(s) per request` +
+    (only ? `, subset "${only}" (${SUBSETS[only].length} request(s))` : "") + "\n");
 
   // All Time's window comes from the store, the way the route decides it.
   const probe = await timed("/api/metrics/daily?days=3650");
@@ -399,6 +479,7 @@ async function main() {
   );
   for (const screen of SCREENS) {
     for (const window of windows) {
+      if (!included(screen.tab, window.id)) continue;
       for (const build of screen.requests) {
         const { name, path } = build(window);
         const samples = [];
@@ -472,6 +553,7 @@ async function main() {
     storedRange: stored,
     storedDays: allDays,
     repeats: REPEATS,
+    subset: only ?? null,
     rows,
   }, null, 2)}\n`);
   say(`\n  Written to benchmarks/${label}.json\n`);

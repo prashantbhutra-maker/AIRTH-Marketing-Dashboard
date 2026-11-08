@@ -819,3 +819,13 @@
   .rebuild-month { grid-template-columns: 54px 1fr; row-gap: 4px; }
   .rebuild-month small { grid-column: 1 / -1; white-space: normal; }
 }
+
+/* A break in the daily series: days with no data at all, as opposed to days
+   with no sales. The dashes distinguish it from the solid hover guide, which
+   is the same shape and means something completely different. */
+.chart-gap {
+  stroke: var(--amber);
+  stroke-width: 0.6;
+  stroke-dasharray: 2 2;
+  opacity: 0.55;
+}

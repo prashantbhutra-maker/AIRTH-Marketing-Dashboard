@@ -1306,3 +1306,55 @@ function clockSpending(monthMs: number): { now: () => number; connector: () => R
     },
   };
 }
+
+test(`[${ZONE}] the rebuild values and admits orders by the approved rules only`, () => {
+  /*
+   * The question a historical rebuild has to answer before it is allowed to
+   * write three years of figures: does it use the same eligibility policy and
+   * the same revenue formula as everything else, or its own?
+   *
+   * Traced as a chain, because every link is where it could diverge:
+   *
+   *   worker      CONNECTORS[connector](start, end, options)
+   *   registry    commerce -> syncCommerce(start, end, { fence })
+   *   sync        channelPolicy(sales_channels WHERE included)
+   *   valuation   netOrderValue(order) = grossTotal - refunded
+   *   field       grossTotal = totalPriceSet
+   *
+   * So there is no rebuild-specific path: it runs the same sync the nightly
+   * cron runs, reads eligibility from the live table rather than a constant,
+   * and values every order through the one definition proven on thirty of
+   * thirty real orders.
+   */
+  const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+  const bare = (text: string) => text
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .split("\n").filter((line) => !line.trim().startsWith("//")).join("\n");
+
+  // The rebuild has no connector of its own.
+  const worker = bare(read("lib/sync/rebuild-worker.ts"));
+  assert.match(worker, /CONNECTORS\[connector\]\(start, end, options\)/);
+  assert.ok(!/fetchOrders|graphql|totalPriceSet/.test(worker),
+    "the worker must not reach Shopify or value an order itself");
+
+  const registry = bare(read("lib/sync/registry.ts"));
+  assert.match(registry, /commerce: \(start: string, end: string, options\?: ConnectorOptions\) =>\s*\n?\s*syncCommerce\(/,
+    "commerce must resolve to syncCommerce and nothing else");
+
+  // Eligibility comes from the table a person edits, at run time.
+  const commerce = bare(read("lib/sync/commerce.ts"));
+  assert.match(commerce, /channelPolicy\(\s*\n?\s*\(await salesChannels\(\)\)\.filter\(\(row\) => row\.included\)/,
+    "eligibility must be read from sales_channels, not from a code constant");
+
+  // Every valuation goes through the one definition.
+  const valuations = (commerce.match(/netOrderValue\(/g) ?? []).length;
+  assert.ok(valuations >= 5, `expected the shared definition at every write site, found ${valuations}`);
+  assert.ok(!/\.currentTotal\s*-\s*/.test(commerce),
+    "the formula that produced negative revenue must not reappear");
+
+  const revenue = bare(read("lib/metrics/revenue.ts"));
+  assert.match(revenue, /return order\.grossTotal - \(order\.refunded \?\? 0\);/,
+    "net value is the gross total less refunds");
+  assert.match(bare(read("lib/connectors/shopify.ts")), /grossTotal: amount\(order\.totalPriceSet\)/,
+    "and the gross total is totalPriceSet — the field proven on 30 of 30 orders");
+});
