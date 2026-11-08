@@ -36,6 +36,17 @@ const code = (path: string) =>
     .map((line) => line.replace(/\/\/.*$/, ""))
     .join("\n");
 
+/** Every .ts and .tsx file under a directory, recursively. */
+function sourceFilesAny(dir: string): string[] {
+  const root = new URL(`../${dir}/`, import.meta.url);
+  const out: string[] = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (entry.isDirectory()) out.push(...sourceFilesAny(`${dir}/${entry.name}`));
+    else if (/\.tsx?$/.test(entry.name)) out.push(`${dir}/${entry.name}`);
+  }
+  return out;
+}
+
 /** Every .ts file under a directory, recursively. */
 function sourceFiles(dir: string): string[] {
   const root = new URL(`../${dir}/`, import.meta.url);
@@ -312,4 +323,169 @@ test(`[${ZONE}] the method type cannot widen without noticing`, () => {
   // stops them being written in the first place.
   const client = read("lib/http/client.ts");
   assert.match(client, /method\?: "GET" \| "POST";/, "RequestOptions must permit only two verbs");
+});
+
+// ===========================================================================
+// The one deliberate exception: this application calling itself
+// ===========================================================================
+
+test(`[${ZONE}] only two server-side files may call fetch, and one calls home`, () => {
+  /*
+   * The rebuild's continuation needs an HTTP request, and that is a second
+   * `fetch` in a codebase whose read-only guarantee rests on there being one.
+   * So the exception is enumerated rather than tolerated.
+   *
+   * lib/http/client.ts    the only way out to an external platform, guarded
+   * lib/api/self-call.ts  addressed to this deployment's own origin, nowhere else
+   *
+   * Browser code is excluded and checked separately below: a fetch in a React
+   * hook runs in the reader's browser against this app's own relative paths,
+   * which is a different thing entirely from a server reaching out to Shopify.
+   */
+  const allowed = new Set(["lib/http/client.ts", "lib/api/self-call.ts"]);
+  const serverSide = [
+    "lib/connectors", "lib/sync", "lib/insights", "lib/metrics", "lib/db",
+    "lib/sources", "lib/config", "lib/api", "lib/http", "app/api",
+  ];
+  const offenders: string[] = [];
+  for (const dir of serverSide) {
+    for (const file of sourceFiles(dir)) {
+      if (allowed.has(file)) continue;
+      if (/\bfetch\s*\(/.test(code(file))) offenders.push(file);
+    }
+  }
+  assert.deepEqual(offenders, [],
+    `a new outbound fetch would route around the read-only guard:\n  ${offenders.join("\n  ")}`);
+
+  // And both files must still exist with the fetch in them, or this test would
+  // pass by having nothing to find.
+  for (const file of allowed) {
+    assert.match(code(file), /\bfetch\s*\(/, `${file} is the exception and must contain the fetch`);
+  }
+  // The server-side list must actually cover the server. A directory added
+  // later and left off it would be scanned by nothing.
+  for (const dir of ["lib/sync", "app/api"]) {
+    assert.ok(sourceFiles(dir).length > 0, `${dir} must exist for this scan to mean anything`);
+  }
+});
+
+test(`[${ZONE}] browser code fetches only this application's own paths`, () => {
+  // A relative path cannot reach another origin, so these need no guard — but
+  // an absolute URL in browser code would be a connector call made from the
+  // reader's browser, with no guard anywhere near it.
+  const offenders: string[] = [];
+  for (const dir of ["lib/dashboard", "app/components", "app/hooks"]) {
+    let files: string[] = [];
+    try { files = sourceFilesAny(dir); } catch { continue; }
+    for (const file of files) {
+      const source = code(file);
+      for (const match of source.matchAll(/\bfetch\s*\(\s*([`"'][^`"']*)/g)) {
+        const target = match[1].slice(1);
+        if (!target.startsWith("/")) offenders.push(`${file}: fetch(${match[1]}…)`);
+      }
+    }
+  }
+  assert.deepEqual(offenders, [],
+    `browser code must call its own app, not an external platform:\n  ${offenders.join("\n  ")}`);
+});
+
+test(`[${ZONE}] the continuation cannot be aimed anywhere but this deployment`, async () => {
+  const { selfOrigin } = await import("../lib/api/self-call.ts");
+  const saved = {
+    production: process.env.VERCEL_PROJECT_PRODUCTION_URL,
+    deployment: process.env.VERCEL_URL,
+  };
+  try {
+    // The environment wins, always. Taking the origin from the request would
+    // be simpler and would be server-side request forgery: the continuation
+    // carries CRON_SECRET in an Authorization header, and `Host` is a header
+    // the caller controls.
+    process.env.VERCEL_PROJECT_PRODUCTION_URL = "dashboard.airth.in";
+    process.env.VERCEL_URL = "deployment-abc.vercel.app";
+    assert.equal(selfOrigin("https://attacker.example"), "https://dashboard.airth.in");
+
+    delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
+    assert.equal(selfOrigin("https://attacker.example"), "https://deployment-abc.vercel.app");
+
+    // With no deployment variables, only a loopback origin is accepted — which
+    // is development, where there is no Vercel variable to read and no way for
+    // a Host header to point localhost at somebody else's server.
+    delete process.env.VERCEL_URL;
+    assert.equal(selfOrigin("http://localhost:3000"), "http://localhost:3000");
+    assert.equal(selfOrigin("http://127.0.0.1:3000"), "http://127.0.0.1:3000");
+    for (const hostile of [
+      "https://attacker.example",
+      "https://localhost.attacker.example",
+      "http://localhost.evil.com:3000",
+      "http://127.0.0.1.attacker.example",
+      "https://dashboard.airth.in",
+      "http://localhost:3000/../../x",
+    ]) {
+      assert.equal(selfOrigin(hostile), null, `${hostile} must not be accepted as this deployment`);
+    }
+    assert.equal(selfOrigin(), null, "and with nothing at all, there is nowhere to call");
+  } finally {
+    if (saved.production === undefined) delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
+    else process.env.VERCEL_PROJECT_PRODUCTION_URL = saved.production;
+    if (saved.deployment === undefined) delete process.env.VERCEL_URL;
+    else process.env.VERCEL_URL = saved.deployment;
+  }
+});
+
+test(`[${ZONE}] the continuation only ever calls the rebuild worker`, async () => {
+  const { continueRebuild } = await import("../lib/api/self-call.ts");
+  const saved = process.env.VERCEL_PROJECT_PRODUCTION_URL;
+  const savedSecret = process.env.CRON_SECRET;
+  const original = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = (async (input: unknown) => {
+    urls.push(String(input));
+    return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof globalThis.fetch;
+  try {
+    process.env.VERCEL_PROJECT_PRODUCTION_URL = "dashboard.airth.in";
+    process.env.CRON_SECRET = "test-secret";
+
+    await continueRebuild();
+    assert.deepEqual(urls, ["https://dashboard.airth.in/api/admin/rebuild/tick"]);
+
+    // A path from anywhere but this module's own constant is refused, so the
+    // continuation cannot be turned into a general-purpose request maker.
+    urls.length = 0;
+    const refusedPath = await continueRebuild({ path: "/api/admin/backfill" });
+    assert.equal(refusedPath.attempted, false);
+    assert.deepEqual(urls, [], "and nothing is sent");
+
+    // Without a secret it does not call at all, rather than calling
+    // unauthenticated and being refused by the worker.
+    delete process.env.CRON_SECRET;
+    const noSecret = await continueRebuild();
+    assert.equal(noSecret.attempted, false);
+    assert.match((noSecret as { why: string }).why, /CRON_SECRET/);
+    assert.deepEqual(urls, []);
+  } finally {
+    globalThis.fetch = original;
+    if (saved === undefined) delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
+    else process.env.VERCEL_PROJECT_PRODUCTION_URL = saved;
+    if (savedSecret === undefined) delete process.env.CRON_SECRET;
+    else process.env.CRON_SECRET = savedSecret;
+  }
+});
+
+test(`[${ZONE}] the rebuild reaches Shopify only through the guarded client`, () => {
+  // The rebuild is new, writes history, and runs unattended on a schedule —
+  // which is the combination the read-only rule exists for. It dispatches by
+  // name through one registry, and every function in that registry is a sync
+  // that goes out through lib/http/client.
+  const registry = code("lib/sync/registry.ts");
+  for (const connector of ["syncCommerce", "syncAnalytics", "syncAds", "syncAirQuality"]) {
+    assert.match(registry, new RegExp(`import \\{ ${connector} \\} from`),
+      `${connector} must come from the sync layer, not be re-implemented`);
+  }
+  assert.ok(!/\bfetch\s*\(/.test(registry), "the registry must not fetch anything itself");
+
+  const worker = code("lib/sync/rebuild-worker.ts");
+  assert.ok(!/\bfetch\s*\(/.test(worker), "nor the worker");
+  assert.match(worker, /CONNECTORS\[connector\]\(start, end\)/,
+    "the worker must call the registry's function rather than build a request");
 });

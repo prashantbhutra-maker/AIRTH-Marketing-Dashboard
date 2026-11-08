@@ -21,6 +21,8 @@ import { syncAirQuality } from "@/lib/sync/air-quality";
 import { syncZoneAirResponse } from "@/lib/sync/zone-air-response";
 import { syncRealtime } from "@/lib/sync/analytics";
 import { claimSync, releaseSync } from "@/lib/sync/coordination";
+import { runRebuildSlice, MINIMUM_SLICE_MS } from "@/lib/sync/rebuild-worker";
+import { activeJob } from "@/lib/sync/rebuild";
 import { FRESHNESS_JOB } from "@/lib/sync/ensure-fresh";
 import { shiftDays, today } from "@/lib/metrics/range";
 
@@ -43,9 +45,22 @@ const DEFAULT_DAYS = 3;
  */
 const COMMERCE_DAYS = 14;
 
+/**
+ * What the rebuild may use, and what is held back for everything after it.
+ *
+ * The function is stopped at 60 seconds. The syncs above measure about 20, so
+ * what is left is given to the rebuild minus a margin for the response — and
+ * if that is under MINIMUM_SLICE_MS the rebuild gets nothing this firing
+ * rather than a month it cannot finish.
+ */
+const CRON_LIMIT_MS = 60_000;
+const CRON_MARGIN_MS = 6_000;
+
 export async function GET(request: NextRequest) {
   const denied = requireCron(request);
   if (denied) return denied;
+
+  const began = Date.now();
 
   const requested = Number(request.nextUrl.searchParams.get("days") || DEFAULT_DAYS);
   const days = Math.min(30, Math.max(1, Number.isFinite(requested) ? requested : DEFAULT_DAYS));
@@ -171,9 +186,54 @@ export async function GET(request: NextRequest) {
     await releaseSync(FRESHNESS_JOB, outcome.commerce === "ok", outcome.commerce);
   }
 
+  /*
+   * The historical rebuild's guaranteed driver.
+   *
+   * The rebuild normally advances by continuation: each worker asks for the
+   * next one after responding. That is a best effort — Next.js documents
+   * `after()` as work scheduled after the response, not as a promise — so
+   * something has to advance the job when the chain is broken, and this is it.
+   * Twice a day is slow, and slow is the point: it is the floor, not the plan.
+   *
+   * Last, with whatever time is left, because the scheduled syncs are what
+   * this job exists for. A rebuild is a one-time catch-up and must never cost
+   * a day of fresh data.
+   */
+  let rebuild: Record<string, unknown> = { ran: false, why: "no rebuild job is active" };
+  try {
+    const job = await activeJob();
+    if (job) {
+      const budgetMs = CRON_LIMIT_MS - CRON_MARGIN_MS - (Date.now() - began);
+      if (budgetMs < MINIMUM_SLICE_MS) {
+        rebuild = {
+          ran: false,
+          why: `only ${Math.max(0, Math.round(budgetMs / 1000))}s left, which is too little to finish a month`,
+          jobId: job.id,
+        };
+      } else {
+        const slice = await runRebuildSlice({ budgetMs });
+        rebuild = {
+          ran: true,
+          jobId: job.id,
+          budgetMs,
+          processed: slice.processed.map((m) => `${m.month}: ${m.status}`),
+          remaining: slice.remaining,
+          stopped: slice.stopped,
+        };
+      }
+    }
+  } catch (error) {
+    // Never fatal. A broken rebuild must not make a scheduled sync report
+    // failure — the syncs above are what the dashboard depends on daily.
+    rebuild = { ran: false, error: error instanceof Error ? error.message.slice(0, 200) : "failed" };
+    console.error("[cron:all] rebuild slice:", error);
+  }
+
   return NextResponse.json({
     ok: !anyFailed,
     range: { startDate, endDate },
     outcome,
+    rebuild,
+    durationMs: Date.now() - began,
   });
 }
