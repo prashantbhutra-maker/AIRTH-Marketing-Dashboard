@@ -13,6 +13,7 @@
  */
 
 import { syncCommerce } from "./commerce";
+import type { WriteFence } from "@/lib/db/upsert";
 import { syncAnalytics } from "./analytics";
 import { syncAds } from "./ads";
 import { syncAirQuality } from "./air-quality";
@@ -25,8 +26,18 @@ export type ConnectorResult = {
   officialFailed?: boolean;
 };
 
+/**
+ * Options a connector may be given beyond its window.
+ *
+ * Only `commerce` honours the fence today, and that is the whole of what the
+ * rebuild re-fetches. The others take it and ignore it rather than refusing
+ * it, so adding a second verifiable connector is a change in one place.
+ */
+export type ConnectorOptions = { fence?: WriteFence };
+
 export const CONNECTORS = {
-  commerce: syncCommerce,
+  commerce: (start: string, end: string, options?: ConnectorOptions) =>
+    syncCommerce(start, end, { fence: options?.fence }),
   analytics: syncAnalytics,
   ads: syncAds,
   "air-quality": syncAirQuality,

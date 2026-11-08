@@ -28,12 +28,13 @@ import type { SqlClient } from "@/lib/db/client";
 import {
   startRebuild, claimNextMonth, finishMonth, failMonth, settleJob, setJobStatus,
   rebuildProgress, retryFailedMonths, monthsBetween, monthWindow, activeJob,
-  MAX_ATTEMPTS, LEASE_MINUTES,
+  MAX_ATTEMPTS, LEASE_MINUTES, monthWriteFence,
 } from "@/lib/sync/rebuild";
 import type { Claim } from "@/lib/sync/rebuild";
 import { runRebuildSlice, judge, MINIMUM_SLICE_MS } from "@/lib/sync/rebuild-worker";
 import type { ConnectorRunner, Verifier } from "@/lib/sync/rebuild-worker";
 import { storedDimensions } from "@/lib/insights/reconcile";
+import { replaceRange, WriteFenceLostError } from "@/lib/db/upsert";
 
 const ZONE = process.env.TZ ?? "(unset)";
 
@@ -62,6 +63,27 @@ function adapt(db: Instance): SqlClient {
   };
   return Object.assign(tagged, {
     query: async (text: string, params?: unknown[]) => (await db.query(text, params ?? [])).rows,
+    /**
+     * Neon's non-interactive transaction: the caller builds every statement up
+     * front and they all commit or all roll back.
+     *
+     * Needed because the write fence is only meaningful inside a transaction,
+     * so testing it requires the real thing rather than a stand-in that runs
+     * the statements loose.
+     */
+    transaction: async (build: (txn: unknown) => Array<{ text: string; params: unknown[] }>) => {
+      const txn = { query: (text: string, params?: unknown[]) => ({ text, params: params ?? [] }) };
+      const queries = build(txn);
+      await db.exec("BEGIN");
+      try {
+        for (const q of queries) await db.query(q.text, q.params);
+        await db.exec("COMMIT");
+      } catch (error) {
+        await db.exec("ROLLBACK");
+        throw error;
+      }
+      return [];
+    },
   }) as unknown as SqlClient;
 }
 
@@ -115,6 +137,8 @@ function fixedVerifier(options: {
   city?: { orders: number; revenue: number };
   pincode?: { orders: number; revenue: number };
   traffic?: { orders: number; revenue: number };
+  unplaced?: { orders: number; revenue: number };
+  unattributed?: { orders: number; revenue: number };
   throws?: string;
 } = {}): Verifier {
   return async (start, end) => {
@@ -131,6 +155,8 @@ function fixedVerifier(options: {
         pincodeGeography: options.pincode ?? ledger,
         cityGeography: options.city ?? ledger,
         traffic: options.traffic ?? ledger,
+        unplaced: options.unplaced ?? { orders: 0, revenue: 0 },
+        unattributed: options.unattributed ?? { orders: 0, revenue: 0 },
       },
     };
   };
@@ -303,6 +329,7 @@ test(`[${ZONE}] a worker that lost its lease cannot record a late answer`, async
     rowsWritten: 500, verified: true,
     commerceOk: true, pincodeOk: true, cityOk: true, trafficOk: true,
     shopifyOrders: 10, shopifyRevenue: 1000, storedOrders: 10, storedRevenue: 1000,
+    unplacedOrders: 0, unattributedOrders: 0,
     detail: "all four tables agree",
   }, sql);
   assert.equal(good.recorded, true);
@@ -313,6 +340,7 @@ test(`[${ZONE}] a worker that lost its lease cannot record a late answer`, async
     rowsWritten: 1, verified: true,
     commerceOk: false, pincodeOk: false, cityOk: false, trafficOk: false,
     shopifyOrders: 0, shopifyRevenue: 0, storedOrders: 0, storedRevenue: 0,
+    unplacedOrders: 0, unattributedOrders: 0,
     detail: "stale worker's verdict",
   }, sql);
   assert.equal(late.recorded, false, "a fenced worker must not be able to write");
@@ -335,6 +363,292 @@ test(`[${ZONE}] the lease outlives one invocation`, () => {
   assert.ok(LEASE_MINUTES * 60_000 > 60_000, "a lease must be longer than an invocation can run");
   assert.ok(LEASE_MINUTES <= 15, "and short enough that recovery is minutes, not hours");
 });
+
+// ===========================================================================
+// The fence protects the DATA, not only the job row
+// ===========================================================================
+
+test(`[${ZONE}] a worker that lost its lease cannot write a single reporting row`, async (t) => {
+  if (skipIfUnavailable(t)) return;
+  /*
+   * The hole this closes, stated as the sequence that opens it.
+   *
+   * Worker A claims 2024-05 and starts fetching. Its lease runs out while it
+   * is still going. Worker B claims the month, fetches, writes, and verifies.
+   * A then finishes and writes.
+   *
+   * `finishMonth` is lease-guarded, so A's VERDICT is refused — that much was
+   * already true. Nothing guarded A's ROWS: it could reach commerce_daily and
+   * the three tables beside it and overwrite exactly the data B had just had
+   * verified. The month would read `reconciled` over figures nobody checked.
+   *
+   * Driven here against real Postgres with the real write helper.
+   */
+  const sql = await reset();
+  await instance!.exec("DELETE FROM commerce_daily;");
+  const { job } = await startRebuild({ from: "2024-05", to: "2024-05", client: sql });
+
+  const a = (await claimNextMonth(job.id, sql))!;
+  const { start, end } = monthWindow("2024-05");
+
+  // A's first write, while it still owns the month: permitted.
+  const writeAs = (claim: Claim, orders: number, revenue: number) => replaceRange(sql, {
+    table: "commerce_daily",
+    fence: monthWriteFence(claim),
+    startDate: start,
+    endDate: end,
+    scope: { column: "source", value: "shopify" },
+    columns: ["date", "source", "channel", "orders", "revenue"],
+    conflict: ["date", "source", "channel"],
+    rows: [[`${start}`, "shopify", "online store", orders, revenue]],
+  });
+
+  await writeAs(a, 10, 1000);
+  assert.deepEqual(
+    await storedTotals(sql, start, end), { orders: 10, revenue: 1000 },
+    "a worker that owns the month must be able to write",
+  );
+
+  // A stalls. The lease expires and B takes the month.
+  await sql`UPDATE rebuild_months SET lease_until = now() - interval '1 minute' WHERE job_id = ${job.id}`;
+  const b = (await claimNextMonth(job.id, sql))!;
+  assert.notEqual(b.token, a.token);
+
+  await writeAs(b, 42, 4200);
+  const verdict = await finishMonth(b, {
+    rowsWritten: 1, verified: true,
+    commerceOk: true, pincodeOk: true, cityOk: true, trafficOk: true,
+    shopifyOrders: 42, shopifyRevenue: 4200, storedOrders: 42, storedRevenue: 4200,
+    unplacedOrders: 0, unattributedOrders: 0,
+    detail: "all four tables agree",
+  }, sql);
+  assert.equal(verdict.status, "reconciled");
+
+  // Now A comes back. This is the moment that used to corrupt the month.
+  await assert.rejects(
+    () => writeAs(a, 10, 1000),
+    (error: unknown) => {
+      assert.ok(error instanceof WriteFenceLostError, `expected a fence error, got ${String(error)}`);
+      assert.match((error as Error).message, /2024-05/, "and it must name the month");
+      return true;
+    },
+    "a stale worker's write must be refused",
+  );
+
+  // The only thing that actually matters: B's data stands.
+  assert.deepEqual(
+    await storedTotals(sql, start, end), { orders: 42, revenue: 4200 },
+    "the verified data must be exactly what remains",
+  );
+});
+
+test(`[${ZONE}] the worker hands the connector a fence for the month it claimed`, async (t) => {
+  if (skipIfUnavailable(t)) return;
+  /*
+   * The plumbing, checked at runtime rather than read.
+   *
+   * Every test above proves the fence WORKS. None of them proves the worker
+   * actually passes one — and a fence the production path never supplies is
+   * exactly the shape of safeguard that passes its own tests and protects
+   * nothing. So the connector records what it was given, and the fence is then
+   * used against the real database to confirm it names this claim.
+   */
+  const sql = await reset();
+  const { job } = await startRebuild({ from: "2024-05", to: "2024-05", client: sql });
+  let handed: unknown;
+  let heldDuringWrite: unknown;
+  const spy: ConnectorRunner = async (_connector, _start, _end, options) => {
+    handed = options?.fence;
+    // Asked here, at the moment the write would happen — which is the only
+    // moment the answer matters. After the month settles the lease is released
+    // on purpose, so a check afterwards would read false and prove nothing.
+    const fence = options?.fence;
+    if (fence) {
+      const rows = await sql.query(fence.check.text, fence.check.values as unknown[]);
+      heldDuringWrite = (rows[0] as { held?: boolean }).held;
+    }
+    return { rowsWritten: 1 };
+  };
+  await runRebuildSlice({
+    client: worker(), budgetMs: 30_000, runConnector: spy, verify: fixedVerifier(),
+  });
+
+  const fence = handed as { text: string; values: unknown[]; check: { text: string; values: unknown[] } };
+  assert.ok(fence, "the worker must pass a fence, or none of the above protects anything");
+  assert.match(fence.text, /FOR UPDATE/, "and it must take the lock");
+  assert.equal(fence.values[1], "2024-05", "for the month it claimed");
+  assert.equal(heldDuringWrite, true, "and it must hold while the connector is writing");
+
+  // And the lease is released once the month settles, so the same fence no
+  // longer holds — which is what makes a late write from this worker refused.
+  const after = await sql.query(fence.check.text, fence.check.values as unknown[]);
+  assert.equal((after[0] as { held?: boolean }).held, false,
+    "a settled month must not still be writable by the worker that finished it");
+  assert.equal((await rebuildProgress(job.id, sql)).months[0].status, "reconciled");
+});
+
+test(`[${ZONE}] the fence rolls the whole transaction back, delete included`, async (t) => {
+  if (skipIfUnavailable(t)) return;
+  /*
+   * replaceRange deletes the range and then inserts. If the fence were checked
+   * before the transaction rather than inside it, a refusal could land between
+   * the two and leave the month EMPTY — which is worse than stale: the rows
+   * would be gone and the status would still read reconciled.
+   */
+  const sql = await reset();
+  await instance!.exec("DELETE FROM commerce_daily;");
+  const { job } = await startRebuild({ from: "2024-05", to: "2024-05", client: sql });
+  const owner = (await claimNextMonth(job.id, sql))!;
+  const { start, end } = monthWindow("2024-05");
+
+  await replaceRange(sql, {
+    table: "commerce_daily", fence: monthWriteFence(owner),
+    startDate: start, endDate: end, scope: { column: "source", value: "shopify" },
+    columns: ["date", "source", "channel", "orders", "revenue"],
+    conflict: ["date", "source", "channel"],
+    rows: [[start, "shopify", "online store", 7, 700]],
+  });
+
+  // The lease is revoked outright — the shape a cancelled job takes.
+  await sql`UPDATE rebuild_months SET lease_token = NULL WHERE job_id = ${job.id}`;
+
+  await assert.rejects(() => replaceRange(sql, {
+    table: "commerce_daily", fence: monthWriteFence(owner),
+    startDate: start, endDate: end, scope: { column: "source", value: "shopify" },
+    columns: ["date", "source", "channel", "orders", "revenue"],
+    conflict: ["date", "source", "channel"],
+    rows: [[start, "shopify", "online store", 999, 99900]],
+  }), WriteFenceLostError);
+
+  assert.deepEqual(
+    await storedTotals(sql, start, end), { orders: 7, revenue: 700 },
+    "the delete must have rolled back with the insert, not committed on its own",
+  );
+});
+
+test(`[${ZONE}] an expired lease fences the write, not just an absent one`, async (t) => {
+  if (skipIfUnavailable(t)) return;
+  // The row is still there and still carries this worker's token; only the
+  // clock has moved. A fence that checked the token alone would pass.
+  const sql = await reset();
+  await instance!.exec("DELETE FROM commerce_daily;");
+  const { job } = await startRebuild({ from: "2024-05", to: "2024-05", client: sql });
+  const owner = (await claimNextMonth(job.id, sql))!;
+  const { start, end } = monthWindow("2024-05");
+  await sql`UPDATE rebuild_months SET lease_until = now() - interval '1 second'
+            WHERE job_id = ${job.id}`;
+
+  await assert.rejects(() => replaceRange(sql, {
+    table: "commerce_daily", fence: monthWriteFence(owner),
+    startDate: start, endDate: end, scope: { column: "source", value: "shopify" },
+    columns: ["date", "source", "channel", "orders", "revenue"],
+    conflict: ["date", "source", "channel"],
+    rows: [[start, "shopify", "online store", 1, 100]],
+    allowEmptyReplacement: true,
+  }), WriteFenceLostError, "an expired lease is not ownership");
+  assert.deepEqual(await storedTotals(sql, start, end), { orders: 0, revenue: 0 });
+});
+
+test(`[${ZONE}] a fenced write that loses the lease puts the month back, verdicts cleared`, async (t) => {
+  if (skipIfUnavailable(t)) return;
+  /*
+   * A month is written one date partition at a time, so a fence firing part-way
+   * leaves earlier partitions committed. The month can then no longer be said
+   * to hold one worker's complete pass, and deciding whose rows won is not
+   * something the code can know.
+   *
+   * So it is queued again, with its four verdicts cleared, to be written in
+   * full. Not lease-guarded, deliberately: the caller is by definition the
+   * worker that no longer owns the row, so a guarded version could not run.
+   */
+  const sql = await reset();
+  const { job } = await startRebuild({ from: "2024-05", to: "2024-05", client: sql });
+  const refusing: ConnectorRunner = async () => {
+    throw new WriteFenceLostError("the lease on 2024-05 is no longer held by this worker");
+  };
+  const slice = await runRebuildSlice({
+    client: worker(), budgetMs: 30_000, runConnector: refusing, verify: fixedVerifier(),
+  });
+  assert.equal(slice.processed[0]?.status, "failed");
+  assert.match(slice.processed[0]!.detail, /queued again to be rewritten in full/);
+
+  const month = (await rebuildProgress(job.id, sql)).months[0];
+  assert.equal(month.status, "pending", "it must be rewritten, not left as somebody's half");
+  assert.equal(month.commerceOk, null, "and no verdict may survive a doubtful write");
+  assert.equal(month.cityOk, null);
+  assert.match(month.detail, /lost the lease/);
+});
+
+test(`[${ZONE}] the fence does not raise when the month IS owned`, async (t) => {
+  if (skipIfUnavailable(t)) return;
+  /*
+   * The failure that would be worst, and the easiest to ship.
+   *
+   * The fence raises by dividing by a count. Postgres may fold constant
+   * subexpressions at PLAN time, so writing it as a literal `1/0` in a CASE
+   * would raise on every call — including every legitimate one — and the whole
+   * rebuild would refuse to write anything. The count is read from a table
+   * precisely so it cannot be folded, and this asserts the permitted case
+   * before any of the refusals above mean anything.
+   */
+  const sql = await reset();
+  await instance!.exec("DELETE FROM commerce_daily;");
+  const { job } = await startRebuild({ from: "2024-05", to: "2024-05", client: sql });
+  const owner = (await claimNextMonth(job.id, sql))!;
+  const { start, end } = monthWindow("2024-05");
+  const fence = monthWriteFence(owner);
+
+  // Directly, three times: the statement itself must be harmless when held.
+  for (let i = 0; i < 3; i += 1) {
+    const rows = await sql.query(fence.text, fence.values as unknown[]);
+    assert.ok(Array.isArray(rows), "the fence statement must simply succeed");
+  }
+  const held = await sql.query(fence.check.text, fence.check.values as unknown[]);
+  assert.equal((held[0] as { held?: boolean }).held, true, "and report itself as held");
+
+  // And through the real write helper, twice, so a fence is not single-use.
+  for (const orders of [3, 5]) {
+    await replaceRange(sql, {
+      table: "commerce_daily", fence,
+      startDate: start, endDate: end, scope: { column: "source", value: "shopify" },
+      columns: ["date", "source", "channel", "orders", "revenue"],
+      conflict: ["date", "source", "channel"],
+      rows: [[start, "shopify", "online store", orders, orders * 100]],
+    });
+  }
+  assert.deepEqual(await storedTotals(sql, start, end), { orders: 5, revenue: 500 });
+});
+
+test(`[${ZONE}] an unfenced write is untouched by any of this`, async (t) => {
+  if (skipIfUnavailable(t)) return;
+  // Every scheduled sync passes no fence and must behave exactly as before,
+  // or this safeguard would have cost the thing it was protecting.
+  const sql = await reset();
+  await instance!.exec("DELETE FROM commerce_daily;");
+  await replaceRange(sql, {
+    table: "commerce_daily",
+    startDate: "2024-05-01", endDate: "2024-05-31",
+    scope: { column: "source", value: "shopify" },
+    columns: ["date", "source", "channel", "orders", "revenue"],
+    conflict: ["date", "source", "channel"],
+    rows: [["2024-05-01", "shopify", "online store", 11, 1100]],
+  });
+  assert.deepEqual(await storedTotals(sql, "2024-05-01", "2024-05-31"), { orders: 11, revenue: 1100 });
+});
+
+/** The ledger's counted totals over a window, read the way the dashboard reads them. */
+async function storedTotals(
+  sql: SqlClient,
+  start: string,
+  end: string,
+): Promise<{ orders: number; revenue: number }> {
+  const rows = await sql`
+    SELECT COALESCE(SUM(orders), 0)::int AS orders, COALESCE(SUM(revenue), 0)::float AS revenue
+    FROM commerce_daily_counted
+    WHERE source = 'shopify' AND counted AND date BETWEEN ${start}::date AND ${end}::date
+  `;
+  return { orders: Number(rows[0].orders) || 0, revenue: Number(rows[0].revenue) || 0 };
+}
 
 // ===========================================================================
 // A whole rebuild, across workers that share nothing
@@ -635,6 +949,8 @@ test(`[${ZONE}] rounding is tolerated and a rupee is not`, () => {
     pincodeGeography: { orders: 10, revenue },
     cityGeography: { orders: 10, revenue },
     traffic: { orders: 10, revenue },
+    unplaced: { orders: 0, revenue: 0 },
+    unattributed: { orders: 0, revenue: 0 },
   });
   // The float cast can leave a hair. A rupee cannot be a rounding artefact.
   assert.equal(judge(fetched(1_000.4), stored(ledger.revenue)).commerceOk, true);
@@ -810,6 +1126,143 @@ test(`[${ZONE}] storedDimensions reads all four tables at their own grains`, asy
   // Outside the window, nothing is read.
   const empty = await storedDimensions("2024-04-01", "2024-04-30", sql);
   assert.deepEqual(empty.ledger, { orders: 0, revenue: 0 });
+});
+
+test(`[${ZONE}] an order with no address and no attribution is counted, and named`, async (t) => {
+  if (skipIfUnavailable(t)) return;
+  /*
+   * Why equality against the ledger is the right test at all.
+   *
+   * Shopify does not always give a shipping city, and often gives no UTM. The
+   * sync writes those orders to the ('', '') buckets rather than dropping
+   * them, so the geography and traffic tables still hold every counted order
+   * and can be compared to the ledger by equality. If they were dropped,
+   * every month containing one would disagree forever and the check would be
+   * measuring Shopify's address data rather than the rebuild.
+   *
+   * So two things are asserted here, and the second is why this is "handled
+   * explicitly" rather than "silently bucketed": the orders count, and how
+   * many of them had nothing to place is reported.
+   */
+  const sql = worker();
+  await instance!.exec(`
+    DELETE FROM commerce_daily; DELETE FROM order_geo_daily;
+    DELETE FROM geo_daily; DELETE FROM traffic_daily;
+  `);
+  // Three counted orders on one day: one fully described, one with no address,
+  // one with neither address nor attribution.
+  await instance!.exec(`
+    INSERT INTO commerce_daily (date, source, channel, orders, revenue)
+      VALUES ('2024-08-03', 'shopify', 'online store', 3, 3000);
+    INSERT INTO order_geo_daily (date, source, state, city, pincode, channel, orders, revenue) VALUES
+      ('2024-08-03', 'shopify', 'Delhi', 'New Delhi', '110001', 'online store', 1, 1000),
+      ('2024-08-03', 'shopify', '',      '',          '',       'online store', 2, 2000);
+    INSERT INTO geo_daily (date, state, city, channel, orders, revenue) VALUES
+      ('2024-08-03', 'Delhi', 'New Delhi', 'online store', 1, 1000),
+      ('2024-08-03', '',      '',          'online store', 2, 2000);
+    INSERT INTO traffic_daily (date, source, medium, campaign, landing_page, channel, orders, revenue) VALUES
+      ('2024-08-03', 'google', 'cpc', 'brand', '/', 'online store', 2, 2000),
+      ('2024-08-03', '',       '',    '',      '',  'online store', 1, 1000);
+  `);
+
+  const dimensions = await storedDimensions("2024-08-01", "2024-08-31", sql);
+  assert.deepEqual(dimensions.ledger, { orders: 3, revenue: 3000 });
+  assert.deepEqual(dimensions.cityGeography, { orders: 3, revenue: 3000 },
+    "an order with no city must still be counted, or geography could never reconcile");
+  assert.deepEqual(dimensions.pincodeGeography, { orders: 3, revenue: 3000 });
+  assert.deepEqual(dimensions.traffic, { orders: 3, revenue: 3000 },
+    "and so must an order with no attribution");
+
+  // Named, not just absorbed.
+  assert.deepEqual(dimensions.unplaced, { orders: 2, revenue: 2000 },
+    "the orders with no city must be reported as such");
+  assert.deepEqual(dimensions.unattributed, { orders: 1, revenue: 1000 },
+    "and so must the one with no source and no medium");
+
+  // And the month reconciles, with the missing data stated beside the verdict.
+  const verdict = judge(
+    { orders: 3, countedOrders: 3, revenue: 3000, countedRevenue: 3000 },
+    dimensions,
+  );
+  assert.equal(verdict.commerceOk, true);
+  assert.equal(verdict.cityOk, true);
+  assert.equal(verdict.trafficOk, true);
+  assert.equal(verdict.unplacedOrders, 2);
+  assert.equal(verdict.unattributedOrders, 1);
+  assert.match(verdict.detail, /all four tables agree/);
+  assert.match(verdict.detail, /2 order\(s\) with no city/, "the gap in the data must be on the row");
+  assert.match(verdict.detail, /1 with no attribution/);
+});
+
+test(`[${ZONE}] a medium without a source is not called unattributed`, async (t) => {
+  if (skipIfUnavailable(t)) return;
+  // Overstating the gap is its own kind of wrong: an order that arrived on a
+  // known medium has attribution, however partial.
+  const sql = worker();
+  await instance!.exec(`DELETE FROM traffic_daily; DELETE FROM commerce_daily;`);
+  await instance!.exec(`
+    INSERT INTO traffic_daily (date, source, medium, campaign, landing_page, channel, orders, revenue) VALUES
+      ('2024-09-02', '', 'referral', '', '', 'online store', 4, 400),
+      ('2024-09-02', '', '',         '', '', 'online store', 1, 100);
+  `);
+  const dimensions = await storedDimensions("2024-09-01", "2024-09-30", sql);
+  assert.deepEqual(dimensions.unattributed, { orders: 1, revenue: 100 },
+    "only the row with neither source nor medium counts as unattributed");
+});
+
+test(`[${ZONE}] the cohort is counted and non-cancelled on BOTH sides`, async (t) => {
+  if (skipIfUnavailable(t)) return;
+  /*
+   * The cohort question, measured.
+   *
+   * The stored side reads the `_counted` views, which exclude channels nobody
+   * approved, and `orders`, which excludes cancellations — they live in
+   * `cancelled`. Shopify's side comes from the reconciliation's
+   * `countedOrders` / `countedRevenue`, built from the same two rules.
+   *
+   * Comparing against Shopify's RAW total instead would report every excluded
+   * channel and every cancellation as a discrepancy, which is how a month full
+   * of Shopify POS orders would look broken when it is correct.
+   */
+  const sql = worker();
+  await instance!.exec(`
+    DELETE FROM commerce_daily; DELETE FROM order_geo_daily;
+    DELETE FROM geo_daily; DELETE FROM traffic_daily;
+  `);
+  await instance!.exec(`
+    INSERT INTO commerce_daily (date, source, channel, orders, revenue, cancelled, cancelled_revenue) VALUES
+      -- counted, live
+      ('2024-10-04', 'shopify', 'online store',  20, 20000, 2, 2000),
+      -- an excluded channel, which must not reach either side
+      ('2024-10-04', 'shopify', 'shopify pos',    9,  9000, 0,    0),
+      -- another source entirely
+      ('2024-10-04', 'shiprocket', '',            4,  4000, 0,    0);
+    INSERT INTO geo_daily (date, state, city, channel, orders, revenue) VALUES
+      ('2024-10-04', 'Delhi', 'New Delhi', 'online store', 20, 20000),
+      ('2024-10-04', 'Delhi', 'New Delhi', 'shopify pos',   9,  9000);
+    INSERT INTO order_geo_daily (date, source, state, city, pincode, channel, orders, revenue) VALUES
+      ('2024-10-04', 'shopify', 'Delhi', 'New Delhi', '110001', 'online store', 20, 20000),
+      ('2024-10-04', 'shopify', 'Delhi', 'New Delhi', '110001', 'shopify pos',   9,  9000);
+    INSERT INTO traffic_daily (date, source, medium, campaign, landing_page, channel, orders, revenue) VALUES
+      ('2024-10-04', 'google', 'cpc', 'brand', '/', 'online store', 20, 20000),
+      ('2024-10-04', 'google', 'cpc', 'brand', '/', 'shopify pos',   9,  9000);
+  `);
+
+  const dimensions = await storedDimensions("2024-10-01", "2024-10-31", sql);
+  assert.deepEqual(dimensions.ledger, { orders: 20, revenue: 20000 },
+    "the excluded channel, the cancellations and the other source must all be out");
+  assert.deepEqual(dimensions.cityGeography, { orders: 20, revenue: 20000 });
+  assert.deepEqual(dimensions.pincodeGeography, { orders: 20, revenue: 20000 });
+  assert.deepEqual(dimensions.traffic, { orders: 20, revenue: 20000 });
+
+  // Shopify's counted cohort agrees, so the month reconciles.
+  assert.equal(judge({ orders: 31, countedOrders: 20, revenue: 31000, countedRevenue: 20000 },
+    dimensions).commerceOk, true);
+
+  // And the raw cohort does not, which is what makes the distinction load-bearing.
+  assert.equal(judge({ orders: 31, countedOrders: 31, revenue: 31000, countedRevenue: 31000 },
+    dimensions).commerceOk, false,
+    "measuring against Shopify's raw total would report a correct month as broken");
 });
 
 test(`[${ZONE}] the database refuses a status nobody handles`, async (t) => {

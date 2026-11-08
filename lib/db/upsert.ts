@@ -15,6 +15,93 @@ import type { SqlClient } from "./client";
 /** Postgres caps a statement at 65535 bound parameters; stay well clear. */
 const MAX_PARAMS = 30_000;
 
+/**
+ * A precondition that must still hold INSIDE each write transaction.
+ *
+ * The problem it solves: a long job hands a month to a worker with a lease, and
+ * the lease can expire while that worker is still going. Guarding only the
+ * worker's status write — "did I still own this when I recorded my verdict" —
+ * leaves the reporting rows unguarded, so a worker that lost its claim could
+ * still overwrite the rows a newer worker had already written and verified. The
+ * month would then be marked reconciled against data that is not the data
+ * stored.
+ *
+ * Checking ownership just before the write does not fix it: the write is what
+ * has to be conditional, and a check in a separate statement can always be
+ * overtaken between the check and the write. So the caller supplies a statement
+ * that RAISES when its precondition is gone, and it is the first statement of
+ * every transaction here. Postgres then either commits the precondition and the
+ * write together, or neither.
+ *
+ * Nothing in this file knows what the precondition means. It is a statement and
+ * a description, which keeps the rebuild's lease out of the write layer.
+ */
+export type WriteFence = {
+  /**
+   * SQL that must raise when the precondition no longer holds.
+   *
+   * It must raise from a value the planner CANNOT fold to a constant — a
+   * subquery over a table, not `1/0` — because Postgres may evaluate constant
+   * subexpressions at plan time and would then raise on every call, including
+   * the ones that should succeed.
+   */
+  text: string;
+  values: Array<string | number | boolean | null>;
+  /** Answers whether the precondition holds, so a failure can be explained. */
+  check: { text: string; values: Array<string | number | boolean | null> };
+  /** Plain language, for the error a person reads. */
+  what: string;
+};
+
+/** Thrown when a write was refused because its precondition had gone. */
+export class WriteFenceLostError extends Error {
+  readonly what: string;
+  readonly cause?: unknown;
+  constructor(what: string, cause?: unknown) {
+    super(
+      `Refused to write: ${what}. The transaction was rolled back, so nothing was changed — ` +
+      `another worker owns this range and its data stands.`,
+    );
+    this.name = "WriteFenceLostError";
+    this.what = what;
+    this.cause = cause;
+  }
+}
+
+/**
+ * Runs a write, and turns a precondition failure into a clear error.
+ *
+ * The precondition is asserted by SQL that raises, so a lost fence arrives here
+ * as whatever Postgres chose to say — most likely a division by zero. Rather
+ * than match on that message, which would break the moment the idiom changes,
+ * this asks the fence directly whether it still holds. A failure that is not a
+ * lost fence is rethrown untouched.
+ */
+async function fenced<T>(
+  sql: SqlClient,
+  fence: WriteFence | undefined,
+  work: () => Promise<T>,
+): Promise<T> {
+  if (!fence) return work();
+  try {
+    return await work();
+  } catch (error) {
+    let held = true;
+    try {
+      const answer: unknown = await sql.query(fence.check.text, fence.check.values);
+      const read = Array.isArray(answer) ? answer : (answer as { rows?: unknown })?.rows;
+      const first = Array.isArray(read) ? (read[0] as Record<string, unknown> | undefined) : undefined;
+      // Fail closed on an unreadable answer: a precondition that cannot be
+      // confirmed is not one to report as intact.
+      held = first ? Object.values(first)[0] === true : false;
+    } catch {
+      held = false;
+    }
+    if (!held) throw new WriteFenceLostError(fence.what, error);
+    throw error;
+  }
+}
+
 export type UpsertOptions = {
   table: string;
   columns: string[];
@@ -36,6 +123,15 @@ export type UpsertOptions = {
    * Without this each would blank the other's work on every run.
    */
   updateColumns?: string[];
+  /**
+   * A precondition that must hold inside every transaction this write makes.
+   *
+   * Optional, and absent for every ordinary sync: the scheduled jobs are
+   * already serialised by their own lease and have no second owner to lose a
+   * race to. The historical rebuild supplies one, because its months are
+   * claimed and reclaimed and a stale claim must not be able to write.
+   */
+  fence?: WriteFence;
 };
 
 /**
@@ -43,7 +139,7 @@ export type UpsertOptions = {
  * Returns the number of rows sent.
  */
 export async function upsert(sql: SqlClient, options: UpsertOptions): Promise<number> {
-  const { table, columns, conflict, rows, touchColumn = "synced_at", updateColumns } = options;
+  const { table, columns, conflict, rows, touchColumn = "synced_at", updateColumns, fence } = options;
   if (rows.length === 0) return 0;
 
   const perRow = columns.length;
@@ -80,7 +176,23 @@ export async function upsert(sql: SqlClient, options: UpsertOptions): Promise<nu
       `ON CONFLICT (${conflict.join(", ")}) ` +
       (setClause ? `DO UPDATE SET ${setClause}` : "DO NOTHING");
 
-    await sql.query(statement, values);
+    /*
+     * A fenced chunk goes in a transaction; an unfenced one does not.
+     *
+     * This path is not transactional by design — an upsert has nothing to roll
+     * back, since every statement is idempotent on the natural key. But a
+     * precondition only means anything if it commits with the write, so when
+     * one is supplied the chunk is wrapped. Keeping the unfenced path exactly
+     * as it was means every scheduled sync behaves identically to before.
+     */
+    if (fence) {
+      await fenced(sql, fence, () => sql.transaction((txn) => [
+        txn.query(fence.text, fence.values),
+        txn.query(statement, values),
+      ]));
+    } else {
+      await sql.query(statement, values);
+    }
     written += chunk.length;
   }
 
@@ -237,7 +349,7 @@ export async function replaceRange(
 ): Promise<number> {
   const {
     table, columns, conflict, rows, touchColumn = "synced_at", updateColumns,
-    startDate, endDate, scope, dateColumn = "date", allowEmptyReplacement = false,
+    startDate, endDate, scope, dateColumn = "date", allowEmptyReplacement = false, fence,
   } = options;
 
   // Identifiers come from call sites in this repo, never from input — but a
@@ -364,19 +476,21 @@ export async function replaceRange(
     const perChunk = Math.max(1, Math.floor(MAX_PARAMS / columns.length));
     // One request, one transaction: the delete and every insert for these
     // dates commit together or not at all.
-    await sql.transaction((txn) => {
-      const queries = [
+    await fenced(sql, fence, () => sql.transaction((txn) => {
+      // First, so the delete cannot commit without it.
+      const queries = fence ? [txn.query(fence.text, fence.values)] : [];
+      queries.push(
         txn.query(
           deleteSql,
           scope ? [partition.from, partition.to, scope.value] : [partition.from, partition.to],
         ),
-      ];
+      );
       for (let at = 0; at < partition.rows.length; at += perChunk) {
         const { text, values } = insertFor(partition.rows.slice(at, at + perChunk));
         queries.push(txn.query(text, values));
       }
       return queries;
-    });
+    }));
     written += partition.rows.length;
   }
 
@@ -443,7 +557,7 @@ export async function replaceSharedRange(
   const {
     table, columns, conflict, rows, touchColumn = "synced_at", updateColumns,
     startDate, endDate, sharedColumn = "channel", emptyWhenAllZero,
-    dateColumn = "date", allowEmptyReplacement = false,
+    dateColumn = "date", allowEmptyReplacement = false, fence,
   } = options;
 
   for (const name of [table, dateColumn, sharedColumn, ...columns, ...emptyWhenAllZero]) {
@@ -566,11 +680,13 @@ export async function replaceSharedRange(
   for (const partition of partitions) {
     const perChunk = Math.max(1, Math.floor(MAX_PARAMS / columns.length));
     const bounds = [partition.from, partition.to];
-    await sql.transaction((txn) => {
-      const queries = [
+    await fenced(sql, fence, () => sql.transaction((txn) => {
+      // First, so neither the reset nor the delete can commit without it.
+      const queries = fence ? [txn.query(fence.text, fence.values)] : [];
+      queries.push(
         txn.query(resetSql, bounds),
         txn.query(deleteSql, bounds),
-      ];
+      );
       for (let at = 0; at < partition.rows.length; at += perChunk) {
         const { text, values } = insertFor(partition.rows.slice(at, at + perChunk));
         queries.push(txn.query(text, values));
@@ -579,7 +695,7 @@ export async function replaceSharedRange(
       // never observed emptied-but-not-yet-removed.
       queries.push(txn.query(dropEmptySql, bounds));
       return queries;
-    });
+    }));
     written += partition.rows.length;
   }
 

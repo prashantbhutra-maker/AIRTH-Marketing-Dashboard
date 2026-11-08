@@ -8,6 +8,7 @@
 
 import { requireSql } from "@/lib/db/client";
 import { upsert, clearRange, replaceRange, replaceSharedRange } from "@/lib/db/upsert";
+import type { WriteFence } from "@/lib/db/upsert";
 import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
 import { isPaidFrom } from "@/lib/metrics/attribution";
@@ -157,7 +158,21 @@ const COMMERCE_LEASE = SHARED_ROW_LEASE;
  * change has them write the same rows as commerce, they will need to join this
  * lease rather than rely on that separation holding.
  */
-export async function syncCommerce(startDate: string, endDate: string): Promise<CommerceSyncResult> {
+export async function syncCommerce(
+  startDate: string,
+  endDate: string,
+  /**
+   * A precondition every write must still satisfy when it commits.
+   *
+   * Absent for the scheduled syncs, which have no second owner: the commerce
+   * lease above already serialises them. The historical rebuild supplies one,
+   * because its months are claimed and reclaimed — and a worker whose claim
+   * expired must not be able to overwrite rows a newer worker already wrote
+   * and verified. See monthWriteFence in lib/sync/rebuild.ts.
+   */
+  options: { fence?: WriteFence } = {},
+): Promise<CommerceSyncResult> {
+  const { fence } = options;
   // A database problem throws out of here rather than looking like a skip.
   const lease = await acquireLease(COMMERCE_LEASE, LEASE_MINUTES);
   if (!lease) {
@@ -171,7 +186,7 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
     };
   }
   try {
-    return await runCommerceSync(startDate, endDate);
+    return await runCommerceSync(startDate, endDate, fence);
   } finally {
     // Always, including on a throw: a lease kept after a failure would block
     // every later run until it expired.
@@ -179,7 +194,11 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   }
 }
 
-async function runCommerceSync(startDate: string, endDate: string): Promise<CommerceSyncResult> {
+async function runCommerceSync(
+  startDate: string,
+  endDate: string,
+  fence?: WriteFence,
+): Promise<CommerceSyncResult> {
   const sql = requireSql();
   const anomalies = { negativeNet: 0, editedAndRefunded: 0, orders: [] as string[] };
   const warnings: string[] = [];
@@ -437,6 +456,7 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
         "cancelled", "cancelled_revenue", "returned", "returned_revenue",
       ],
       conflict: ["date", "source", "channel"],
+      fence,
       rows: [...byDate.entries()].map(([date, entry]) => [
         date,
         "shiprocket",
@@ -517,6 +537,7 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
         "cancelled", "cancelled_revenue", "returned", "returned_revenue",
       ],
       conflict: ["date", "source", "channel"],
+      fence,
       rows: [...byDateChannel.values()].map((entry) => [
         entry.date,
         "shopify",
@@ -593,6 +614,7 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
       table: "geo_daily",
       columns: ["date", "state", "city", "channel", "orders", "revenue"],
       conflict: ["date", "state", "city", "channel"],
+      fence,
       // Only the commerce half; sessions belong to the GA4 sync, which writes
       // its own row at channel = ''.
       updateColumns: ["orders", "revenue"],
@@ -689,6 +711,7 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
         "cancelled", "cancelled_revenue", "returned", "returned_revenue",
       ],
       conflict: ["date", "source", "state", "city", "pincode", "channel"],
+      fence,
       rows: [...byOrderPlace.values()].map((entry) => [
         entry.date, source, entry.state, entry.city, entry.pincode, entry.channel,
         entry.orders, entry.revenue,
@@ -774,6 +797,7 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
         "date", "source", "medium", "campaign", "landing_page", "channel", "orders", "revenue",
       ],
       conflict: ["date", "source", "medium", "campaign", "landing_page", "channel"],
+      fence,
       updateColumns: ["orders", "revenue"],
       startDate,
       endDate,

@@ -38,10 +38,11 @@ import { recordSync } from "@/lib/db/client";
 import { reconcile, storedDimensions } from "@/lib/insights/reconcile";
 import type { Reconciliation, StoredDimensions } from "@/lib/insights/reconcile";
 import { CONNECTORS, VERIFIABLE_CONNECTOR, isConnector } from "./registry";
-import type { ConnectorResult } from "./registry";
+import type { ConnectorResult, ConnectorOptions } from "./registry";
+import { WriteFenceLostError } from "@/lib/db/upsert";
 import {
   activeJob, claimNextMonth, finishMonth, failMonth, settleJob, monthWindow, rebuildProgress,
-  MAX_ATTEMPTS,
+  monthWriteFence, requeueMonth, MAX_ATTEMPTS,
 } from "./rebuild";
 import type { Claim, Month, MonthOutcome, RebuildJob } from "./rebuild";
 
@@ -75,6 +76,7 @@ export type ConnectorRunner = (
   connector: string,
   start: string,
   end: string,
+  options?: ConnectorOptions,
 ) => Promise<ConnectorResult>;
 
 /** Injected in tests, so verification can be driven without Shopify. */
@@ -114,13 +116,13 @@ export type SliceResult = {
   durationMs: number;
 };
 
-const real: ConnectorRunner = async (connector, start, end) => {
+const real: ConnectorRunner = async (connector, start, end, options) => {
   if (!isConnector(connector)) throw new Error(`Unknown connector: ${connector}`);
   // Recorded in sync_runs exactly as a scheduled sync is, so a rebuild is
   // visible on the Data health screen rather than being invisible work that
   // happened to the database.
   return (await recordSync(`rebuild:${connector}`, async () => {
-    const outcome = (await CONNECTORS[connector](start, end)) as ConnectorResult;
+    const outcome = (await CONNECTORS[connector](start, end, options)) as ConnectorResult;
     return { result: outcome, rowsWritten: Number(outcome?.rowsWritten) || 0 };
   })) as ConnectorResult;
 };
@@ -152,6 +154,17 @@ export function judge(
   const agrees = (a: { orders: number; revenue: number }, b: { orders: number; revenue: number }) =>
     a.orders === b.orders && Math.abs(a.revenue - b.revenue) <= TOLERANCE;
 
+  /*
+   * The cohort, named once so it cannot drift.
+   *
+   * `countedOrders` and `countedRevenue` come from the reconciliation, which
+   * builds them from Shopify's own orders filtered to the approved channels
+   * and with cancellations excluded — the same cohort the stored ledger holds.
+   * Comparing the stored counted total against Shopify's RAW total would
+   * report every excluded channel and every cancellation as a discrepancy, and
+   * comparing it against a figure that included refunds would report every
+   * refund as one.
+   */
   const shopify = { orders: fetched.countedOrders, revenue: fetched.countedRevenue };
   const commerceOk = agrees(ledger, shopify);
   const pincodeOk = agrees(stored.pincodeGeography, ledger);
@@ -168,6 +181,26 @@ export function judge(
     trafficOk ? null : gap("traffic vs ledger", stored.traffic, ledger),
   ].filter(Boolean).join("; ");
 
+  /*
+   * What Shopify could not place or attribute, reported and NOT failed.
+   *
+   * An order with no shipping address is written to the ('', '') city bucket
+   * rather than dropped, which is the reason equality against the ledger is
+   * the right test at all — were such orders dropped, every month holding one
+   * would disagree forever and the check would be measuring Shopify's address
+   * data instead of the rebuild. So this is handled explicitly in both
+   * senses: the orders are counted, and how many of them had nothing to place
+   * is recorded where a person will see it.
+   */
+  const missing = [
+    stored.unplaced.orders > 0
+      ? `${stored.unplaced.orders} order(s) with no city`
+      : null,
+    stored.unattributed.orders > 0
+      ? `${stored.unattributed.orders} with no attribution`
+      : null,
+  ].filter(Boolean).join(", ");
+
   return {
     rowsWritten: 0,
     verified: true,
@@ -176,7 +209,9 @@ export function judge(
     shopifyRevenue: shopify.revenue,
     storedOrders: ledger.orders,
     storedRevenue: ledger.revenue,
-    detail: detail || "all four tables agree",
+    unplacedOrders: stored.unplaced.orders,
+    unattributedOrders: stored.unattributed.orders,
+    detail: [detail || "all four tables agree", missing].filter(Boolean).join("; "),
   };
 }
 
@@ -319,7 +354,9 @@ async function processMonth(context: {
 
   let rowsWritten = 0;
   try {
-    const outcome = await runConnector(job.connector, start, end);
+    // The claim travels with the write, so every transaction re-asserts it and
+    // a worker that lost the month cannot change a single reporting row.
+    const outcome = await runConnector(job.connector, start, end, { fence: monthWriteFence(claim) });
     rowsWritten = Number(outcome?.rowsWritten) || 0;
 
     // Another writer holds the connector's own lease, so nothing was fetched.
@@ -342,6 +379,37 @@ async function processMonth(context: {
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+
+    /*
+     * The write was refused because this worker no longer owns the month.
+     *
+     * Handled apart from every other failure, because the ordinary path is
+     * lease-guarded and this worker would fail that guard — it would record
+     * nothing and the month would keep whatever the new owner says about it.
+     * That is the wrong answer here: a month is written one date partition at
+     * a time, so partitions committed before the fence fired are already
+     * stored, and the month can no longer be said to hold one worker's
+     * complete pass.
+     *
+     * So it goes back in the queue unconditionally, with its four verdicts
+     * cleared, to be written again in full. Safe, because every historical
+     * write replaces its range rather than adding to it; and necessary,
+     * because the alternative is a month reported as reconciled over figures
+     * nobody verified.
+     */
+    if (error instanceof WriteFenceLostError) {
+      const requeued = await requeueMonth(
+        claim.jobId, claim.month,
+        `a write was refused part-way because this worker lost the lease; the month is queued ` +
+        `again to be written in full rather than left half from each worker`,
+        sql,
+      );
+      return {
+        month: claim.month, status: "failed", rowsWritten, recorded: requeued,
+        detail: "lost the lease mid-write; queued again to be rewritten in full",
+      };
+    }
+
     const { recorded, willRetry } = await failMonth(claim, message, sql);
     return {
       month: claim.month, status: "failed", rowsWritten: 0, recorded,
@@ -363,6 +431,7 @@ async function processMonth(context: {
       verified: false,
       commerceOk: null, pincodeOk: null, cityOk: null, trafficOk: null,
       shopifyOrders: null, shopifyRevenue: null, storedOrders: null, storedRevenue: null,
+      unplacedOrders: null, unattributedOrders: null,
       detail,
     }, sql);
     return { month: claim.month, status, rowsWritten, recorded, detail };
@@ -385,6 +454,7 @@ async function processMonth(context: {
       verified: false,
       commerceOk: null, pincodeOk: null, cityOk: null, trafficOk: null,
       shopifyOrders: null, shopifyRevenue: null, storedOrders: null, storedRevenue: null,
+      unplacedOrders: null, unattributedOrders: null,
       detail: `written, but not verified: ${message}`,
     }, sql);
     return {

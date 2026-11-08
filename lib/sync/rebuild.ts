@@ -30,6 +30,7 @@
 
 import { randomUUID } from "node:crypto";
 import { getSql } from "@/lib/db/client";
+import type { WriteFence } from "@/lib/db/upsert";
 import type { SqlClient } from "@/lib/db/client";
 
 /** 'YYYY-MM'. The unit of work, because that is what reconciles. */
@@ -285,6 +286,15 @@ export type MonthOutcome = {
   shopifyRevenue: number | null;
   storedOrders: number | null;
   storedRevenue: number | null;
+  /**
+   * Counted orders Shopify could not place or attribute.
+   *
+   * Recorded, never a reason to fail a month: an order with no shipping
+   * address is Shopify's data, not a defect in the rebuild. Null when the
+   * month was not verified, so "none" and "not looked at" stay distinct.
+   */
+  unplacedOrders: number | null;
+  unattributedOrders: number | null;
   detail: string;
 };
 
@@ -328,6 +338,8 @@ export async function finishMonth(
            shopify_revenue = ${outcome.shopifyRevenue},
            stored_orders = ${outcome.storedOrders},
            stored_revenue = ${outcome.storedRevenue},
+           unplaced_orders = ${outcome.unplacedOrders},
+           unattributed_orders = ${outcome.unattributedOrders},
            detail = ${outcome.detail},
            lease_until = NULL,
            lease_token = NULL,
@@ -404,6 +416,8 @@ export type RebuildProgress = {
     trafficOk: boolean | null;
     shopifyOrders: number | null;
     storedOrders: number | null;
+    unplacedOrders: number | null;
+    unattributedOrders: number | null;
     detail: string;
   }>;
 };
@@ -429,7 +443,7 @@ export async function rebuildProgress(
   const job = toJob(jobRows[0]);
   const rows = await sql`
     SELECT month, status, attempts, rows_written, commerce_ok, pincode_ok, city_ok, traffic_ok,
-           shopify_orders, stored_orders, detail
+           shopify_orders, stored_orders, unplaced_orders, unattributed_orders, detail
     FROM rebuild_months WHERE job_id = ${job.id} ORDER BY month
   `;
 
@@ -449,6 +463,8 @@ export async function rebuildProgress(
       trafficOk: row.traffic_ok === null ? null : row.traffic_ok === true,
       shopifyOrders: row.shopify_orders === null ? null : Number(row.shopify_orders),
       storedOrders: row.stored_orders === null ? null : Number(row.stored_orders),
+      unplacedOrders: row.unplaced_orders === null ? null : Number(row.unplaced_orders),
+      unattributedOrders: row.unattributed_orders === null ? null : Number(row.unattributed_orders),
       detail: String(row.detail ?? ""),
     };
   });
@@ -538,4 +554,82 @@ export async function retryFailedMonths(
     `;
   }
   return rows.length;
+}
+
+/**
+ * The precondition every reporting-row write of a claimed month must satisfy.
+ *
+ * Fencing `rebuild_months` alone was not enough, and the gap is worth stating
+ * exactly. `finishMonth` and `failMonth` are guarded on the lease token, so a
+ * worker that lost its claim cannot record a verdict. Nothing guarded the
+ * rows: that worker could still reach `commerce_daily` and the three tables
+ * beside it and overwrite data a newer worker had already written AND
+ * verified. The month would then read `reconciled` against figures that are
+ * not the figures stored — a false pass with no trace of itself anywhere.
+ *
+ * So the claim is re-asserted inside each write transaction:
+ *
+ *   FOR UPDATE   locks this claim row for the life of the transaction, so a
+ *                competing `claimNextMonth` — which skips locked rows — cannot
+ *                take the month out from under a write in progress.
+ *   1 / count    raises when the row is gone, which rolls the transaction back
+ *                with nothing written.
+ *
+ * The division is over a subquery rather than a literal `1/0` on purpose:
+ * Postgres may fold constant subexpressions at plan time, and a literal would
+ * then raise on every call, including the ones that should succeed.
+ */
+export function monthWriteFence(claim: Claim): WriteFence {
+  const owned =
+    `SELECT 1 FROM rebuild_months
+      WHERE job_id = $1 AND month = $2 AND lease_token = $3 AND lease_until > now()`;
+  return {
+    text: `WITH owned AS (${owned} FOR UPDATE) SELECT 1 / (SELECT count(*)::int FROM owned)`,
+    values: [claim.jobId, claim.month, claim.token],
+    check: { text: `SELECT EXISTS (${owned}) AS held`, values: [claim.jobId, claim.month, claim.token] },
+    what: `the lease on ${claim.month} is no longer held by this worker`,
+  };
+}
+
+/**
+ * Puts a month back in the queue unconditionally, because its data is in doubt.
+ *
+ * Deliberately NOT lease-guarded, which is the opposite of every other write
+ * here, so the reason matters. This is called when a write was refused
+ * part-way: the fence stops a stale worker at its next transaction, but a
+ * month is written one date partition at a time, so partitions committed
+ * before the fence fired are already there. Whoever owns the month now may
+ * have written the rest.
+ *
+ * The honest response is not to decide whose rows won. It is to say the month
+ * has not been shown to be right and must be written again in full — which is
+ * safe, because every historical write replaces its range rather than adding
+ * to it. A guarded version of this could not run at all, since the caller is
+ * by definition the worker that no longer owns the row.
+ */
+export async function requeueMonth(
+  jobId: string,
+  month: Month,
+  reason: string,
+  client: SqlClient | null = getSql(),
+): Promise<boolean> {
+  const sql = need(client);
+  const rows = await sql`
+    UPDATE rebuild_months
+       SET status = 'pending',
+           lease_until = now() + (${RETRY_BACKOFF_MINUTES}::int * interval '1 minute'),
+           lease_token = NULL,
+           finished_at = NULL,
+           commerce_ok = NULL, pincode_ok = NULL, city_ok = NULL, traffic_ok = NULL,
+           detail = ${reason.slice(0, 2000)}
+     WHERE job_id = ${jobId} AND month = ${month}
+    RETURNING month
+  `;
+  if (rows.length) {
+    await sql`
+      UPDATE rebuild_jobs SET status = 'queued', updated_at = now()
+      WHERE id = ${jobId} AND status IN ('done', 'failed')
+    `;
+  }
+  return rows.length > 0;
 }

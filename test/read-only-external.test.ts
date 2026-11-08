@@ -486,6 +486,6 @@ test(`[${ZONE}] the rebuild reaches Shopify only through the guarded client`, ()
 
   const worker = code("lib/sync/rebuild-worker.ts");
   assert.ok(!/\bfetch\s*\(/.test(worker), "nor the worker");
-  assert.match(worker, /CONNECTORS\[connector\]\(start, end\)/,
+  assert.match(worker, /CONNECTORS\[connector\]\(start, end, options\)/,
     "the worker must call the registry's function rather than build a request");
 });
