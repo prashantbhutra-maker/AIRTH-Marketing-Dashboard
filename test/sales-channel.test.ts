@@ -13,7 +13,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  APPROVED_CHANNELS,
   allowedChannelNames,
+  channelPolicy,
   classifyOrderChannel,
   includedChannels,
   normaliseChannel,
@@ -43,10 +45,17 @@ test(`[${ZONE}] every other channel in this store is excluded`, () => {
   }
 });
 
-test(`[${ZONE}] sourceName's legacy spelling for the storefront is counted`, () => {
-  // "web" is what sourceName carries for a storefront order, and is the most
-  // reliably populated of the three fields on older orders.
-  assert.equal(classifyOrderChannel({ sourceName: "web" }).included, true);
+test(`[${ZONE}] sourceName's ambiguous "web" is not counted`, () => {
+  // It used to be, as weak evidence for the storefront. It is not any more.
+  //
+  // `sourceName` reports "web" for a storefront order AND for everything
+  // written through the Admin API, so admitting it attributes internal offline
+  // sales to Online Store. The reason it was tolerated was a fear of deleting
+  // revenue from orders that predate `channelInformation` — and a reconcile of
+  // all 36 months of this store's history settled that: every order carries an
+  // explicit channel, "(none reported)" appears nowhere, and this rescue has
+  // never once fired. Closing it moves no rupee and shuts a fail-open path.
+  assert.equal(classifyOrderChannel({ sourceName: "web" }).included, false);
   assert.equal(classifyOrderChannel({ channelName: "online_store" }).included, true);
 });
 
@@ -97,8 +106,19 @@ test(`[${ZONE}] the first populated field is the one reported`, () => {
 });
 
 test(`[${ZONE}] the counted channels are reportable, not hidden`, () => {
-  const names = includedChannels();
-  assert.deepEqual(names, ["Online Store", "fastrr checkout"]);
+  // All three approved channels. Draft Orders used to be absent here and from
+  // the constants, counting only because a row existed in sales_channels — so
+  // a lookup failure dropped it with no symptom.
+  assert.deepEqual(includedChannels(), ["Online Store", "fastrr checkout", "Draft Orders"]);
+});
+
+test(`[${ZONE}] genuine Draft Orders are counted, and the Admin tool is not`, () => {
+  // The distinction the whole policy turns on. Both originate in the Admin;
+  // they are different Shopify publication channels and are told apart by
+  // name, never inferred from where the order was created.
+  assert.equal(classifyOrderChannel({ channelName: "Draft Orders" }).included, true);
+  assert.equal(classifyOrderChannel({ channelName: "draft orders" }).included, true);
+  assert.equal(classifyOrderChannel({ channelName: "airth admin dashboard" }).included, false);
 });
 
 test(`[${ZONE}] order ids match across the two systems' formats`, () => {
@@ -132,16 +152,18 @@ test(`[${ZONE}] an explicit channel is never overridden by sourceName`, () => {
   assert.equal(verdict.label, "AIRTH ADMIN DASHBOARD");
 });
 
-test(`[${ZONE}] sourceName still rescues an order with no channel at all`, () => {
-  // Older orders may predate channelInformation. Discarding them would delete
-  // real revenue, so weak evidence is better than none — but only then.
+test(`[${ZONE}] an order carrying only sourceName is visible but not counted`, () => {
+  // Fail closed, and stay diagnosable. The order is not discarded and not
+  // silently absorbed into Online Store: it is stored under the channel
+  // "web", which no longer appears in the allowlist, so it is excluded and a
+  // run of such orders is visible as a named channel rather than as a quiet
+  // lift in storefront revenue.
   const verdict = classifyOrderChannel({ sourceName: "web" });
-  assert.equal(verdict.included, true);
-  assert.equal(verdict.viaSourceName, true, "and it is recorded as a fallback");
+  assert.equal(verdict.included, false);
+  assert.equal(verdict.viaSourceName, true, "and it is recorded as weak evidence");
   // The label used to read "Online Store (from sourceName)", which was good
   // prose and is now wrong: the label is normalised and matched against
-  // sales_channels by equality, so decorating it would match no row and the
-  // order would silently stop counting on the next page load.
+  // sales_channels by equality, so decorating it would match no row.
   assert.equal(verdict.label, "web");
 });
 
@@ -150,19 +172,34 @@ test(`[${ZONE}] every label a verdict can produce is a usable storage key`, () =
   // compared to sales_channels.channel, so any decoration added to it later
   // would break the match — and the order would vanish from revenue rather
   // than produce an error.
-  const cases = [
+  const counted = [
     { channelName: "Online Store" },
     { channelName: "fastrr checkout" },
+    { channelName: "Draft Orders" },
     { handle: "Online Store" },
     { appName: "fastrr checkout" },
-    { sourceName: "web" },
   ];
-  for (const fields of cases) {
+  for (const fields of counted) {
     const verdict = classifyOrderChannel(fields);
     assert.equal(verdict.included, true, JSON.stringify(fields));
     assert.ok(
       allowedChannelNames().includes(normaliseChannel(verdict.label)),
       `${verdict.label} must normalise to something the allowlist contains`,
+    );
+  }
+
+  // An excluded verdict's label has to be just as usable a key: it is what
+  // gets stored, and the view matches it against sales_channels by equality.
+  for (const fields of [{ sourceName: "web" }, { channelName: "airth admin dashboard" }, {}]) {
+    const verdict = classifyOrderChannel(fields);
+    assert.equal(verdict.included, false, JSON.stringify(fields));
+    // It must still normalise to a non-empty key. A label that normalises to
+    // "" would be stored as channel = '', which every _counted view treats as
+    // a legacy row and counts UNCONDITIONALLY — so an excluded order with a
+    // blank label would come back as revenue.
+    assert.ok(
+      normaliseChannel(verdict.label).length > 0,
+      `${JSON.stringify(fields)} produced label ${JSON.stringify(verdict.label)}, which normalises to nothing`,
     );
   }
 });
@@ -204,5 +241,157 @@ test(`[${ZONE}] the Shopify query is valid GraphQL, not TypeScript`, async () =>
   // would fall through to the weakest evidence available.
   for (const field of ["sourceName", "app { name }", "channelInformation", "totalPriceSet"]) {
     assert.ok(query.includes(field), `the query must still request ${field}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// A configuration failure is not a policy
+//
+// The defect these pin down cost 15 Draft Orders and ₹83,739.00 with no
+// symptom: `sales_channels` is the central source of eligibility, the code
+// held a fallback that did not include Draft Orders, and an empty result was
+// indistinguishable from a failed lookup. Both produced confident totals.
+// ---------------------------------------------------------------------------
+
+test(`[${ZONE}] a failed lookup is reported, not absorbed`, () => {
+  const policy = channelPolicy(null);
+  assert.equal(policy.unavailable, true, "the caller must be able to see this happened");
+  assert.equal(policy.source, "fallback");
+  // And the fallback it falls back to must itself be complete, or the failure
+  // silently becomes a wrong number instead of an unavailable one.
+  assert.deepEqual(policy.driftFromFallback, [], "the fallback must cover all three approved channels");
+  assert.equal(policy.empty, false);
+});
+
+test(`[${ZONE}] a deliberately empty policy is honoured as empty`, () => {
+  // Not the same event as a failure, and it used to be treated as one: the old
+  // `fromDatabase?.length` test sent both down the fallback path, so a table
+  // emptied on purpose quietly counted the constants instead of nothing.
+  const policy = channelPolicy([]);
+  assert.equal(policy.unavailable, false, "the configuration was read successfully");
+  assert.equal(policy.source, "database");
+  assert.deepEqual(policy.allowed, [], "nothing counts");
+  assert.equal(policy.empty, true, "and `empty` is the signal for it, distinct from a failure");
+  assert.deepEqual(
+    [...policy.driftFromFallback].sort(), [...APPROVED_CHANNELS].sort(),
+    "drift notes that none of the seeded channels are covered",
+  );
+});
+
+test(`[${ZONE}] a failure and an empty policy are distinguishable`, () => {
+  // The whole point. If these two ever compare equal again, a configuration
+  // outage is being served as a business decision.
+  const failed = channelPolicy(null);
+  const empty = channelPolicy([]);
+  assert.notDeepEqual(failed, empty);
+  assert.notEqual(failed.unavailable, empty.unavailable);
+});
+
+test(`[${ZONE}] a policy missing one approved channel says which`, () => {
+  // Exactly the production state that dropped the Draft Orders: the table was
+  // readable and simply did not have the row.
+  const policy = channelPolicy(["online store", "fastrr checkout"]);
+  assert.equal(policy.unavailable, false);
+  assert.equal(policy.empty, false);
+  assert.deepEqual(policy.driftFromFallback, ["Draft Orders"]);
+});
+
+test(`[${ZONE}] drift is advisory and never claims the policy is broken`, () => {
+  // The constraint that keeps this check from outliving its usefulness. If
+  // Draft Orders are deliberately dropped from the policy one day, that is a
+  // decision — drift records it, and nothing about the policy reads as faulty.
+  const deliberate = channelPolicy(["online store", "fastrr checkout"]);
+  assert.deepEqual(deliberate.driftFromFallback, ["Draft Orders"], "noted");
+  assert.equal(deliberate.unavailable, false, "but not a failure");
+  assert.equal(deliberate.empty, false, "and not an empty policy");
+  // Only `unavailable` and `empty` describe something wrong. Drift must not be
+  // usable as a reason to withhold figures, so it is asserted here that the
+  // policy still allows exactly what the table said.
+  assert.deepEqual(deliberate.allowed, ["online store", "fastrr checkout"]);
+
+  // And a policy that ADDS a channel the code never knew about is not drift
+  // at all: the table is the source of truth.
+  const added = channelPolicy(["online store", "fastrr checkout", "draft orders", "some new channel"]);
+  assert.deepEqual(added.driftFromFallback, []);
+  assert.ok(added.allowed.includes("some new channel"), "a future addition needs no code change");
+});
+
+test(`[${ZONE}] a complete policy reports nothing missing`, () => {
+  const policy = channelPolicy(["online store", "fastrr checkout", "draft orders"]);
+  assert.deepEqual(policy.driftFromFallback, []);
+  assert.equal(policy.unavailable, false);
+  assert.equal(policy.empty, false);
+  for (const channel of ["online store", "fastrr checkout", "draft orders"]) {
+    assert.ok(policy.allowed.includes(channel), channel);
+  }
+});
+
+test(`[${ZONE}] an empty list no longer silently becomes the fallback`, () => {
+  // The regression that would reintroduce the whole defect.
+  assert.deepEqual(allowedChannelNames([]), [], "an empty policy allows nothing");
+  assert.ok(allowedChannelNames(null).length > 0, "a failure still has something to work from");
+  assert.deepEqual(includedChannels([]), [], "and the screen does not claim three channels");
+});
+
+test(`[${ZONE}] "web" is not in the allowlist by any path`, () => {
+  // It was in the constants as a weak alias that the read path flattened into
+  // a strong one, and seeded into sales_channels as included = true.
+  assert.ok(!allowedChannelNames(null).includes("web"), "not via the fallback");
+  assert.ok(!channelPolicy(null).allowed.includes("web"), "not via the policy");
+});
+
+// ---------------------------------------------------------------------------
+// The legacy bypass must be unreachable by accident
+//
+// `channel = ''` marks a row written before the channel column existed, and
+// every _counted view counts such rows UNCONDITIONALLY so that pre-channel
+// history keeps reporting. That makes the empty string the single most
+// dangerous value a channel label can take: anything that lands there is
+// counted as revenue by the one branch meant to protect old data.
+// ---------------------------------------------------------------------------
+
+test(`[${ZONE}] a channel name that normalises to nothing cannot become channel = ''`, () => {
+  // "---" survives trim() and a truthiness test, which is all the old code
+  // required, and then normalises to "". It would have been stored as
+  // channel = '' and counted.
+  for (const name of ["---", "...", "   -   ", "***", "/"]) {
+    const verdict = classifyOrderChannel({ channelName: name });
+    assert.equal(verdict.included, false, name);
+    assert.notEqual(
+      normaliseChannel(verdict.label), "",
+      `${JSON.stringify(name)} produced a label that normalises to the legacy marker`,
+    );
+  }
+});
+
+test(`[${ZONE}] an unusable channel name is told apart from no channel at all`, () => {
+  // Different faults deserve different names: one means Shopify sent something
+  // meaningless, the other that it sent nothing. Conflating them hides which.
+  assert.equal(classifyOrderChannel({ channelName: "---" }).label, "(unnamed channel)");
+  assert.equal(classifyOrderChannel({}).label, "(none reported)");
+  assert.equal(classifyOrderChannel({ sourceName: "---" }).label, "(unnamed channel)");
+});
+
+test(`[${ZONE}] an unusable name does not shadow a usable one on the same order`, () => {
+  // channelName is garbage but appName is real: the real one must win rather
+  // than the order being written off as unnamed.
+  const verdict = classifyOrderChannel({ channelName: "---", appName: "fastrr checkout" });
+  assert.equal(verdict.included, true);
+  assert.equal(verdict.label, "fastrr checkout");
+});
+
+test(`[${ZONE}] no verdict any input can produce normalises to the legacy marker`, () => {
+  const inputs = [
+    {}, { channelName: "" }, { channelName: "   " }, { channelName: "-" },
+    { sourceName: "" }, { sourceName: "-" }, { handle: "~" }, { appName: "!!" },
+    { channelName: "-", sourceName: "-", handle: "-", appName: "-" },
+    { channelName: "Online Store" }, { channelName: "airth admin dashboard" },
+  ];
+  for (const fields of inputs) {
+    const verdict = classifyOrderChannel(fields);
+    assert.notEqual(
+      normaliseChannel(verdict.label), "",
+      `${JSON.stringify(fields)} -> ${JSON.stringify(verdict.label)}`,
+    );
   }
 });

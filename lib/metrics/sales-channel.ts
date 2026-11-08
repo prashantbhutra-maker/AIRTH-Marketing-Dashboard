@@ -27,25 +27,51 @@
  * that has not been migrated yet, and the seed the migration uses.
  */
 
+/**
+ * The three approved channels, by label.
+ *
+ * Named separately from the alias table so that "is the policy complete?" can
+ * be asked without reference to spellings. A policy that has lost one of these
+ * is incomplete whatever else it contains, and incomplete is reported rather
+ * than silently served — see `channelPolicy`.
+ */
+export const APPROVED_CHANNELS = ["Online Store", "fastrr checkout", "Draft Orders"] as const;
+
 /** Fallback when the table is unavailable, and the seed for it. */
-const DEFAULT_ALLOWED: Array<{ label: string; aliases: string[]; weakAliases?: string[] }> = [
+const DEFAULT_ALLOWED: Array<{ label: string; aliases: string[] }> = [
   {
     label: "Online Store",
     // "online_store" is not listed: normalisation turns it into "online store",
     // which is the entry above.
+    //
+    // "web" is deliberately NOT an alias. `sourceName` carries it for a
+    // storefront order and for everything else written through the Admin API,
+    // the internal admin tool included. It used to be admitted as a weak alias
+    // usable only when no explicit channel was reported — but the read path
+    // flattened weak and strong aliases into one list, so on the fallback path
+    // it counted outright, and the seeded `('web', …, true)` row made the SQL
+    // views count it too. Across 36 months of history no order has ever been
+    // matched this way, so nothing is lost by refusing it and a fail-open path
+    // is closed.
     aliases: ["online store", "shopify online store"],
-    /**
-     * `sourceName` carries "web" for a storefront order — and for anything
-     * else written through the Admin API, including the internal admin tool.
-     * So it is accepted only when no explicit channel was reported at all.
-     */
-    weakAliases: ["web"],
   },
   {
     label: "fastrr checkout",
     aliases: ["fastrr checkout", "fastrr", "fastrr by shiprocket", "shiprocket checkout"],
   },
+  {
+    // Genuine Draft Orders, identified by Shopify's own publication channel.
+    // Not to be confused with "airth admin dashboard", which is a different
+    // channel that also originates in the Admin and is excluded.
+    label: "Draft Orders",
+    aliases: ["draft orders"],
+  },
 ];
+
+/** Every spelling the constants admit. The fallback list, and the seed. */
+function fallbackAliases(): string[] {
+  return DEFAULT_ALLOWED.flatMap((channel) => channel.aliases);
+}
 
 /** Case, punctuation and repeated spaces all vary between the fields Shopify returns. */
 export function normaliseChannel(value: string | null | undefined): string {
@@ -63,22 +89,98 @@ function configured(): string[] {
     .filter(Boolean);
 }
 
-/**
- * Every spelling that counts as online revenue, normalised.
- *
- * Takes the database list when one is supplied, falling back to the constants
- * above. Used by the read queries, so one definition governs every screen.
- */
-export function allowedChannelNames(fromDatabase?: string[]): string[] {
-  const base = fromDatabase?.length
-    ? fromDatabase
-    : DEFAULT_ALLOWED.flatMap((channel) => [...channel.aliases, ...(channel.weakAliases ?? [])]);
-  // Normalised on both paths. The fallback path used not to be, which left
+/** Normalised, de-duplicated, blanks dropped. */
+function normaliseAll(values: string[]): string[] {
+  // Normalised on every path. The fallback path used not to be, which left
   // "online_store" in the list with its underscore intact — and since every
   // lookup normalises the candidate first, that entry could never match
   // anything. It did no harm only because another alias covered the same
   // channel; the next one added this way would quietly not work.
-  return [...new Set([...base, ...configured()].map(normaliseChannel).filter(Boolean))];
+  return [...new Set(values.map(normaliseChannel).filter(Boolean))];
+}
+
+/**
+ * Which channels in the code's fallback the live policy does not cover.
+ *
+ * ADVISORY ONLY. This is drift from the seed, not a verdict on the policy: the
+ * table is the source of truth, so removing a channel from it is a legitimate
+ * decision and must not be reported as a fault forever. It exists to catch the
+ * accidental case — the Draft Orders row that was never seeded and counted
+ * only because somebody added it by hand — and nothing may refuse to serve
+ * figures because of it.
+ */
+function driftFrom(allowed: string[]): string[] {
+  return DEFAULT_ALLOWED
+    .filter((channel) => !channel.aliases.some((alias) => allowed.includes(normaliseChannel(alias))))
+    .map((channel) => channel.label);
+}
+
+export type ChannelPolicy = {
+  /** Every spelling that counts as online revenue, normalised. */
+  allowed: string[];
+  /** Where the list came from. */
+  source: "database" | "fallback";
+  /**
+   * The central configuration could not be read at all.
+   *
+   * Distinct from an empty one. A caller that sees this must not present its
+   * totals as final — the figures are computed from the constants, which may
+   * not match what the table says.
+   */
+  unavailable: boolean;
+  /**
+   * Read successfully, and including nothing.
+   *
+   * A distinct state from `unavailable`: the configuration is intact and says
+   * to count no channels. Totals are then legitimately zero, and a caller
+   * should say so rather than present ₹0 as a measured result.
+   */
+  empty: boolean;
+  /**
+   * Channels in the code's fallback that the live policy does not cover.
+   *
+   * ADVISORY. A deliberate removal lands here too, so this is a prompt to
+   * look, never a reason to withhold or distrust figures. Only `unavailable`
+   * and `empty` describe something actually wrong.
+   */
+  driftFromFallback: string[];
+};
+
+/**
+ * The channel policy, and an honest account of where it came from.
+ *
+ * `null`/`undefined` means the lookup failed or was never attempted, which is
+ * NOT the same as a table that is deliberately empty — the old code treated
+ * both as "use the constants", so a configuration failure and a considered
+ * decision to count nothing produced identical, equally confident numbers.
+ *
+ * An empty array is honoured as empty. Nothing counts, `missingApproved` names
+ * all three, and the caller reports that instead of serving ₹0 as a result.
+ */
+export function channelPolicy(fromDatabase?: string[] | null): ChannelPolicy {
+  if (fromDatabase == null) {
+    const allowed = normaliseAll([...fallbackAliases(), ...configured()]);
+    return {
+      allowed, source: "fallback", unavailable: true,
+      empty: allowed.length === 0, driftFromFallback: driftFrom(allowed),
+    };
+  }
+  const allowed = normaliseAll([...fromDatabase, ...configured()]);
+  return {
+    allowed, source: "database", unavailable: false,
+    empty: allowed.length === 0, driftFromFallback: driftFrom(allowed),
+  };
+}
+
+/**
+ * Every spelling that counts as online revenue, normalised.
+ *
+ * Kept for the call sites that only need the list. Anything that presents
+ * revenue to a person should use `channelPolicy` instead and report its
+ * `unavailable` / `missingApproved` signals rather than discarding them.
+ */
+export function allowedChannelNames(fromDatabase?: string[] | null): string[] {
+  return channelPolicy(fromDatabase).allowed;
 }
 
 export type ChannelVerdict = {
@@ -125,9 +227,28 @@ export function classifyOrderChannel(fields: {
 }): ChannelVerdict {
   const allowed = allowedChannelNames();
 
+  /*
+   * Candidates must survive normalisation, not merely be non-blank.
+   *
+   * `trim()` plus a truthiness test is not enough: a channel reported as "---"
+   * passes both, becomes the label, and then normalises to the empty string —
+   * and `channel = ''` is the legacy marker that every _counted view counts
+   * UNCONDITIONALLY. An unnameable channel would therefore have been counted
+   * as revenue by the one branch designed to protect pre-channel history.
+   */
   const explicit = [fields.channelName, fields.handle, fields.appName]
     .map((value) => String(value ?? "").trim())
-    .filter(Boolean);
+    .filter((value) => normaliseChannel(value) !== "");
+
+  /**
+   * Something was reported, but not as anything that can key a row.
+   *
+   * All four fields, sourceName included: the question is whether Shopify sent
+   * a value at all, and a meaningless sourceName is still a value.
+   */
+  const unusable = [fields.channelName, fields.handle, fields.appName, fields.sourceName]
+    .map((value) => String(value ?? "").trim())
+    .some((value) => value !== "" && normaliseChannel(value) === "");
 
   for (const candidate of explicit) {
     // Exact match on a normalised alias rather than substring: a careless
@@ -143,7 +264,7 @@ export function classifyOrderChannel(fields: {
   if (explicit.length) return { included: false, label: explicit[0], viaSourceName: false };
 
   const source = String(fields.sourceName ?? "").trim();
-  if (source) {
+  if (normaliseChannel(source) !== "") {
     return {
       included: allowed.includes(normaliseChannel(source)),
       label: source,
@@ -151,11 +272,23 @@ export function classifyOrderChannel(fields: {
     };
   }
 
+  // Told apart on purpose. "(unnamed channel)" means Shopify reported
+  // something that cannot be used as a key; "(none reported)" means it
+  // reported nothing. Both normalise to a non-empty string, so neither can
+  // slip into the legacy bypass, and both are excluded by the allowlist.
+  if (unusable) return { included: false, label: "(unnamed channel)", viaSourceName: false };
   return { included: false, label: "(none reported)", viaSourceName: false };
 }
 
-/** The channels being counted, for a screen to state rather than imply. */
-export function includedChannels(fromDatabase?: string[]): string[] {
-  if (fromDatabase?.length) return fromDatabase;
-  return DEFAULT_ALLOWED.map((channel) => channel.label);
+/**
+ * The channels being counted, for a screen to state rather than imply.
+ *
+ * An empty database list is honoured as empty for the same reason as in
+ * `channelPolicy`: a screen that says "counting Online Store, fastrr checkout
+ * and Draft Orders" while the table counts none of them is worse than one that
+ * says nothing.
+ */
+export function includedChannels(fromDatabase?: string[] | null): string[] {
+  if (fromDatabase == null) return DEFAULT_ALLOWED.map((channel) => channel.label);
+  return fromDatabase;
 }

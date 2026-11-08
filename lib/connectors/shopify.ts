@@ -236,15 +236,15 @@ export type NormalisedOrder = {
    * channel_order_id, so it is the only reliable key between the two systems.
    */
   name: string;
-  /**
-   * An order from a channel that is not online revenue.
+  /*
+   * There was an `offline: boolean` here, set from the code's own allowlist.
    *
-   * Flagged rather than dropped here. Shiprocket receives these orders from
-   * Shopify and records the *integration* name, not Shopify's sub-channel, so
-   * it has no way to recognise them on its own — the sync passes these
-   * identifiers across.
+   * Removed. Eligibility belongs to the central policy in sales_channels, and
+   * syncCommerce already re-derives it from that table while deliberately
+   * ignoring this flag — so it was a second, hardcoded answer to the same
+   * question, stored on every order and read by nothing. The channel below is
+   * what a consumer should classify against.
    */
-  offline: boolean;
   /** The channel as Shopify reported it, so an exclusion can be explained. */
   channel: string;
   /**
@@ -698,7 +698,6 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
         date: reportingDate(order.createdAt),
         orderId: order.id,
         name: String(order.name ?? ""),
-        offline: !channel.included,
         channel: channel.label,
         currentTotal: amount(order.currentTotalPriceSet),
         grossTotal: amount(order.totalPriceSet) || amount(order.currentTotalPriceSet),

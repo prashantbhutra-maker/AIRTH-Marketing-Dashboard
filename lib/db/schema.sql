@@ -259,15 +259,35 @@ CREATE TABLE IF NOT EXISTS sales_channels (
 -- Added after the table, for a database that already has the earlier version.
 ALTER TABLE sales_channels ADD COLUMN IF NOT EXISTS label text NOT NULL DEFAULT '';
 
+-- The three approved channels and their spellings. Mirrors DEFAULT_ALLOWED in
+-- lib/metrics/sales-channel.ts; a test fails if the two drift.
+--
+-- 'web' is seeded included = false. It is what sourceName reports for a
+-- storefront order AND for everything written through the Admin API, so a
+-- `web` row counting as Online Store would admit internal offline sales. It
+-- was previously seeded `true`, which made these views count it; no order in
+-- 36 months of history has ever carried it, so closing it changes no figure.
 INSERT INTO sales_channels (channel, label, included, note) VALUES
-  ('online store',         'Online Store',     true, 'The storefront'),
-  ('shopify online store', 'Online Store',     true, 'Alternate spelling'),
-  ('web',                  'Online Store',     true, 'What sourceName calls a storefront order'),
-  ('fastrr checkout',      'fastrr checkout',  true, 'The checkout in front of the storefront'),
-  ('fastrr',               'fastrr checkout',  true, 'Alternate spelling'),
-  ('fastrr by shiprocket', 'fastrr checkout',  true, 'Alternate spelling'),
-  ('shiprocket checkout',  'fastrr checkout',  true, 'Alternate spelling')
+  ('online store',         'Online Store',     true,  'The storefront'),
+  ('shopify online store', 'Online Store',     true,  'Alternate spelling'),
+  ('fastrr checkout',      'fastrr checkout',  true,  'The checkout in front of the storefront'),
+  ('fastrr',               'fastrr checkout',  true,  'Alternate spelling'),
+  ('fastrr by shiprocket', 'fastrr checkout',  true,  'Alternate spelling'),
+  ('shiprocket checkout',  'fastrr checkout',  true,  'Alternate spelling'),
+  ('draft orders',         'Draft Orders',     true,  'Genuine Shopify Draft Orders'),
+  ('web',                  'Online Store',     false, 'Ambiguous: storefront AND Admin API. Not evidence.')
 ON CONFLICT (channel) DO NOTHING;
+
+-- NOTE: ON CONFLICT DO NOTHING means the two lines above change nothing on a
+-- database that already has these rows. A database seeded before this edit
+-- still has ('web', included = true) and may be missing ('draft orders'). The
+-- correcting statements are deliberately NOT run here, because changing
+-- production channel settings is a separate, approved decision:
+--
+--   UPDATE sales_channels SET included = false WHERE channel = 'web';
+--   INSERT INTO sales_channels (channel, label, included, note)
+--   VALUES ('draft orders', 'Draft Orders', true, 'Genuine Shopify Draft Orders')
+--   ON CONFLICT (channel) DO UPDATE SET included = true;
 
 -- Backfills the label for rows seeded before the column existed.
 UPDATE sales_channels SET label = initcap(channel) WHERE label = '';
