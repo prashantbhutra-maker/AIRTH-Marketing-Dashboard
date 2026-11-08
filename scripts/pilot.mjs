@@ -58,18 +58,26 @@ const base = (process.env.BENCHMARK_BASE_URL ?? "").trim().replace(/\/$/, "");
 const cookie = (process.env.BENCHMARK_COOKIE ?? "").trim();
 const args = process.argv.slice(2);
 const confirmAt = args.indexOf("--confirm");
-const MONTH = confirmAt !== -1 ? (args[confirmAt + 1] ?? "") : "";
+const FROM = confirmAt !== -1 ? (args[confirmAt + 1] ?? "") : "";
+const TO = confirmAt !== -1 ? (args[confirmAt + 2] ?? FROM) : "";
 
-/** The month this run is approved for. Anything else is refused. */
-const APPROVED_MONTH = "2023-11";
-/** The figure measured from Shopify on 8 November 2026, before any rebuild. */
-const REFERENCE_REVENUE = 507824.16;
-/** How far stored revenue may sit from the reference before it is material. */
+/**
+ * Ranges this script will run, and nothing else.
+ *
+ * An allowlist rather than a validation rule: each entry was approved
+ * explicitly, so a typo cannot widen the job and a later range cannot be run
+ * by reaching for this script before it has been agreed.
+ */
+const APPROVED = {
+  "2023-11:2023-11": { label: "November 2023 pilot", reference: 507824.16 },
+  "2023-12:2024-07": { label: "the remaining eight months", reference: null },
+};
+/** How far stored revenue may sit from a reference before it is material. */
 const REFERENCE_TOLERANCE = 0.02;
 /** A request slower than this at the median is a performance abort. */
 const SLOW_MS = 4000;
 
-if (!base || !cookie || !MONTH) {
+if (!base || !cookie || !FROM) {
   console.log([
     "",
     "The November 2023 pilot. Runs all six approved actions and prints one report.",
@@ -89,10 +97,13 @@ if (!base || !cookie || !MONTH) {
   process.exit(0);
 }
 
-if (MONTH !== APPROVED_MONTH) {
-  warn(`\nRefusing: this run is approved for ${APPROVED_MONTH} only, not ${MONTH}.\n`);
+const plan = APPROVED[`${FROM}:${TO}`];
+if (!plan) {
+  warn(`\nRefusing: ${FROM}..${TO} is not an approved range.`);
+  warn(`Approved: ${Object.keys(APPROVED).map((k) => k.replace(":", " to ")).join(", ")}\n`);
   process.exit(1);
 }
+const REFERENCE_REVENUE = plan.reference;
 
 const origin = new URL(base);
 const rupees = (n) => `₹${Number(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -160,6 +171,7 @@ async function figures(days) {
 }
 
 const problems = [];
+let overlapVerdict = "not measured";
 const stop = (why) => { problems.push(why); warn(`\n  STOP: ${why}`); };
 
 async function main() {
@@ -199,14 +211,14 @@ async function main() {
 
   // ------------------------------------------------- 1. the restore point
   say("\n1. RESTORE POINT");
-  const snap = await post("/api/admin/rebuild", { action: "snapshot", from: MONTH, to: MONTH });
+  const snap = await post("/api/admin/rebuild", { action: "snapshot", from: FROM, to: TO });
   if (!snap.ok || !snap.body?.ok) { stop(`the restore point was refused: ${snap.status} ${snap.raw}`); return finish(null); }
   const point = snap.body.snapshot;
   say(`  id         ${point.id}`);
   say(`  covers     ${point.fromMonth} .. ${point.toMonth}`);
   say(`  rows held  ${point.totalRows}  ${JSON.stringify(point.tables)}`);
   if (point.totalRows !== 0) {
-    say(`  NOTE: expected 0 rows because ${MONTH} holds nothing today. It holds ${point.totalRows}.`);
+    say(`  NOTE: expected 0 rows because ${FROM} holds nothing today. It holds ${point.totalRows}.`);
   }
   say(`  rollback   POST {action:"restore", snapshotId:"${point.id}", confirm:"${point.id}"}`);
   say(`             restoring an empty point CLEARS the month, which is the correct undo here.`);
@@ -221,8 +233,8 @@ async function main() {
   // --------------------------------------------------------- 3. the rebuild
   say("\n3. REBUILD — November 2023 only");
   const start = await post("/api/admin/rebuild", {
-    action: "start", from: MONTH, to: MONTH, connector: "commerce", verify: true,
-    note: "approved November 2023 pilot",
+    action: "start", from: FROM, to: TO, connector: "commerce", verify: true,
+    note: `approved: ${plan.label}`,
   });
   if (!start.ok || !start.body?.ok) { stop(`the job was refused: ${start.status} ${start.raw}`); return finish(point); }
   say(`  job        ${start.body.job.id}`);
@@ -253,7 +265,7 @@ async function main() {
     await new Promise((r) => setTimeout(r, 5000));
   }
 
-  // --------------------------------------------- overlap, measured not assumed
+  // ------------------------------------- overlap, proved or declared unproven
   say("\n4. OVERLAP WITH THE REBUILD");
   /*
    * Measured from this process's own clock and the slice's own reported
@@ -271,35 +283,73 @@ async function main() {
    *
    * The overlap is how much of the measurement window fell inside the slice.
    */
+  /*
+   * Proved from two intervals measured by the SAME clock, or not claimed.
+   *
+   * The November pilot could not prove it. The only end time available was
+   * this process's clock plus the slice's reported duration, which assumes the
+   * slice began the instant the request left and ignores latency and cold
+   * start. That is an estimate, and an estimate cannot establish that a
+   * benchmark ran while the worker was working — so it was reported as
+   * inconclusive rather than dressed up.
+   *
+   * Now both intervals come from the server: the month's started_at and
+   * finished_at, and the benchmark's own generatedAt window. Their
+   * intersection is a measurement. If either is missing, this says so and
+   * claims nothing.
+   */
   const sliceMs = Number(ticked.body?.durationMs) || 0;
-  const sliceEndedApprox = new Date(tickBegan.getTime() + sliceMs);
-  const overlapMs = Math.min(duringEnded.getTime(), sliceEndedApprox.getTime()) - tickBegan.getTime();
-  const duringMs = duringEnded.getTime() - tickBegan.getTime();
-  say(`   slice ran  ${sliceMs}ms (the worker's own measurement)`);
-  say(`   measured   ${duringMs}ms of benchmarking from the same instant`);
-  say(`   overlap    ${overlapMs > 0 ? `${overlapMs}ms` : "NONE"}` +
-    (overlapMs > 0 ? `  — ${Math.round((overlapMs / Math.max(1, duringMs)) * 100)}% of the measurement was inside the slice` : ""));
   const processed = ticked.body?.processed ?? [];
   say(`   worker     ${processed.length} month(s) this slice: ` +
     `${processed.map((p) => `${p.month} ${p.status} (${p.durationMs}ms, ${int(p.rowsWritten)} rows)`).join("; ") || "none"}`);
-  say(`   stopped    ${ticked.body?.stopped}  remaining=${ticked.body?.remaining}  ` +
-    `continuation=${JSON.stringify(ticked.body?.continuation?.attempted ?? null)}`);
+  say(`   stopped    ${ticked.body?.stopped}  remaining=${ticked.body?.remaining}  slice=${sliceMs}ms`);
 
-  if (overlapMs <= 0 || sliceMs < 3000) {
-    say(`\n   HONEST REPORT: the month finished in ${sliceMs}ms — too fast for a`);
-    say(`   during-rebuild measurement to mean anything. Contention cannot be`);
-    say(`   answered by a month this quick, and I am not presenting these numbers`);
-    say(`   as a during-rebuild result. The eight-month job is long enough and is`);
-    say(`   where it should be measured.`);
+  let duringWindow = null;
+  try {
+    const { readFileSync } = await import("node:fs");
+    duringWindow = JSON.parse(readFileSync("benchmarks/pilot-during.json", "utf8")).serverWindow ?? null;
+  } catch { /* reported as missing below */ }
+
+  const worked = (month?.startedAt && month?.finishedAt)
+    ? { from: Date.parse(month.startedAt), to: Date.parse(month.finishedAt) }
+    : null;
+  const measured = (duringWindow?.from && duringWindow?.to)
+    ? { from: Date.parse(duringWindow.from), to: Date.parse(duringWindow.to) }
+    : null;
+
+  if (!worked || !measured || [worked.from, worked.to, measured.from, measured.to].some(Number.isNaN)) {
+    say(`   OVERLAP    INCONCLUSIVE — cannot be proved from what was captured.`);
+    say(`              month window:     ${month?.startedAt ?? "missing"} .. ${month?.finishedAt ?? "missing"}`);
+    say(`              benchmark window: ${duringWindow?.from ?? "missing"} .. ${duringWindow?.to ?? "missing"}`);
+    say(`              Not presenting these numbers as a during-rebuild result.`);
+    overlapVerdict = "inconclusive";
   } else {
-    say("");
-    say(during.out.split("\n").filter((l) => /best|median|Slowest|OVER the/.test(l))
-      .map((l) => `   ${l.trim()}`).join("\n"));
+    const overlapMs = Math.min(worked.to, measured.to) - Math.max(worked.from, measured.from);
+    const measuredMs = measured.to - measured.from;
+    say(`   month ran  ${month.startedAt} .. ${month.finishedAt}  (${worked.to - worked.from}ms, server clock)`);
+    say(`   measured   ${duringWindow.from} .. ${duringWindow.to}  (${measuredMs}ms, server clock)`);
+    if (overlapMs <= 0) {
+      say(`   OVERLAP    NONE — the measurement did not land inside the slice.`);
+      say(`              Reported as inconclusive. A month this fast cannot answer`);
+      say(`              the contention question; the longer batch can.`);
+      overlapVerdict = "inconclusive";
+    } else {
+      const share = Math.round((overlapMs / Math.max(1, measuredMs)) * 100);
+      say(`   OVERLAP    PROVED — ${overlapMs}ms, ${share}% of the measurement inside the slice`);
+      overlapVerdict = share >= 50 ? "proved" : "partial";
+      say("");
+      say(during.out.split("\n").filter((l) => /best|median|Slowest|OVER the/.test(l))
+        .map((l) => `   ${l.trim()}`).join("\n"));
+      if (overlapVerdict === "partial") {
+        say(`   Under half the measurement was inside the slice, so treat this as`);
+        say(`   indicative rather than conclusive.`);
+      }
+    }
   }
 
   // --------------------------------- 5. reconcile independently with Shopify
   say("\n5. INDEPENDENT SHOPIFY RECONCILIATION");
-  const window = { start: `${MONTH}-01`, end: `${MONTH}-30` };
+  const window = { start: `${FROM}-01`, end: `${FROM}-30` };
   const rec = await get(`/api/admin/reconcile?start=${window.start}&end=${window.end}`);
   let reconciliation = null;
   if (!rec.ok || !rec.body?.ok) stop(`the reconciliation could not be read: ${rec.status} ${rec.raw}`);
@@ -325,7 +375,19 @@ async function main() {
   }
 
   // ------------------------------------------- 6. the four reporting tables
-  say("\n6. ALL FOUR REPORTING TABLES");
+  say("\n6. ALL FOUR REPORTING TABLES — every month in the job");
+  const allMonths = (await get("/api/admin/rebuild")).body?.months ?? [];
+  for (const m of allMonths) {
+    const flags = [m.commerceOk, m.pincodeOk, m.cityOk, m.trafficOk];
+    const mark = (ok) => (ok === null ? "—" : ok ? "ok" : "NO");
+    say(`   ${m.month}  ${String(m.status).padEnd(11)}` +
+      `L:${mark(m.commerceOk)} P:${mark(m.pincodeOk)} C:${mark(m.cityOk)} T:${mark(m.trafficOk)}  ` +
+      `${int(m.rowsWritten)} rows  ${int(m.storedOrders ?? 0)} orders  ` +
+      `no-city ${m.unplacedOrders ?? "—"}  no-attr ${m.unattributedOrders ?? "—"}`);
+    if (m.status !== "reconciled") stop(`${m.month} settled as ${m.status}, not reconciled`);
+    if (flags.some((f) => f === false)) stop(`${m.month} disagrees on a reporting table`);
+    if (flags.some((f) => f === null)) stop(`${m.month} was not checked on a reporting table`);
+  }
   if (!month) stop("the month row could not be read");
   else {
     say(`   status     ${month.status}  attempts=${month.attempts}  rows=${int(month.rowsWritten)}`);
@@ -344,7 +406,7 @@ async function main() {
   }
 
   // ---------------------------------- 7. everything else must be unchanged
-  say("\n7. EVERY OTHER MONTH");
+  say("\n7. EVERY OTHER FROM");
   const after = await figures(3650);
   if (!after || !before) stop("the post-pilot figures could not be read");
   else {
@@ -354,9 +416,9 @@ async function main() {
     const beforeByMonth = new Map(before.byMonth);
     let moved = 0;
     for (const [m, t] of after.byMonth) {
-      if (m === MONTH) continue;
+      if (m === FROM) continue;
       const was = beforeByMonth.get(m);
-      if (!was) { say(`   NEW MONTH  ${m}: ${int(t.orders)} orders — not expected`); moved += 1; continue; }
+      if (!was) { say(`   NEW FROM  ${m}: ${int(t.orders)} orders — not expected`); moved += 1; continue; }
       if (was.orders !== t.orders || Math.abs(was.revenue - t.revenue) > 0.01) {
         const recent = m >= (after.frozen?.cutoff ?? "9999").slice(0, 7);
         say(`   ${recent ? "moved (recent, within the 14-day refetch)" : "MOVED (outside the refetch window)"}` +
@@ -371,7 +433,7 @@ async function main() {
         || Math.abs(before.frozen.revenue - after.frozen.revenue) > 0.01);
     // November is inside the frozen window, so it legitimately moves it. The
     // test is whether it moved by MORE than November's own contribution.
-    const november = new Map(after.byMonth).get(MONTH);
+    const november = new Map(after.byMonth).get(FROM);
     if (frozenMoved && november) {
       const expected = before.frozen.orders + november.orders;
       say(`   expected   frozen orders ${int(before.frozen.orders)} + November ${int(november.orders)} = ${int(expected)}`);
@@ -415,6 +477,11 @@ function finish(point) {
     for (const p of problems) say(`  · ${p}`);
   }
   say(`${"=".repeat(78)}`);
+  say(`\nDuring-rebuild overlap: ${overlapVerdict.toUpperCase()}`);
+  if (overlapVerdict !== "proved") {
+    say(`  Not claimed as a during-rebuild performance result. Contention remains`);
+    say(`  unmeasured and is stated as such rather than assumed either way.`);
+  }
   if (point) {
     say(`\nRestore point ${point.id} is recorded and untouched. Rolling back is a separate`);
     say(`decision and needs its own approval; nothing has been rolled back.`);

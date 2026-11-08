@@ -410,6 +410,16 @@ async function timed(path, days) {
     // that fails.
     storedRange: body?.storedRange ?? null,
     availableRange: body?.availableRange ?? null,
+    /*
+     * The SERVER's clock for this request.
+     *
+     * Needed so a during-rebuild measurement can be proved rather than
+     * inferred: the rebuild's start and finish are server timestamps, and
+     * comparing them against this process's clock reintroduces skew. With
+     * generatedAt the overlap is an intersection of two intervals measured by
+     * the same clock.
+     */
+    generatedAt: body?.generatedAt ?? null,
     dayCount: Array.isArray(body?.daily) ? body.daily.length : null,
     /*
      * The figures, not just the timings.
@@ -503,6 +513,7 @@ async function main() {
         let bytes = 0;
         let timings = null;
         let totals = null;
+        const serverTimes = [];
         for (let attempt = 0; attempt < REPEATS; attempt += 1) {
           const result = await timed(path, window.days);
           if (!result.ok) { failure = result.error; break; }
@@ -511,6 +522,7 @@ async function main() {
           bytes = result.bytes;
           timings = result.timings ?? timings;
           totals = result.totals ?? totals;
+          if (result.generatedAt) serverTimes.push(result.generatedAt);
         }
         // The cold sample is excluded from the warm statistics and reported
         // on its own, because a serverless cold start is a different question
@@ -523,6 +535,10 @@ async function main() {
           tab: screen.tab, window: window.id, name, days: window.days,
           coldMs: cold ?? 0, minMs, medianMs, maxMs, samples: warm,
           spreadMs: maxMs - minMs, bytes, timings, totals, error: failure,
+          // First and last as the SERVER saw them, which is what an overlap
+          // proof needs. Only the routes that report generatedAt contribute.
+          serverFirst: serverTimes[0] ?? null,
+          serverLast: serverTimes[serverTimes.length - 1] ?? null,
         });
         say(
           "  " + screen.tab.padEnd(20) + window.id.padEnd(7) + name.padEnd(17) +
@@ -559,11 +575,21 @@ async function main() {
       `${t.cancelled.toLocaleString("en-IN")} cancelled, ₹${t.spend.toLocaleString("en-IN")} spend`);
   }
 
+  // The whole run's window on the server's clock, for the overlap proof.
+  const serverStamps = rows.flatMap((r) => [r.serverFirst, r.serverLast]).filter(Boolean).sort();
+  const serverWindow = serverStamps.length
+    ? { from: serverStamps[0], to: serverStamps[serverStamps.length - 1] }
+    : null;
+  if (serverWindow) {
+    say(`\n  Server-clock window for this run: ${serverWindow.from} .. ${serverWindow.to}`);
+  }
+
   mkdirSync(OUT_DIR, { recursive: true });
   const file = join(OUT_DIR, `${label}.json`);
   writeFileSync(file, `${JSON.stringify({
     label,
     takenAt: new Date().toISOString(),
+    serverWindow,
     host: origin.host,
     storedRange: stored,
     storedDays: allDays,

@@ -1358,3 +1358,55 @@ test(`[${ZONE}] the rebuild values and admits orders by the approved rules only`
   assert.match(bare(read("lib/connectors/shopify.ts")), /grossTotal: amount\(order\.totalPriceSet\)/,
     "and the gross total is totalPriceSet — the field proven on 30 of 30 orders");
 });
+
+test(`[${ZONE}] the progress payload carries the real slice timestamps`, async (t) => {
+  if (skipIfUnavailable(t)) return;
+  /*
+   * Needed to PROVE a during-rebuild measurement rather than infer one.
+   *
+   * These columns were written from the day the table existed and not
+   * returned, so the only slice end time a caller could get was its own clock
+   * plus the slice's reported duration — which assumes the slice began the
+   * instant the request left, ignoring latency and cold start. That is an
+   * estimate, and an estimate cannot establish that a benchmark ran while the
+   * worker was working. The November pilot's overlap figure was exactly that,
+   * and is reported as inconclusive for exactly this reason.
+   *
+   * With both timestamps on the server's clock, and `generatedAt` on the same
+   * clock from the metrics routes, overlap becomes an intersection of two
+   * measured intervals.
+   */
+  const sql = await reset();
+  const { job } = await startRebuild({ from: "2023-11", to: "2023-11", client: sql });
+
+  const pending = (await rebuildProgress(job.id, sql)).months[0];
+  assert.equal(pending.startedAt, null, "an unclaimed month has not started");
+  assert.equal(pending.finishedAt, null);
+
+  const claim = (await claimNextMonth(job.id, sql))!;
+  const claimed = (await rebuildProgress(job.id, sql)).months[0];
+  assert.ok(claimed.startedAt, "claiming a month must record when");
+  assert.equal(claimed.finishedAt, null, "and must not pretend it has finished");
+  // Parseable, and unambiguously UTC. Postgres's OF renders "+00", which is
+  // not valid ISO 8601: Date.parse returns NaN, and NaN comparisons are
+  // silently false — so the overlap would have read as "no overlap" forever.
+  assert.ok(!Number.isNaN(Date.parse(claimed.startedAt!)),
+    `startedAt must parse as a date, got ${claimed.startedAt}`);
+  assert.match(claimed.startedAt!, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+    `startedAt must be ISO UTC, got ${claimed.startedAt}`);
+
+  await finishMonth(claim, {
+    rowsWritten: 10, verified: true,
+    commerceOk: true, pincodeOk: true, cityOk: true, trafficOk: true,
+    shopifyOrders: 1, shopifyRevenue: 1, storedOrders: 1, storedRevenue: 1,
+    unplacedOrders: 0, unattributedOrders: 0, detail: "ok",
+  }, sql);
+
+  const done = (await rebuildProgress(job.id, sql)).months[0];
+  assert.ok(done.finishedAt, "settling a month must record when");
+  assert.ok(!Number.isNaN(Date.parse(done.finishedAt!)));
+  assert.ok(Date.parse(done.finishedAt!) >= Date.parse(done.startedAt!),
+    "and it cannot have finished before it started");
+  // The interval is what a measurement is checked against, so it must be real.
+  assert.equal(done.startedAt, claimed.startedAt, "the start time must not move when it settles");
+});

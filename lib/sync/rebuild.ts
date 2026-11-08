@@ -442,6 +442,21 @@ export type RebuildProgress = {
     storedOrders: number | null;
     unplacedOrders: number | null;
     unattributedOrders: number | null;
+    /**
+     * When the worker claimed the month and when it settled it, server-side.
+     *
+     * Written since the table existed and not returned until now, which made a
+     * during-rebuild measurement impossible to PROVE: the only end time
+     * available was the caller's own clock plus the slice's reported duration,
+     * which assumes the slice began the instant the request left and ignores
+     * latency and cold start. That is an estimate, and an estimate cannot
+     * establish that a benchmark ran while the worker was working.
+     *
+     * Exposed so overlap can be computed on one clock — the server's — against
+     * the `generatedAt` the metrics routes already return.
+     */
+    startedAt: string | null;
+    finishedAt: string | null;
     detail: string;
   }>;
 };
@@ -467,7 +482,13 @@ export async function rebuildProgress(
   const job = toJob(jobRows[0]);
   const rows = await sql`
     SELECT month, status, attempts, rows_written, commerce_ok, pincode_ok, city_ok, traffic_ok,
-           shopify_orders, stored_orders, unplaced_orders, unattributed_orders, detail
+           shopify_orders, stored_orders, unplaced_orders, unattributed_orders, detail,
+           -- Explicit UTC with a Z, not OF: Postgres renders OF as "+00",
+           -- which is not valid ISO 8601 and which Date.parse rejects — so the
+           -- overlap arithmetic would have been NaN rather than wrong, and a
+           -- NaN comparison is silently false. A test caught it.
+           to_char(started_at  AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS started_at,
+           to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS finished_at
     FROM rebuild_months WHERE job_id = ${job.id} ORDER BY month
   `;
 
@@ -489,6 +510,8 @@ export async function rebuildProgress(
       storedOrders: row.stored_orders === null ? null : Number(row.stored_orders),
       unplacedOrders: row.unplaced_orders === null ? null : Number(row.unplaced_orders),
       unattributedOrders: row.unattributed_orders === null ? null : Number(row.unattributed_orders),
+      startedAt: row.started_at === null ? null : String(row.started_at),
+      finishedAt: row.finished_at === null ? null : String(row.finished_at),
       detail: String(row.detail ?? ""),
     };
   });
