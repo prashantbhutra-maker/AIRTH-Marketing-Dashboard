@@ -242,52 +242,38 @@ function adapt(client) {
 }
 
 // ===========================================================================
-// The statement under test
+// The statements under test, imported rather than transcribed
 // ===========================================================================
 
-/**
- * The claim, as lib/sync/rebuild.ts issues it.
+/*
+ * This file used to keep its own copy of the claim, and a check that compared
+ * the copy with the application's text. Both were wrong.
  *
- * Kept in step by a check that reads the source and refuses to run if the two
- * have drifted. A concurrency proof about a query the application no longer
- * sends would be worse than no proof at all.
+ * The copy drifted the moment the real statement gained an explanatory
+ * comment. And the comparison could never have passed in the first place: it
+ * normalised `${...}` to `$` on the application's side while the copy used
+ * `$1`, so it was comparing two dialects of the same statement and declaring
+ * them different. A drift check that cannot pass is worse than none, because
+ * it looks like coverage.
+ *
+ * So there is no copy. `CLAIM_SQL` and the fence are exported from
+ * lib/sync/rebuild.ts with positional parameters, and what runs below is the
+ * production statement itself.
  */
-const CLAIM = `
-  WITH next AS (
-    SELECT job_id, month
-    FROM rebuild_months
-    WHERE job_id = $1
-      AND attempts < $2
-      AND (lease_until IS NULL OR lease_until < now())
-      AND status IN ('pending', 'running')
-    ORDER BY month
-    LIMIT 1
-    FOR UPDATE SKIP LOCKED
-  )
-  UPDATE rebuild_months m
-     SET status = 'running',
-         attempts = m.attempts + 1,
-         lease_until = now() + ($3::int * interval '1 minute'),
-         lease_token = $4,
-         started_at = COALESCE(m.started_at, now()),
-         finished_at = NULL
-    FROM next
-   WHERE m.job_id = next.job_id AND m.month = next.month
-  RETURNING m.month, m.attempts`;
+const { CLAIM_SQL, FENCE_SQL, MAX_ATTEMPTS, LEASE_MINUTES } =
+  await import("../lib/sync/rebuild.ts");
 
-/** The same statement with the clause removed, to show what it is for. */
-const CLAIM_WITHOUT_SKIP_LOCKED = CLAIM.replace("FOR UPDATE SKIP LOCKED", "FOR UPDATE");
-
-/** The write fence, as lib/sync/rebuild.ts builds it. */
-const FENCE = `
-  WITH owned AS (
-    SELECT 1 FROM rebuild_months
-     WHERE job_id = $1 AND month = $2 AND lease_token = $3 AND lease_until > now()
-     FOR UPDATE)
-  SELECT 1 / (SELECT count(*)::int FROM owned)`;
+/**
+ * The same statement with the clause removed, DERIVED from the real one.
+ *
+ * Only to show what the clause is for. Derived rather than written out, so it
+ * cannot describe a statement the application does not send.
+ */
+const CLAIM_WITHOUT_SKIP_LOCKED = CLAIM_SQL.replace("FOR UPDATE SKIP LOCKED", "FOR UPDATE");
 
 const claim = (client, token) =>
-  client.query(CLAIM, ["job", 3, 5, token]).then((r) => r.rows[0]?.month ?? null);
+  client.query(CLAIM_SQL, ["job", MAX_ATTEMPTS, LEASE_MINUTES, token])
+    .then((r) => r.rows[0]?.month ?? null);
 
 // ===========================================================================
 // Run
@@ -326,6 +312,13 @@ async function main() {
     }
     say("  Target holds no reporting data. Proceeding.\n");
 
+    // What `public` looked like before this run touched anything, so the
+    // containment check at the end is a comparison rather than a guess at
+    // what should be there.
+    const publicTablesBefore = (await admin.query(
+      `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
+    )).rows.map((row) => row.tablename).join(",");
+
     await admin.query(`CREATE SCHEMA ${SCHEMA}`);
     await admin.query(`SET search_path TO ${SCHEMA}`);
     for (const statement of schemaSql) await admin.query(statement);
@@ -350,15 +343,19 @@ async function main() {
       say("Concurrency — twelve checks over two live connections\n");
 
       // ------------------------------------------------------------- 1
-      const source = readFileSync(new URL("../lib/sync/rebuild.ts", import.meta.url), "utf8");
-      const normalise = (text) => text.replace(/\$\{[^}]*\}/g, "$").replace(/\s+/g, " ").trim();
-      const appClaim = normalise(
-        source.slice(source.indexOf("WITH next AS"), source.indexOf("RETURNING m.month, m.attempts")),
-      );
+      // Nothing to compare: the statement executed below IS the application's
+      // export. What is worth asserting is the property that makes it safe to
+      // run concurrently at all — that it is ONE statement.
+      const bare = CLAIM_SQL.replace(/--[^\n]*/g, " ");
       check(
-        normalise(CLAIM).includes(appClaim.slice(0, 220)),
-        "the statement tested here is the statement the application sends",
-        "lib/sync/rebuild.ts has drifted from the copy in this file",
+        /FOR UPDATE SKIP LOCKED/.test(CLAIM_SQL)
+          && /UPDATE rebuild_months m/.test(CLAIM_SQL)
+          && !bare.includes(";")
+          && CLAIM_SQL.includes("$1") && CLAIM_SQL.includes("$4")
+          && !/\$\{/.test(CLAIM_SQL),
+        "the claim executed here is the application's own single statement",
+        "CLAIM_SQL must take the lock, update in the same statement, carry no separator, " +
+        "and interpolate nothing",
       );
 
       // ------------------------------------------------------- 2 and 3
@@ -390,7 +387,7 @@ async function main() {
         await b.query("BEGIN");
         await b.query("SET LOCAL lock_timeout = 0");
         await b.query("SET LOCAL statement_timeout = 1500");
-        await b.query(CLAIM_WITHOUT_SKIP_LOCKED, ["job", 3, 5, "token-b"]);
+        await b.query(CLAIM_WITHOUT_SKIP_LOCKED, ["job", MAX_ATTEMPTS, LEASE_MINUTES, "token-b"]);
         await b.query("COMMIT");
       } catch (error) {
         blockedCode = error.code ?? null;
@@ -429,7 +426,7 @@ async function main() {
       const write = async (client, token, orders) => {
         await client.query("BEGIN");
         try {
-          await client.query(FENCE, ["job", "2024-05", token]);
+          await client.query(FENCE_SQL, ["job", "2024-05", token]);
           await client.query(`DELETE FROM commerce_daily WHERE source = 'shopify'`);
           await client.query(
             `INSERT INTO commerce_daily (date, source, channel, orders, revenue)
@@ -472,7 +469,7 @@ async function main() {
                 lease_until = now() + interval '5 minutes' WHERE month = '2024-05'`,
       );
       await a.query("BEGIN");
-      await a.query(FENCE, ["job", "2024-05", "holder"]);
+      await a.query(FENCE_SQL, ["job", "2024-05", "holder"]);
       const stolen = await claim(b, "thief");
       await a.query("COMMIT");
       check(
@@ -503,13 +500,16 @@ async function main() {
           ('2023-12-02', 'shopify',    'online store',  40, 160000.00, 0,     0.00);
         INSERT INTO order_geo_daily (date, source, state, city, pincode, channel, orders, revenue) VALUES
           ('2023-11-05', 'shopify', 'Delhi', 'New Delhi', '110001', '',             120, 480000.50),
-          ('2023-11-18', 'shopify', '',      '',          '',       'online store',  64, 255000.25);
+          ('2023-11-18', 'shopify', '',      '',          '',       'online store',  64, 255000.25),
+          ('2023-12-02', 'shopify', 'Delhi', 'New Delhi', '110001', 'online store',  40, 160000.00);
         INSERT INTO geo_daily (date, state, city, channel, sessions, orders, revenue) VALUES
           ('2023-11-05', 'Delhi', 'New Delhi', '',             4100, 120, 480000.50),
-          ('2023-11-18', 'Delhi', 'Bengaluru', 'online store',    0,  64, 255000.25);
+          ('2023-11-18', 'Delhi', 'Bengaluru', 'online store',    0,  64, 255000.25),
+          ('2023-12-02', 'Delhi', 'New Delhi', 'online store',    0,  40, 160000.00);
         INSERT INTO traffic_daily (date, source, medium, campaign, landing_page, channel, sessions, orders, revenue) VALUES
           ('2023-11-05', 'google', 'cpc', 'brand', '/', '',              2200, 120, 480000.50),
-          ('2023-11-18', '',       '',    '',      '/', 'online store',     0,  64, 255000.25);
+          ('2023-11-18', '',       '',    '',      '/', 'online store',     0,  64, 255000.25),
+          ('2023-12-02', 'google', 'cpc', 'brand', '/', 'online store',     0,  40, 160000.00);
       `);
       const snapshotOf = async () => ({
         ledger: (await admin.query(
@@ -523,14 +523,38 @@ async function main() {
       });
       const was = await snapshotOf();
 
+      /*
+       * The expected count is MEASURED, not typed.
+       *
+       * It was typed, as 8, and it was wrong: the fixture holds 3 + 2 + 2 + 2
+       * = 9 rows in range. The snapshot had captured all nine correctly and
+       * the check failed anyway — a test reporting a defect in working code,
+       * which costs more than no test.
+       *
+       * Reading the counts from the tables makes the assertion stronger as
+       * well as right: it says the snapshot captured EXACTLY what is in range,
+       * per table, rather than matching a number somebody added up.
+       */
+      const inRange = {};
+      for (const table of ["commerce_daily", "order_geo_daily", "geo_daily", "traffic_daily"]) {
+        const counted = await admin.query(
+          `SELECT count(*)::int AS n FROM ${table} WHERE date BETWEEN $1::date AND $2::date`,
+          ["2023-11-01", "2023-11-30"],
+        );
+        inRange[table] = Number(counted.rows[0].n) || 0;
+      }
+      const expected = Object.values(inRange).reduce((sum, n) => sum + n, 0);
+
       const populatedPoint = await takeSnapshot({
         id: "pilot-2023-11", from: "2023-11", to: "2023-11",
         note: "concurrency run", client: sql,
       });
+      const held = Object.fromEntries(populatedPoint.tables.map((e) => [e.table, e.rows]));
       check(
-        populatedPoint.totalRows === 8,
-        "a populated month is copied: 4 tables, 8 rows in range",
-        `held ${JSON.stringify(populatedPoint.tables)}`,
+        populatedPoint.totalRows === expected
+          && JSON.stringify(held) === JSON.stringify(inRange),
+        `a populated month is copied exactly: ${expected} row(s) in range, per table`,
+        `in range ${JSON.stringify(inRange)} but held ${JSON.stringify(held)}`,
       );
       check(
         JSON.stringify(await snapshotOf()) === JSON.stringify(was),
@@ -552,12 +576,19 @@ async function main() {
         wrecked && JSON.stringify(await snapshotOf()) === JSON.stringify(was),
         "a wrecked populated month is restored row for row",
       );
-      const december = (await admin.query(
-        `SELECT orders FROM commerce_daily WHERE date = '2023-12-02'`)).rows[0];
+      // All four tables now hold a December row, so this covers all four
+      // rather than only the ledger — a restore scoped to one month must leave
+      // every neighbouring row in every table alone.
+      const decemberRows = {};
+      for (const table of ["commerce_daily", "order_geo_daily", "geo_daily", "traffic_daily"]) {
+        const row = (await admin.query(
+          `SELECT orders FROM ${table} WHERE date = '2023-12-02'`)).rows;
+        decemberRows[table] = row.map((r) => Number(r.orders));
+      }
       check(
-        Number(december?.orders) === 40,
-        "and December, in the same tables, is untouched by a November restore",
-        `found ${december?.orders}`,
+        Object.values(decemberRows).every((orders) => orders.length === 1 && orders[0] === 40),
+        "and December, in all four tables, is untouched by a November restore",
+        `found ${JSON.stringify(decemberRows)}`,
       );
 
       // ---- empty
@@ -586,9 +617,12 @@ async function main() {
       // Nothing escaped this run's schema
       // =====================================================================
       say("");
-      // Nothing may have been created in `public`, and `public`'s reporting
-      // tables must still hold nothing — the state the pre-flight check
-      // established before this run touched anything.
+      // `public` must be exactly as it was: the same tables, and still no
+      // reporting rows. A comparison rather than a guess at what belongs there.
+      const publicTablesAfter = (await admin.query(
+        `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
+      )).rows.map((row) => row.tablename).join(",");
+
       let leakedRows = 0;
       for (const table of ["commerce_daily", "order_geo_daily", "geo_daily", "traffic_daily"]) {
         const exists = await admin.query(
@@ -598,15 +632,12 @@ async function main() {
         const count = await admin.query(`SELECT count(*)::int AS n FROM public.${table}`);
         leakedRows += Number(count.rows[0].n) || 0;
       }
-      const strayTables = await admin.query(
-        `SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'
-          AND tablename IN ('rebuild_jobs', 'rebuild_months', 'rebuild_snapshots')
-          AND NOT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = $1)`, [SCHEMA],
-      );
       check(
-        leakedRows === 0 && Number(strayTables.rows[0].n) === 0,
-        "every write stayed inside this run's own schema; public holds no reporting rows",
-        `public reporting rows: ${leakedRows}`,
+        leakedRows === 0 && publicTablesAfter === publicTablesBefore,
+        "every write stayed inside this run's own schema; public is exactly as it was",
+        leakedRows > 0
+          ? `public reporting rows: ${leakedRows}`
+          : `public gained or lost a table during the run`,
       );
     } finally {
       await a.end().catch(() => {});

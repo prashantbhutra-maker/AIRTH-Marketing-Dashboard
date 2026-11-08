@@ -134,8 +134,37 @@ test(`[${ZONE}] a restore point puts a wrecked month back exactly`, async (t) =>
   });
   assert.equal(summary.fromMonth, "2023-11");
   assert.deepEqual(summary.tables.map((entry) => entry.table).sort(), [...SNAPSHOT_TABLES].sort());
-  // Only November, so December must not be in it: 3 + 2 + 3 + 3 rows.
-  assert.equal(summary.totalRows, 11, `snapshot held ${JSON.stringify(summary.tables)}`);
+
+  /*
+   * The expected count is MEASURED, not typed.
+   *
+   * The equivalent assertion in the real-Postgres harness was a literal, and
+   * it was wrong by one: the snapshot had captured every row in range
+   * correctly and the check failed anyway. A test that reports a defect in
+   * working code costs more than no test, so this reads the counts from the
+   * tables — which also makes it a stronger claim, that the snapshot captured
+   * EXACTLY what is in range, per table, rather than matching a total.
+   */
+  const inRange: Record<string, number> = {};
+  for (const table of SNAPSHOT_TABLES) {
+    const counted = await db.query(
+      `SELECT count(*)::int AS n FROM ${table} WHERE date BETWEEN '2023-11-01' AND '2023-11-30'`,
+    );
+    inRange[table] = Number(counted.rows[0].n) || 0;
+  }
+  const expected = Object.values(inRange).reduce((sum, n) => sum + n, 0);
+  assert.ok(expected > 0, "the fixture must put something in range");
+  assert.deepEqual(
+    Object.fromEntries(summary.tables.map((entry) => [entry.table, entry.rows])),
+    inRange,
+    "the snapshot must hold exactly the rows in range, table by table",
+  );
+  assert.equal(summary.totalRows, expected);
+  // And December, which every one of these tables also holds, must be out.
+  const outside = (await db.query(
+    `SELECT count(*)::int AS n FROM commerce_daily WHERE date = '2023-12-02'`,
+  )).rows[0].n;
+  assert.equal(Number(outside), 1, "the fixture must also hold a row outside the range");
 
   /*
    * A bad rebuild, as it would actually look: November replaced with a short

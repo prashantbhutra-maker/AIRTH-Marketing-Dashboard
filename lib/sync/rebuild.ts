@@ -197,6 +197,55 @@ export async function activeJob(client: SqlClient | null = getSql()): Promise<Re
 export type Claim = { jobId: string; month: Month; attempt: number; token: string };
 
 /**
+ * The claim, as one statement, exported so nothing has to keep a copy of it.
+ *
+ * It used to be a tagged template inside `claimNextMonth`, and the
+ * real-concurrency harness kept its own transcription to execute against two
+ * live connections. That copy drifted the moment this statement gained a
+ * comment, and the drift check meant to catch it could never have passed in
+ * the first place: it normalised `${...}` to `$` on this side while the copy
+ * used `$1`, so the two texts were compared in different dialects.
+ *
+ * The lesson is the one this codebase keeps relearning — a second definition
+ * of the same thing is a defect waiting for someone to change one of them. So
+ * there is one statement, with positional parameters, and the harness executes
+ * THIS rather than something that looks like it.
+ *
+ *   $1 job id   $2 max attempts   $3 lease minutes   $4 the new lease token
+ *
+ * It must remain a SINGLE statement. The whole concurrency story is that the
+ * row is selected and updated in one go: a SELECT followed by an UPDATE would
+ * let two workers read the same month in the gap between them, which is the
+ * duplicate processing this exists to prevent. A test asserts it carries no
+ * statement separator.
+ */
+export const CLAIM_SQL = `
+    WITH next AS (
+      SELECT job_id, month
+      FROM rebuild_months
+      WHERE job_id = $1
+        AND attempts < $2
+        -- lease_until means "not before this time" in both states: a worker's
+        -- hold on a running month, and a failed month's backoff. One column,
+        -- because they are the same question -- is this month available yet.
+        AND (lease_until IS NULL OR lease_until < now())
+        AND status IN ('pending', 'running')
+      ORDER BY month
+      LIMIT 1
+      FOR UPDATE SKIP LOCKED
+    )
+    UPDATE rebuild_months m
+       SET status = 'running',
+           attempts = m.attempts + 1,
+           lease_until = now() + ($3::int * interval '1 minute'),
+           lease_token = $4,
+           started_at = COALESCE(m.started_at, now()),
+           finished_at = NULL
+      FROM next
+     WHERE m.job_id = next.job_id AND m.month = next.month
+    RETURNING m.month, m.attempts`;
+
+/**
  * Claims the next month that needs work, atomically.
  *
  * The whole concurrency story is in this one statement. `FOR UPDATE SKIP
@@ -225,32 +274,7 @@ export async function claimNextMonth(
   `;
   if (!live.length) return null;
 
-  const rows = await sql`
-    WITH next AS (
-      SELECT job_id, month
-      FROM rebuild_months
-      WHERE job_id = ${jobId}
-        AND attempts < ${MAX_ATTEMPTS}
-        -- lease_until means "not before this time" in both states: a worker's
-        -- hold on a running month, and a failed month's backoff. One column,
-        -- because they are the same question -- is this month available yet.
-        AND (lease_until IS NULL OR lease_until < now())
-        AND status IN ('pending', 'running')
-      ORDER BY month
-      LIMIT 1
-      FOR UPDATE SKIP LOCKED
-    )
-    UPDATE rebuild_months m
-       SET status = 'running',
-           attempts = m.attempts + 1,
-           lease_until = now() + (${LEASE_MINUTES}::int * interval '1 minute'),
-           lease_token = ${token},
-           started_at = COALESCE(m.started_at, now()),
-           finished_at = NULL
-      FROM next
-     WHERE m.job_id = next.job_id AND m.month = next.month
-    RETURNING m.month, m.attempts
-  `;
+  const rows = await sql.query(CLAIM_SQL, [jobId, MAX_ATTEMPTS, LEASE_MINUTES, token]);
   if (!rows.length) return null;
 
   await sql`
@@ -579,14 +603,23 @@ export async function retryFailedMonths(
  * Postgres may fold constant subexpressions at plan time, and a literal would
  * then raise on every call, including the ones that should succeed.
  */
+const OWNED_SQL =
+  `SELECT 1 FROM rebuild_months
+    WHERE job_id = $1 AND month = $2 AND lease_token = $3 AND lease_until > now()`;
+
+/** The fence statement itself, exported so a harness need not transcribe it. */
+export const FENCE_SQL =
+  `WITH owned AS (${OWNED_SQL} FOR UPDATE) SELECT 1 / (SELECT count(*)::int FROM owned)`;
+
+/** Whether the fence holds, as a plain question. */
+export const FENCE_CHECK_SQL = `SELECT EXISTS (${OWNED_SQL}) AS held`;
+
 export function monthWriteFence(claim: Claim): WriteFence {
-  const owned =
-    `SELECT 1 FROM rebuild_months
-      WHERE job_id = $1 AND month = $2 AND lease_token = $3 AND lease_until > now()`;
+  const values = [claim.jobId, claim.month, claim.token];
   return {
-    text: `WITH owned AS (${owned} FOR UPDATE) SELECT 1 / (SELECT count(*)::int FROM owned)`,
-    values: [claim.jobId, claim.month, claim.token],
-    check: { text: `SELECT EXISTS (${owned}) AS held`, values: [claim.jobId, claim.month, claim.token] },
+    text: FENCE_SQL,
+    values,
+    check: { text: FENCE_CHECK_SQL, values },
     what: `the lease on ${claim.month} is no longer held by this worker`,
   };
 }

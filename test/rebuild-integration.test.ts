@@ -28,7 +28,7 @@ import type { SqlClient } from "@/lib/db/client";
 import {
   startRebuild, claimNextMonth, finishMonth, failMonth, settleJob, setJobStatus,
   rebuildProgress, retryFailedMonths, monthsBetween, monthWindow, activeJob,
-  MAX_ATTEMPTS, LEASE_MINUTES, monthWriteFence,
+  MAX_ATTEMPTS, LEASE_MINUTES, monthWriteFence, CLAIM_SQL,
 } from "@/lib/sync/rebuild";
 import type { Claim } from "@/lib/sync/rebuild";
 import { runRebuildSlice, judge, MINIMUM_SLICE_MS } from "@/lib/sync/rebuild-worker";
@@ -248,10 +248,10 @@ test(`[${ZONE}] two workers arriving together never take the same month`, async 
   assert.equal(new Set(tokens).size, 4, "a shared token would make the lease unenforceable");
 });
 
-test(`[${ZONE}] the claim's lock behaviour, and the limit of what this can prove`, async () => {
+test(`[${ZONE}] the claim is one statement, and the limit of what this can prove`, () => {
   /*
-   * Stated plainly rather than implied, because the test above is weaker than
-   * it looks in one specific way.
+   * Stated plainly rather than implied, because the runtime test above is
+   * weaker than it looks in one specific way.
    *
    * PGlite is a single connection and runs statements one at a time. That is
    * enough to prove the claim is ATOMIC — splitting it into a SELECT and an
@@ -259,34 +259,31 @@ test(`[${ZONE}] the claim's lock behaviour, and the limit of what this can prove
    * it — but it cannot reproduce row-lock CONTENTION, because there are never
    * two transactions holding locks at once.
    *
-   * So `FOR UPDATE SKIP LOCKED` is not exercised here. Removing it leaves
-   * every test in this file passing. What it does in real Postgres is make a
-   * second worker take the NEXT month instead of blocking on the first
-   * worker's row and then finding the predicate no longer matches — a
-   * throughput property, not a correctness one: without it a concurrent worker
-   * does nothing rather than doing the same month twice.
-   *
-   * Proving it would need two real connections. The only real Postgres this
-   * project has is production, and a lock-contention experiment does not
-   * belong there — so its presence is pinned and the gap is written down
-   * instead of being left for somebody to assume away.
+   * So `FOR UPDATE SKIP LOCKED` is not exercised here. What it does in real
+   * Postgres is make a second worker take the NEXT month instead of blocking
+   * on the first worker's row and then finding the predicate no longer matches
+   * — a throughput property, not a correctness one. `npm run test:concurrency`
+   * covers it with two live connections, and now executes THIS constant rather
+   * than a transcription of it.
    */
-  const source = readFileSync(new URL("../lib/sync/rebuild.ts", import.meta.url), "utf8");
-  const from = source.indexOf("export async function claimNextMonth");
-  const to = source.indexOf("\nexport ", from + 1);
-  const claim = source.slice(from, to === -1 ? undefined : to);
-
-  // The one template literal that holds the claim, taken by its delimiters so
-  // this is about ONE statement rather than about the function's whole text.
-  const open = claim.lastIndexOf("`", claim.indexOf("WITH next AS"));
-  const close = claim.indexOf("`", claim.indexOf("WITH next AS"));
-  const statement = claim.slice(open + 1, close);
-
-  assert.match(statement, /FOR UPDATE SKIP LOCKED/, "the claim must take the lock it needs");
-  assert.match(statement, /UPDATE rebuild_months m/,
-    "the UPDATE must be in the SAME statement as the row selection — a read followed by a " +
+  assert.match(CLAIM_SQL, /FOR UPDATE SKIP LOCKED/, "the claim must take the lock it needs");
+  assert.match(CLAIM_SQL, /UPDATE rebuild_months m/,
+    "and the UPDATE must be in the same statement as the row selection — a read followed by a " +
     "separate write is what lets two workers take the same month");
-  assert.match(statement, /RETURNING m\.month/, "and report what it took");
+  assert.match(CLAIM_SQL, /RETURNING m\.month, m\.attempts/, "and report what it took");
+
+  // One statement. A separator would make this two, and the atomicity the
+  // whole design rests on would be gone with it.
+  const withoutComments = CLAIM_SQL.replace(/--[^\n]*/g, " ");
+  assert.ok(!withoutComments.includes(";"), "the claim must carry no statement separator");
+
+  // Positional parameters, so the harness can execute it directly. A tagged
+  // template could not be run anywhere but through the Neon client, which is
+  // why the transcription existed in the first place.
+  for (const placeholder of ["$1", "$2", "$3", "$4"]) {
+    assert.ok(CLAIM_SQL.includes(placeholder), `the claim must bind ${placeholder}`);
+  }
+  assert.ok(!/\$\{/.test(CLAIM_SQL), "and interpolate nothing");
 });
 
 test(`[${ZONE}] a claimed month is not handed out again while its lease holds`, async (t) => {
