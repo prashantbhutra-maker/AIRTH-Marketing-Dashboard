@@ -248,9 +248,13 @@ async function timed(path) {
     // The route's own breakdown, where it reports one. Far more useful than
     // wall time alone: it separates the query from the round trip.
     timings: body?.timings ?? null,
-    days: body?.days ?? null,
-    range: body?.range ?? null,
+    // The daily route names these { from, to }. Reading { start, end } here
+    // would fall through to today's date and measure All Time as one day —
+    // a benchmark quietly measuring the wrong thing, which is worse than one
+    // that fails.
     storedRange: body?.storedRange ?? null,
+    availableRange: body?.availableRange ?? null,
+    dayCount: Array.isArray(body?.daily) ? body.daily.length : null,
   };
 }
 
@@ -269,18 +273,28 @@ async function main() {
     complain(`Could not read the stored extent: ${probe.error}. Is the cookie current?`);
     process.exit(1);
   }
-  const stored = probe.storedRange ?? probe.range ?? null;
-  const allDays = Number(probe.days) || 0;
-  say(`  Stored history: ${stored ? `${stored.start} to ${stored.end}` : "unknown"} (${allDays} days)\n`);
+  const stored = probe.storedRange ?? probe.availableRange ?? null;
+  if (!stored?.from || !stored?.to) {
+    complain("The daily route reported no stored extent, so All Time cannot be measured honestly.");
+    process.exit(1);
+  }
+  // Days served, not days requested: the route bounds the window by what is
+  // actually stored, and that bound is the All Time a reader gets.
+  const allDays = Number(probe.dayCount) || 0;
+  say(`  Stored history: ${stored.from} to ${stored.to} (${allDays} days served)\n`);
 
   const windows = WINDOWS.map((w) => {
     const days = w.days ?? allDays;
-    const end = stored?.end ?? new Date().toISOString().slice(0, 10);
-    const start = w.days === null && stored?.start
-      ? stored.start
+    const end = stored.to;
+    const start = w.days === null
+      ? stored.from
       : new Date(Date.parse(`${end}T00:00:00Z`) - (days - 1) * 86_400_000).toISOString().slice(0, 10);
     return { ...w, days, start, end };
   });
+  for (const w of windows) {
+    say(`  ${w.id.padEnd(6)} ${w.start} to ${w.end}  (${w.days} days)`);
+  }
+  say("");
 
   const rows = [];
   say(
