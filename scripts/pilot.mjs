@@ -200,6 +200,39 @@ async function main() {
   if (idle.body?.job) stop(`a rebuild job already exists: ${JSON.stringify(idle.body.job)}`);
   else say("  no rebuild job exists");
 
+  /*
+   * Phase 1 verified here, by evidence, at the moment it matters.
+   *
+   * The during-rebuild overlap is computed from the server's own started_at and
+   * finished_at. Those fields were added to the progress payload in a separate
+   * deploy, and a server-side change like that has no unauthenticated signal —
+   * nothing in the served JS or CSS moves — so it cannot be probed from
+   * outside. Asserting it is live would be exactly the mistake of confusing a
+   * push with a deployment.
+   *
+   * So the batch asks production directly and refuses to proceed if the answer
+   * is wrong. A settled month is needed to answer: the November pilot left one,
+   * which is why this check belongs here rather than in a standalone probe.
+   */
+  const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+  const settled = (idle.body?.months ?? []).find((m) => m.startedAt || m.finishedAt);
+  if (!settled) {
+    if ((idle.body?.months ?? []).length === 0) {
+      say("  no settled month on record, so the timestamp fields cannot be checked here");
+      say("  NOTE: overlap will report INCONCLUSIVE if the deploy has not landed");
+    } else {
+      stop("the progress payload returned no startedAt/finishedAt — the timestamp deploy is NOT live");
+    }
+  } else if (!ISO_UTC.test(String(settled.startedAt)) || !ISO_UTC.test(String(settled.finishedAt))) {
+    stop(`production returned timestamps this cannot use: ` +
+      `startedAt=${settled.startedAt} finishedAt=${settled.finishedAt}. ` +
+      `Expected ISO UTC with a Z. The timestamp deploy is not live, or not the right build.`);
+  } else {
+    const ms = Date.parse(settled.finishedAt) - Date.parse(settled.startedAt);
+    say(`  timestamp fields LIVE — ${settled.month} ran ${settled.startedAt} .. ${settled.finishedAt} (${ms}ms)`);
+    if (Number.isNaN(ms)) stop("the timestamps did not parse, so overlap could not be computed");
+  }
+
   const before = await figures(3650);
   if (!before) stop("the pre-pilot figures could not be read");
   else {
