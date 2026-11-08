@@ -49,7 +49,26 @@
  */
 
 import { readFileSync } from "node:fs";
+import { deepStrictEqual } from "node:assert/strict";
 import pg from "pg";
+
+/**
+ * Order-independent deep equality.
+ *
+ * These comparisons were `JSON.stringify(a) === JSON.stringify(b)`, which
+ * compares two objects by the order their keys happen to have been inserted in.
+ * Check 13 failed on exactly that: the expected counts are built in this
+ * file's own table order while `readSnapshot` returns them ORDER BY
+ * table_name, so identical data compared unequal. A test that fails on key
+ * order is a test that reports defects in working code.
+ *
+ * `deepStrictEqual` is the canonical answer and does not care about key order.
+ * It throws rather than returning a verdict, so this wraps it — and every
+ * shape comparison below goes through it, not just the one that failed.
+ */
+const sameShape = (a, b) => {
+  try { deepStrictEqual(a, b); return true; } catch { return false; }
+};
 
 // ===========================================================================
 // Nothing here may leak a credential
@@ -551,13 +570,12 @@ async function main() {
       });
       const held = Object.fromEntries(populatedPoint.tables.map((e) => [e.table, e.rows]));
       check(
-        populatedPoint.totalRows === expected
-          && JSON.stringify(held) === JSON.stringify(inRange),
+        populatedPoint.totalRows === expected && sameShape(held, inRange),
         `a populated month is copied exactly: ${expected} row(s) in range, per table`,
         `in range ${JSON.stringify(inRange)} but held ${JSON.stringify(held)}`,
       );
       check(
-        JSON.stringify(await snapshotOf()) === JSON.stringify(was),
+        sameShape(await snapshotOf(), was),
         "and taking the restore point changed no figure",
       );
 
@@ -570,10 +588,10 @@ async function main() {
         INSERT INTO commerce_daily (date, source, channel, orders, revenue)
         VALUES ('2023-11-05', 'shopify', 'online store', 7, 1234.56);
       `);
-      const wrecked = JSON.stringify(await snapshotOf()) !== JSON.stringify(was);
+      const wrecked = !sameShape(await snapshotOf(), was);
       await restoreSnapshot("pilot-2023-11", sql);
       check(
-        wrecked && JSON.stringify(await snapshotOf()) === JSON.stringify(was),
+        wrecked && sameShape(await snapshotOf(), was),
         "a wrecked populated month is restored row for row",
       );
       // All four tables now hold a December row, so this covers all four
