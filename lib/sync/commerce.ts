@@ -11,7 +11,7 @@ import { upsert, clearRange, replaceRange, replaceSharedRange } from "@/lib/db/u
 import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
 import { isPaidFrom } from "@/lib/metrics/attribution";
-import { allowedChannelNames, normaliseChannel } from "@/lib/metrics/sales-channel";
+import { allowedChannelNames, channelPolicy, normaliseChannel } from "@/lib/metrics/sales-channel";
 import { netOrderValue, cancelledOrderValue, revenueAnomaly } from "@/lib/metrics/revenue";
 import { salesChannels } from "@/lib/sources/postgres";
 import {
@@ -242,10 +242,44 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
   // is deliberately not used here: the reads filter on the stored list, so a
   // sync that reported a different verdict would be describing a figure no
   // screen shows. One list decides, and it is the one a person can edit.
-  const allowed = allowedChannelNames(
+  const policy = channelPolicy(
     (await salesChannels()).filter((row) => row.included).map((row) => row.channel),
   );
+  const allowed = policy.allowed;
   const counts = (order: { channel: string }) => allowed.includes(normaliseChannel(order.channel));
+
+  /*
+   * The policy's own signals, said out loud.
+   *
+   * These were being computed and thrown away: `allowedChannelNames` returns
+   * only the list, so a channel admitting revenue with no authorised home for
+   * it was detected on every sync and reported to nobody. A check whose result
+   * is discarded is not a check.
+   *
+   * `admittedWithoutMapping` is the one that matters. A channel reaches it by
+   * being enabled in sales_channels while CANONICAL_CHANNELS says nothing
+   * about it — which is exactly the hole that trusting the editable display
+   * label would leave open: rename a row's label to "Online Store" and it
+   * would look authorised. The label is prose; the mapping is the authority.
+   */
+  if (policy.unavailable) {
+    warnings.push(
+      "The sales-channel policy could not be read, so these totals were classified by the " +
+      "code's fallback list rather than the configured one. Treat them as provisional.",
+    );
+  } else if (policy.empty) {
+    warnings.push(
+      "The sales-channel policy includes no channels at all, so no order counted as online " +
+      "revenue. A zero here is the configuration, not a measurement.",
+    );
+  }
+  if (policy.admittedWithoutMapping.length) {
+    warnings.push(
+      `${policy.admittedWithoutMapping.length} enabled channel(s) count towards revenue with no ` +
+      `approved channel to belong to: ${policy.admittedWithoutMapping.join(", ")}. ` +
+      `Map each one in CANONICAL_CHANNELS or disable it — an editable label is not authorisation.`,
+    );
+  }
 
   const offlineOrders = shopifyAll.filter((order) => !counts(order));
   const shopifyOrders = shopifyAll.filter(counts);

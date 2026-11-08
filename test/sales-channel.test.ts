@@ -12,6 +12,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import {
   APPROVED_CHANNELS,
   CANONICAL_CHANNELS,
@@ -525,4 +526,40 @@ test(`[${ZONE}] the database refuses a canonical value nobody approved`, async (
     await db.exec(`INSERT INTO sales_channels (channel, label, included, canonical)
                    VALUES ('probe ${canonical}', 'x', true, '${canonical}')`);
   }
+});
+
+test(`[${ZONE}] the policy's signals are reported, not computed and discarded`, () => {
+  /*
+   * `channelPolicy` detects three things the sync's totals depend on, and for
+   * a while it detected them for nobody: the sync called
+   * `allowedChannelNames`, which returns the list and drops the signals. A
+   * channel admitting revenue with no approved channel to belong to was found
+   * on every single sync and reported precisely nowhere.
+   *
+   * The one that matters is `admittedWithoutMapping`. A channel lands there by
+   * being enabled in sales_channels while CANONICAL_CHANNELS says nothing
+   * about it — which is the hole that trusting the editable `label` would
+   * leave wide open, because renaming a row's label to "Online Store" would
+   * make it look authorised. The label is prose; the mapping is the authority.
+   */
+  const commerce = readFileSync(new URL("../lib/sync/commerce.ts", import.meta.url), "utf8");
+  const classify = commerce.slice(commerce.indexOf("const policy = channelPolicy("));
+
+  assert.match(classify, /const policy = channelPolicy\(/,
+    "the sync must take the policy, not just its list");
+  assert.match(classify, /policy\.admittedWithoutMapping\.length/,
+    "and act on the unmapped-channel signal");
+  assert.match(classify, /an editable label is not authorisation/,
+    "with the reason on screen, where the person reading the warning is");
+  assert.match(classify, /policy\.unavailable/, "a policy it could not read must be declared");
+  assert.match(classify, /policy\.empty/, "and so must one that counts nothing");
+  assert.match(classify, /A zero here is the configuration, not a measurement/,
+    "because a confident ₹0 is worse than no number");
+
+  // Each signal must reach `warnings`, which is what the Maintenance screen
+  // and the cron response actually print. Computing it into a local variable
+  // would be the same bug in a new place.
+  const warned = classify.slice(0, classify.indexOf("const offlineOrders"));
+  assert.equal((warned.match(/warnings\.push\(/g) ?? []).length, 3,
+    "all three signals must be pushed as warnings");
 });
