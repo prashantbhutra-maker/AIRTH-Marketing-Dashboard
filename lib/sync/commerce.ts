@@ -12,7 +12,7 @@ import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
 import { isPaidFrom } from "@/lib/metrics/attribution";
 import { allowedChannelNames, normaliseChannel } from "@/lib/metrics/sales-channel";
-import { netOrderValue, cancelledOrderValue } from "@/lib/metrics/revenue";
+import { netOrderValue, cancelledOrderValue, revenueAnomaly } from "@/lib/metrics/revenue";
 import { salesChannels } from "@/lib/sources/postgres";
 import {
   acquireLease, releaseLease, SHARED_ROW_LEASE, LEASE_MINUTES,
@@ -41,6 +41,24 @@ export type CommerceSyncResult = {
    * working correctly.
    */
   skipped?: boolean;
+  /**
+   * Orders whose value this definition is not known to handle.
+   *
+   * Counted and named, never corrected. `editedAndRefunded` is the shape the
+   * 48-order reconciliation could not test, because none of those orders had
+   * been edited; `negativeNet` means more was refunded than the order was ever
+   * worth, which should be impossible and so is worth seeing at once.
+   *
+   * Reported so that a total containing one of these is not mistaken for a
+   * fully validated total. A run with anomalies still writes -- the figure is
+   * the best available -- but it says so.
+   */
+  revenueAnomalies: {
+    negativeNet: number;
+    editedAndRefunded: number;
+    /** Order names, capped, so a person can look them up in Shopify. */
+    orders: string[];
+  };
 };
 
 /**
@@ -145,6 +163,7 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
   if (!lease) {
     return {
       rowsWritten: 0, shiprocketOrders: 0, shopifyOrders: 0, officialFailed: false, skipped: true,
+      revenueAnomalies: { negativeNet: 0, editedAndRefunded: 0, orders: [] },
       warnings: [
         "Another commerce sync is already running, so this one did nothing. " +
         "Nothing was written and nothing was lost; the data is as the other run leaves it.",
@@ -162,6 +181,7 @@ export async function syncCommerce(startDate: string, endDate: string): Promise<
 
 async function runCommerceSync(startDate: string, endDate: string): Promise<CommerceSyncResult> {
   const sql = requireSql();
+  const anomalies = { negativeNet: 0, editedAndRefunded: 0, orders: [] as string[] };
   const warnings: string[] = [];
   let rowsWritten = 0;
 
@@ -430,6 +450,15 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
       const rowKey = `${order.date}|${channel}`;
       const entry = byDateChannel.get(rowKey) ??
         { date: order.date, channel, orders: 0, revenue: 0, cancelled: 0, cancelledRevenue: 0 };
+
+      // Noted before the value is used, so a figure entering the ledger under
+      // an untested shape is never indistinguishable from one the
+      // reconciliation fully supports.
+      const anomaly = revenueAnomaly(order);
+      if (anomaly === "negative-net") anomalies.negativeNet += 1;
+      if (anomaly === "edited-and-refunded") anomalies.editedAndRefunded += 1;
+      if (anomaly && anomalies.orders.length < 50) anomalies.orders.push(order.name);
+
       if (order.cancelled) {
         entry.cancelled += 1;
         // What the cancellation cost, taken from the total as placed. Shopify
@@ -722,12 +751,24 @@ async function runCommerceSync(startDate: string, endDate: string): Promise<Comm
     });
   }
 
+  if (anomalies.negativeNet || anomalies.editedAndRefunded) {
+    warnings.push(
+      `${anomalies.negativeNet + anomalies.editedAndRefunded} order(s) carry a revenue shape this ` +
+      `definition is not known to handle: ${anomalies.negativeNet} with more refunded than the ` +
+      `order was worth, ${anomalies.editedAndRefunded} edited and refunded. The totals include ` +
+      `them and are the best available, but are not fully validated. ` +
+      `${anomalies.orders.slice(0, 10).join(", ")}` +
+      `${anomalies.orders.length > 10 ? ` and ${anomalies.orders.length - 10} more` : ""}.`,
+    );
+  }
+
   return {
     rowsWritten,
     shiprocketOrders: shiprocketOrders.length,
     shopifyOrders: shopifyOrders.length,
     warnings,
     officialFailed,
+    revenueAnomalies: anomalies,
   };
 }
 
