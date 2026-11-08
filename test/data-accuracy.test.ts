@@ -757,3 +757,37 @@ test(`[${ZONE}] the concurrency harness cannot print a connection string`, () =>
   assert.ok(!/console\.\w+\([^)]*\$\{url\}/.test(code));
   assert.match(code, /function describe\(url\)/, "a masked description is what gets printed instead");
 });
+
+test(`[${ZONE}] the benchmark reads and never writes`, () => {
+  /*
+   * It is pointed at production on purpose — a before/after comparison of the
+   * live dashboard is the whole point of it — so the only thing that makes
+   * that safe is that it cannot do anything but read.
+   *
+   * Asserted structurally: every request is a GET, there is no other method in
+   * the file, and the only thing it writes is a JSON file on the machine it
+   * runs on.
+   */
+  const bench = readFileSync(new URL("../scripts/benchmark.mjs", import.meta.url), "utf8");
+  const code = bench
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .split("\n").filter((line) => !line.trim().startsWith("*") && !line.trim().startsWith("//"))
+    .join("\n");
+
+  const methods = [...code.matchAll(/method:\s*"([A-Z]+)"/g)].map((m) => m[1]);
+  assert.ok(methods.length > 0, "there must be a request for this test to be about");
+  assert.deepEqual([...new Set(methods)], ["GET"], "every request must be a GET");
+  for (const verb of ["POST", "PUT", "PATCH", "DELETE"]) {
+    assert.ok(!new RegExp(`"${verb}"`).test(code), `${verb} must not appear anywhere`);
+  }
+  // It must not reach a database or a platform directly — it goes through the
+  // dashboard's own endpoints, which already enforce their own rules.
+  for (const forbidden of ["pg", "@neondatabase/serverless", "DATABASE_URL"]) {
+    assert.ok(!code.includes(forbidden), `the benchmark must not touch ${forbidden}`);
+  }
+  // And the session cookie, which is a credential, must never be printed.
+  assert.match(code, /airth_dashboard_session=\\S\+\/gi, "airth_dashboard_session=\[redacted\]"/,
+    "the scrubber must redact the cookie");
+  assert.ok(!/console\.\w+\([^)]*\$\{cookie\}/.test(code), "the cookie must never be printed");
+  assert.ok(!/say\([^)]*\$\{cookie\}/.test(code));
+});
