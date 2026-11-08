@@ -9,6 +9,8 @@
  * taking down the whole dashboard response.
  */
 
+import { assertReadOnly } from "@/lib/http/read-only";
+
 export type Platform = string;
 
 export class ConnectorError extends Error {
@@ -75,8 +77,24 @@ function retryAfterMs(header: string | null): number | null {
   return null;
 }
 
-/** Performs an HTTP request with timeout, retry, and normalised errors. */
+/**
+ * Performs an HTTP request with timeout, retry, and normalised errors.
+ *
+ * Holds the only outbound `fetch` in the codebase, which is what makes the
+ * read-only guarantee enforceable: every connector reaches the network through
+ * here, so one check covers all of them, including ones not written yet.
+ */
 export async function request(options: RequestOptions): Promise<Response> {
+  /*
+   * Refused before anything else, including before the retry loop.
+   *
+   * Placed here rather than in each connector so a new connector cannot
+   * forget it, and before the retry so a blocked call is never attempted
+   * four times. External platforms are read-only: AIRTH reads them and
+   * writes only to its own database.
+   */
+  assertReadOnly(options);
+
   const {
     platform,
     url,
