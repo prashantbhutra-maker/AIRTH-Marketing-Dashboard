@@ -16,6 +16,7 @@ import {
   startRebuild, rebuildProgress, setJobStatus, retryFailedMonths, monthsBetween,
 } from "@/lib/sync/rebuild";
 import { isConnector, CONNECTOR_NAMES } from "@/lib/sync/registry";
+import { takeSnapshot, listSnapshots, restoreSnapshot, readSnapshot } from "@/lib/sync/restore-point";
 
 export const dynamic = "force-dynamic";
 
@@ -51,6 +52,8 @@ export async function POST(request: NextRequest) {
       verify?: boolean;
       note?: string;
       jobId?: string;
+      snapshotId?: string;
+      confirm?: string;
     };
     const action = String(body.action ?? "start");
 
@@ -65,6 +68,73 @@ export async function POST(request: NextRequest) {
       }, { status: changed ? 200 : 409 });
     }
 
+    /*
+     * A restore point for the range a rebuild is about to rewrite.
+     *
+     * Read-only with respect to the figures: it copies rows, it changes none.
+     * Offered here rather than as a script because a laptop is not part of the
+     * system and a backup taken on one cannot be audited.
+     */
+    if (action === "snapshot") {
+      const from = String(body.from ?? "");
+      const to = String(body.to ?? "");
+      if (!MONTH.test(from) || !MONTH.test(to)) {
+        return NextResponse.json({ ok: false, error: "from and to must be YYYY-MM months." }, { status: 400 });
+      }
+      const id = `before-${from}-to-${to}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "")}`;
+      const summary = await takeSnapshot({
+        id, from, to,
+        jobId: body.jobId ? String(body.jobId) : null,
+        note: String(body.note ?? "").slice(0, 500),
+      });
+      return NextResponse.json({
+        ok: true, action, snapshot: summary,
+        next: `Keep this id. Restoring is POST { action: "restore", snapshotId: "${id}", confirm: "${id}" }.`,
+      });
+    }
+
+    if (action === "snapshots") {
+      return NextResponse.json(
+        { ok: true, snapshots: await listSnapshots() },
+        { headers: { "Cache-Control": "private, no-store" } },
+      );
+    }
+
+    /*
+     * Putting a range back. A HISTORICAL WRITE, and gated accordingly.
+     *
+     * `confirm` must repeat the snapshot id exactly. Not a nicety: this
+     * deletes a date range from four reporting tables and replaces it, and the
+     * difference between doing that deliberately and doing it by a misdirected
+     * request should not be a single JSON field anybody could send by
+     * accident. The restore also puts back rows other syncs have written
+     * since — GA4 sessions among them — which is said in the response rather
+     * than left to be discovered.
+     */
+    if (action === "restore") {
+      const snapshotId = String(body.snapshotId ?? "");
+      const summary = snapshotId ? await readSnapshot(snapshotId) : null;
+      if (!summary) {
+        return NextResponse.json(
+          { ok: false, error: `There is no restore point called ${snapshotId || "(none given)"}.` },
+          { status: 404 },
+        );
+      }
+      if (String(body.confirm ?? "") !== snapshotId) {
+        return NextResponse.json({
+          ok: false,
+          error:
+            `This replaces ${summary.fromMonth} to ${summary.toMonth} across four reporting tables ` +
+            `with ${summary.totalRows} stored row(s), and puts back every row in that range — ` +
+            `including GA4 sessions and Shiprocket rows written since the restore point was taken. ` +
+            `Send confirm equal to the snapshot id to proceed.`,
+          snapshot: summary,
+        }, { status: 409 });
+      }
+      const result = await restoreSnapshot(snapshotId);
+      return NextResponse.json({ ok: true, action, restored: result });
+    }
+
     if (action === "retry-failed") {
       const jobId = String(body.jobId ?? "");
       if (!jobId) return NextResponse.json({ ok: false, error: "jobId is required." }, { status: 400 });
@@ -74,7 +144,11 @@ export async function POST(request: NextRequest) {
 
     if (action !== "start") {
       return NextResponse.json(
-        { ok: false, error: "action must be start, pause, resume, cancel or retry-failed." },
+        {
+          ok: false,
+          error:
+            "action must be start, pause, resume, cancel, retry-failed, snapshot, snapshots or restore.",
+        },
         { status: 400 },
       );
     }

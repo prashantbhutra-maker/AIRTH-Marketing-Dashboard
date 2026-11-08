@@ -939,6 +939,50 @@ CREATE INDEX IF NOT EXISTS rebuild_months_claim_idx
   ON rebuild_months (job_id, status, month);
 
 -- ---------------------------------------------------------------------------
+-- A restore point, so a rebuild is reversible
+--
+-- Re-running a month is idempotent, so a rebuild cannot double a figure. What
+-- it CAN do is replace a month's rows with worse ones -- a Shopify response
+-- that was short, a rule that turns out to be wrong -- and redeploying the
+-- previous code does not put the old rows back, because the rows are data and
+-- the deploy is code.
+--
+-- So the range is copied before it is touched. One row per table per snapshot,
+-- holding that table's rows for the range as a JSON array: for a single month
+-- that is four rows and a few hundred kilobytes, which is nothing next to
+-- being able to undo the pilot.
+--
+-- NOT a backup of the database. It covers the four reporting tables over one
+-- date range, which is exactly what a rebuild writes. Whole-database recovery
+-- is the database provider's branch and point-in-time restore, and this does
+-- not replace either.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS rebuild_snapshots (
+  id          text        NOT NULL,
+  job_id      text,
+  from_month  text        NOT NULL,
+  to_month    text        NOT NULL,
+  -- One of the four reporting tables. Constrained, because a restore does a
+  -- deletion by this name and a typo must not be able to reach another table.
+  table_name  text        NOT NULL
+              CONSTRAINT rebuild_snapshots_table_check
+              CHECK (table_name IN ('commerce_daily', 'order_geo_daily', 'geo_daily', 'traffic_daily')),
+  -- Every row of that table whose date falls in the range, as it was.
+  rows        jsonb       NOT NULL DEFAULT '[]'::jsonb,
+  row_count   integer     NOT NULL DEFAULT 0,
+  note        text        NOT NULL DEFAULT '',
+  taken_at    timestamptz NOT NULL DEFAULT now(),
+  restored_at timestamptz,
+  PRIMARY KEY (id, table_name)
+);
+
+ALTER TABLE rebuild_snapshots DROP CONSTRAINT IF EXISTS rebuild_snapshots_table_check;
+ALTER TABLE rebuild_snapshots ADD CONSTRAINT rebuild_snapshots_table_check
+  CHECK (table_name IN ('commerce_daily', 'order_geo_daily', 'geo_daily', 'traffic_daily'));
+
+CREATE INDEX IF NOT EXISTS rebuild_snapshots_taken_idx ON rebuild_snapshots (taken_at DESC);
+
+-- ---------------------------------------------------------------------------
 -- The status constraints, asserted rather than assumed
 --
 -- CREATE TABLE IF NOT EXISTS has a trap in it: if either table already exists

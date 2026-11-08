@@ -29,7 +29,19 @@ type MonthRow = {
   trafficOk: boolean | null;
   shopifyOrders: number | null;
   storedOrders: number | null;
+  unplacedOrders: number | null;
+  unattributedOrders: number | null;
   detail: string;
+};
+
+type Snapshot = {
+  id: string;
+  fromMonth: string;
+  toMonth: string;
+  takenAt: string | null;
+  restoredAt: string | null;
+  totalRows: number;
+  tables: Array<{ table: string; rows: number }>;
 };
 
 type Progress = {
@@ -72,10 +84,12 @@ export function Rebuild() {
   const [to, setTo] = useState(thisMonth());
   const [verify, setVerify] = useState(true);
   const [progress, setProgress] = useState<Progress | null>(null);
+  const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
   const [message, setMessage] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const stalled = useRef(0);
   const lastSignature = useRef("");
+  const loadedSnapshots = useRef(false);
 
   const load = useCallback(async (): Promise<Progress | null> => {
     try {
@@ -117,6 +131,19 @@ export function Rebuild() {
     }
   }, [load]);
 
+  // Loaded once, and after anything that could change it. Not polled: a
+  // restore point does not move on its own.
+  const loadSnapshots = useCallback(async () => {
+    try {
+      const response = await fetch("/api/admin/rebuild", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "snapshots" }),
+      });
+      const body = await response.json();
+      if (body.ok) setSnapshots(body.snapshots ?? []);
+    } catch { /* the panel is useful without it */ }
+  }, []);
   /*
    * Polls while there is a live job, and far less often when there is not.
    *
@@ -136,6 +163,15 @@ export function Rebuild() {
     const tick = async () => {
       const current = await load();
       if (cancelled) return;
+
+      // Read alongside the first progress poll rather than in an effect of
+      // its own: a restore point does not change on its own, so once is
+      // enough, and one effect is fewer moving parts than two.
+      if (!loadedSnapshots.current) {
+        loadedSnapshots.current = true;
+        await loadSnapshots();
+        if (cancelled) return;
+      }
 
       const live = current?.job
         && (current.job.status === "queued" || current.job.status === "running")
@@ -159,7 +195,7 @@ export function Rebuild() {
 
     void tick();
     return () => { cancelled = true; if (timer) clearTimeout(timer); };
-  }, [load]);
+  }, [load, loadSnapshots]);
 
   const job = progress?.job ?? null;
   const live = job?.status === "queued" || job?.status === "running";
@@ -185,9 +221,35 @@ export function Rebuild() {
         <span>Check every month against Shopify on all four tables</span>
       </label>
       <button className="ghost-button" disabled={busy}
+        onClick={async () => { await post({ action: "snapshot", from, to }); await loadSnapshots(); }}>
+        Take a restore point first
+      </button>
+      <button className="ghost-button" disabled={busy}
         onClick={() => void post({ action: "start", from, to, connector: "commerce", verify })}>
         Queue the rebuild
       </button>
+    </div>}
+
+    {!live && <p className="footnote">
+      Take the restore point before queueing. It copies this range&rsquo;s rows out of the four
+      reporting tables so the rebuild can be undone — re-running a month cannot double a figure, but it
+      can replace one with a worse one, and redeploying the previous code does not put rows back.
+      Restoring replaces the whole range, including the GA4 sessions and Shiprocket rows written since,
+      and asks for the restore point&rsquo;s id typed back before it will act.
+    </p>}
+
+    {snapshots.length > 0 && <div className="rebuild-months">
+      {snapshots.slice(0, 4).map((snapshot) => <div key={snapshot.id} className="rebuild-month is-written">
+        <b>{snapshot.fromMonth}</b>
+        <span className="rebuild-status">restore pt</span>
+        <span className="rebuild-dims" />
+        <small>
+          {snapshot.totalRows.toLocaleString("en-IN")} rows kept
+          {snapshot.takenAt ? ` · taken ${snapshot.takenAt.slice(0, 16).replace("T", " ")}` : ""}
+          {snapshot.restoredAt ? " · already restored once" : ""}
+          {` · id ${snapshot.id}`}
+        </small>
+      </div>)}
     </div>}
 
     {job && <>
@@ -253,6 +315,15 @@ export function Rebuild() {
           <small>
             {month.rowsWritten ? `${month.rowsWritten.toLocaleString("en-IN")} rows` : "—"}
             {month.attempts > 1 ? ` · attempt ${month.attempts}` : ""}
+            {/*
+              * Shown even when the month reconciles, because it is not a
+              * disagreement and is still worth seeing: an order Shopify gave
+              * no address for is counted in the ('', '') bucket, so a month
+              * can agree to the paise and still have most of its geography in
+              * one unnamed row.
+              */}
+            {month.unplacedOrders ? ` · ${month.unplacedOrders} with no city` : ""}
+            {month.unattributedOrders ? ` · ${month.unattributedOrders} unattributed` : ""}
             {month.detail ? ` · ${month.detail}` : ""}
           </small>
         </div>)}
