@@ -115,7 +115,21 @@ const flag = (name) => {
   return at === -1 ? null : args[at + 1] ?? "";
 };
 const compare = args.indexOf("--compare");
-const REPEATS = Number(flag("repeats") ?? 3) || 3;
+/*
+ * Six: one cold, five warm.
+ *
+ * It was three, and three was not enough to say anything. The cold sample is
+ * dropped, leaving two — and the "median" of two values is their mean, so a
+ * single slow sample moved the reported figure by half its excess. That is
+ * exactly what produced the one flagged result in the first comparison: Air
+ * Quality 365d read 518ms because one warm sample came back near 700 while
+ * the other was normal. The payload was byte-identical and the same route's
+ * other four windows did not move.
+ *
+ * A benchmark that cannot tell a 200ms hiccup from a regression will cry wolf
+ * during the pilot, when a real regression is the thing worth catching.
+ */
+const REPEATS = Number(flag("repeats") ?? 6) || 6;
 
 /** How much slower a request may get before it is called a regression. */
 const REGRESSION_RATIO = 1.25;
@@ -143,29 +157,82 @@ if (compare !== -1) {
   const after = load(afterLabel);
 
   say(`\n${beforeLabel} (${before.takenAt}) -> ${afterLabel} (${after.takenAt})\n`);
+  /*
+   * Compared on the BEST sample, not the median.
+   *
+   * Nothing makes a request artificially fast, so a minimum that moves has
+   * moved for a reason — while a median still carries whatever interference
+   * landed in the sample. The first comparison flagged one request at +61%
+   * whose payload was byte-identical and whose own other four windows had not
+   * budged; it was one slow sample inside a two-sample mean.
+   *
+   * A regression now has to clear three bars: the best sample is slower by the
+   * ratio AND by the floor, and the increase is larger than the run's own
+   * measured spread. The third is what separates a real change from a busy
+   * minute.
+   */
   say(
-    "  " + "tab".padEnd(20) + "window".padEnd(8) +
-    "before".padStart(9) + "after".padStart(9) + "change".padStart(11),
+    "  " + "tab".padEnd(19) + "window".padEnd(7) +
+    "best was".padStart(10) + "best now".padStart(10) + "change".padStart(10) +
+    "spread".padStart(9),
   );
   const regressions = [];
   for (const row of after.rows) {
     const was = before.rows.find((r) => r.tab === row.tab && r.window === row.window && r.name === row.name);
-    if (!was) continue;
-    const delta = row.medianMs - was.medianMs;
-    const ratio = was.medianMs > 0 ? row.medianMs / was.medianMs : 1;
-    const flagged = delta > REGRESSION_FLOOR_MS && ratio > REGRESSION_RATIO;
-    if (flagged) regressions.push({ ...row, wasMs: was.medianMs, ratio });
+    if (!was || row.error || was.error) continue;
+    // Fall back to the median for a run recorded before minMs existed.
+    const wasMin = was.minMs ?? was.medianMs;
+    const nowMin = row.minMs ?? row.medianMs;
+    const delta = nowMin - wasMin;
+    const ratio = wasMin > 0 ? nowMin / wasMin : 1;
+    const noise = Math.max(row.spreadMs ?? 0, was.spreadMs ?? 0);
+    const flagged = delta > REGRESSION_FLOOR_MS && ratio > REGRESSION_RATIO && delta > noise;
+    if (flagged) regressions.push({ ...row, wasMs: wasMin, nowMs: nowMin, ratio, noise });
     say(
-      "  " + row.tab.padEnd(20) + row.window.padEnd(8) +
-      `${was.medianMs}ms`.padStart(9) + `${row.medianMs}ms`.padStart(9) +
-      `${delta >= 0 ? "+" : ""}${delta}ms`.padStart(11) + (flagged ? "  REGRESSION" : ""),
+      "  " + row.tab.padEnd(19) + row.window.padEnd(7) +
+      `${wasMin}ms`.padStart(10) + `${nowMin}ms`.padStart(10) +
+      `${delta >= 0 ? "+" : ""}${delta}ms`.padStart(10) +
+      `±${noise}ms`.padStart(9) + (flagged ? "  REGRESSION" : ""),
     );
   }
+  /*
+   * The figures, compared directly.
+   *
+   * This is the check that "official sales have not changed" deserves, rather
+   * than inferring it from two payloads being the same size. It reads the
+   * totals each run summed from the daily route, per window.
+   */
+  say("\n  Figures, per window (All Time is the one that must not move):");
+  let moved = 0;
+  for (const window of ["7d", "30d", "90d", "365d", "all"]) {
+    const a = after.rows.find((r) => r.window === window && r.totals);
+    const b = before.rows.find((r) => r.window === window && r.totals);
+    if (!a || !b) continue;
+    const same = a.totals.orders === b.totals.orders
+      && Math.abs(a.totals.revenue - b.totals.revenue) < 0.01;
+    if (!same) moved += 1;
+    say(
+      `    ${window.padEnd(6)}` +
+      `${b.totals.orders} orders / ₹${b.totals.revenue.toLocaleString("en-IN")}` +
+      `  ->  ${a.totals.orders} orders / ₹${a.totals.revenue.toLocaleString("en-IN")}` +
+      (same ? "   unchanged" : "   CHANGED"),
+    );
+  }
+  if (moved) {
+    say(
+      `    ${moved} window(s) changed. On a live store the recent windows move as orders ` +
+      `arrive — what must not move is a window that ends before both runs.`,
+    );
+  }
+
   say("");
   if (regressions.length) {
     complain(`${regressions.length} request(s) got more than ${Math.round((REGRESSION_RATIO - 1) * 100)}% slower:`);
     for (const r of regressions) {
-      complain(`  ${r.tab} ${r.window} ${r.name}: ${r.wasMs}ms -> ${r.medianMs}ms (${r.ratio.toFixed(2)}x)`);
+      complain(
+        `  ${r.tab} ${r.window} ${r.name}: ${r.wasMs}ms -> ${r.nowMs}ms (${r.ratio.toFixed(2)}x), ` +
+        `beyond the ±${r.noise}ms this run measured`,
+      );
     }
     process.exit(1);
   }
@@ -255,6 +322,22 @@ async function timed(path) {
     storedRange: body?.storedRange ?? null,
     availableRange: body?.availableRange ?? null,
     dayCount: Array.isArray(body?.daily) ? body.daily.length : null,
+    /*
+     * The figures, not just the timings.
+     *
+     * The first baseline recorded how long each request took and how large the
+     * payload was, and nothing about the numbers inside it — so "revenue is
+     * unchanged" could only be inferred from the payload being the same size.
+     * Summing them here makes every run a financial baseline too, which is
+     * what the pilot comparison actually needs.
+     */
+    totals: Array.isArray(body?.daily) ? body.daily.reduce((acc, day) => ({
+      orders: acc.orders + (Number(day.orders) || 0),
+      revenue: Math.round((acc.revenue + (Number(day.revenue) || 0)) * 100) / 100,
+      sessions: acc.sessions + (Number(day.sessions) || 0),
+      cancelled: acc.cancelled + (Number(day.cancelled) || 0),
+      spend: Math.round((acc.spend + (Number(day.spend) || 0)) * 100) / 100,
+    }), { orders: 0, revenue: 0, sessions: 0, cancelled: 0, spend: 0 }) : null,
   };
 }
 
@@ -263,6 +346,18 @@ const median = (values) => {
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
 };
+
+/**
+ * The comparison statistic is the MINIMUM, and that is a deliberate choice.
+ *
+ * A median still carries whatever interference happened to land in the sample
+ * — another request on the same Neon compute, a noisy neighbour, a garbage
+ * collection. The minimum is the cleanest estimate of what the server can
+ * actually do: nothing makes a request artificially FAST, so a minimum that
+ * moves has moved for a reason. Median and max are recorded alongside it, so
+ * the spread is visible rather than hidden behind one number.
+ */
+const fastest = (values) => Math.min(...values);
 
 async function main() {
   say(`\nMeasuring ${origin.host} — label "${label}", ${REPEATS} repeat(s) per request\n`);
@@ -298,8 +393,9 @@ async function main() {
 
   const rows = [];
   say(
-    "  " + "tab".padEnd(20) + "window".padEnd(8) + "request".padEnd(18) +
-    "cold".padStart(8) + "median".padStart(9) + "size".padStart(10),
+    "  " + "tab".padEnd(20) + "window".padEnd(7) + "request".padEnd(17) +
+    "cold".padStart(8) + "best".padStart(8) + "median".padStart(8) +
+    "spread".padStart(8) + "size".padStart(9),
   );
   for (const screen of SCREENS) {
     for (const window of windows) {
@@ -310,6 +406,7 @@ async function main() {
         let failure = null;
         let bytes = 0;
         let timings = null;
+        let totals = null;
         for (let attempt = 0; attempt < REPEATS; attempt += 1) {
           const result = await timed(path);
           if (!result.ok) { failure = result.error; break; }
@@ -317,17 +414,27 @@ async function main() {
           samples.push(result.ms);
           bytes = result.bytes;
           timings = result.timings ?? timings;
+          totals = result.totals ?? totals;
         }
-        const medianMs = samples.length ? median(samples.slice(cold !== null && samples.length > 1 ? 1 : 0)) : 0;
+        // The cold sample is excluded from the warm statistics and reported
+        // on its own, because a serverless cold start is a different question
+        // from how fast the query is.
+        const warm = samples.slice(samples.length > 1 ? 1 : 0);
+        const medianMs = warm.length ? median(warm) : 0;
+        const minMs = warm.length ? fastest(warm) : 0;
+        const maxMs = warm.length ? Math.max(...warm) : 0;
         rows.push({
           tab: screen.tab, window: window.id, name, days: window.days,
-          coldMs: cold ?? 0, medianMs, bytes, timings, error: failure,
+          coldMs: cold ?? 0, minMs, medianMs, maxMs, samples: warm,
+          spreadMs: maxMs - minMs, bytes, timings, totals, error: failure,
         });
         say(
-          "  " + screen.tab.padEnd(20) + window.id.padEnd(8) + name.padEnd(18) +
+          "  " + screen.tab.padEnd(20) + window.id.padEnd(7) + name.padEnd(17) +
           (failure ? "—".padStart(8) : `${cold}ms`.padStart(8)) +
-          (failure ? "—".padStart(9) : `${medianMs}ms`.padStart(9)) +
-          (failure ? ` ${failure}` : `${(bytes / 1024).toFixed(0)}KB`.padStart(10)),
+          (failure ? "—".padStart(8) : `${minMs}ms`.padStart(8)) +
+          (failure ? "—".padStart(8) : `${medianMs}ms`.padStart(8)) +
+          (failure ? "—".padStart(8) : `±${maxMs - minMs}ms`.padStart(8)) +
+          (failure ? ` ${failure}` : `${(bytes / 1024).toFixed(0)}KB`.padStart(9)),
         );
         if (screen.onceOnly) break;
       }
@@ -337,16 +444,24 @@ async function main() {
 
   // The headline: the slowest window of each tab, against the target.
   const TARGET_MS = 4_000;
-  const worst = rows.filter((r) => !r.error).sort((a, b) => b.medianMs - a.medianMs).slice(0, 5);
+  const worst = rows.filter((r) => !r.error).sort((a, b) => b.minMs - a.minMs).slice(0, 5);
   say("\n  Slowest five:");
   for (const row of worst) {
-    say(`    ${row.tab} ${row.window} ${row.name}: ${row.medianMs}ms` +
-      (row.medianMs > TARGET_MS ? `  OVER the ${TARGET_MS / 1000}s target` : ""));
+    say(`    ${row.tab} ${row.window} ${row.name}: ${row.minMs}ms best, ${row.medianMs}ms median` +
+      (row.minMs > TARGET_MS ? `  OVER the ${TARGET_MS / 1000}s target` : ""));
   }
-  const over = rows.filter((r) => !r.error && r.medianMs > TARGET_MS);
+  const over = rows.filter((r) => !r.error && r.minMs > TARGET_MS);
   say(over.length
     ? `\n  ${over.length} request(s) over the ${TARGET_MS / 1000}s target.`
     : `\n  Every request inside the ${TARGET_MS / 1000}s target.`);
+
+  const allTime = rows.find((r) => r.window === "all" && r.totals);
+  if (allTime?.totals) {
+    const t = allTime.totals;
+    say(`\n  All Time figures: ${t.orders.toLocaleString("en-IN")} orders, ` +
+      `₹${t.revenue.toLocaleString("en-IN")}, ${t.sessions.toLocaleString("en-IN")} sessions, ` +
+      `${t.cancelled.toLocaleString("en-IN")} cancelled, ₹${t.spend.toLocaleString("en-IN")} spend`);
+  }
 
   mkdirSync(OUT_DIR, { recursive: true });
   const file = join(OUT_DIR, `${label}.json`);
