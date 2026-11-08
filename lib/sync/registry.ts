@@ -1,0 +1,59 @@
+/**
+ * One place that says which connectors exist and how to run one for a window.
+ *
+ * Both the on-demand backfill and the historical rebuild dispatch by name, and
+ * when they each kept their own map the two could disagree about what a
+ * connector name means. That is the same shape of defect as the nine places
+ * that each decided what "revenue" meant: harmless until one of them is
+ * changed.
+ *
+ * Nothing here fetches. Every function listed reads an external platform
+ * through `lib/http/client.ts`, where `assertReadOnly` refuses anything that is
+ * not a permitted read, and writes only to AIRTH's own database.
+ */
+
+import { syncCommerce } from "./commerce";
+import { syncAnalytics } from "./analytics";
+import { syncAds } from "./ads";
+import { syncAirQuality } from "./air-quality";
+import { syncZoneAirResponse } from "./zone-air-response";
+
+export type ConnectorResult = {
+  rowsWritten?: number;
+  warnings?: string[];
+  skipped?: boolean;
+  officialFailed?: boolean;
+};
+
+export const CONNECTORS = {
+  commerce: syncCommerce,
+  analytics: syncAnalytics,
+  ads: syncAds,
+  "air-quality": syncAirQuality,
+  /**
+   * The start date is deliberately ignored.
+   *
+   * Every other connector fetches a window. This one measures a relationship
+   * over everything stored, so a window is meaningless to it — asking for
+   * "October" would produce an October-only measurement that then overwrote
+   * the two-year one. The end date is honoured, because it is what the stored
+   * row records as the window it covers.
+   */
+  "zone-air-response": (_start: string, end: string) => syncZoneAirResponse(end),
+} as const;
+
+export type Connector = keyof typeof CONNECTORS;
+
+export const CONNECTOR_NAMES = Object.keys(CONNECTORS) as Connector[];
+
+export function isConnector(value: string): value is Connector {
+  return Object.prototype.hasOwnProperty.call(CONNECTORS, value);
+}
+
+/**
+ * The only connector whose months can be reconciled against Shopify.
+ *
+ * GA4 sessions and ad spend have no Shopify order count to be measured
+ * against, and asking for one would spend a Shopify crawl to learn nothing.
+ */
+export const VERIFIABLE_CONNECTOR: Connector = "commerce";
