@@ -160,19 +160,38 @@ export function LineChart({ rows, series }: { rows: Day[]; series: Series[] }) {
             )),
           )}
           {/*
-            * A marker at each break, so a gap is something the reader can see
-            * rather than something they have to notice the absence of.
+            * A banded marker at each break.
+            *
+            * The dashed line alone was too easy to miss. This axis is ORDINAL
+            * — one slot per day that has data — so two runs separated by eight
+            * months sit 1.3 viewBox units apart, about twelve pixels. The
+            * break is real and the line marked it, but nothing about twelve
+            * pixels says "eight months".
+            *
+            * A band of fixed width does not fix that either: no width is
+            * proportionate on an ordinal axis. What it does is make the break
+            * impossible to overlook, and the caption and the hover readout
+            * carry the duration. Widening the band with the gap's length would
+            * be worse — it would imply the axis is a timeline when it is not.
             */}
           {runs.slice(1).map(({ from }) => (
-            <line
-              key={`gap-${from}`}
-              className="chart-gap"
-              x1={xOf(from - 0.5)}
-              x2={xOf(from - 0.5)}
-              y1={TOP - 4}
-              y2={TOP + HEIGHT}
-              vectorEffect="non-scaling-stroke"
-            />
+            <g key={`gap-${from}`}>
+              <rect
+                className="chart-gap-band"
+                x={xOf(from - 0.5) - 1.1}
+                y={TOP - 4}
+                width={2.2}
+                height={HEIGHT + 4}
+              />
+              <line
+                className="chart-gap"
+                x1={xOf(from - 0.5)}
+                x2={xOf(from - 0.5)}
+                y1={TOP - 4}
+                y2={TOP + HEIGHT}
+                vectorEffect="non-scaling-stroke"
+              />
+            </g>
           ))}
           {active !== null &&
             series.map((item) => (

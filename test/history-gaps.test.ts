@@ -104,7 +104,14 @@ test(`[${ZONE}] the chart draws one line per run, and marks each break`, () => {
   // A visible marker at every break.
   assert.match(chart, /runs\.slice\(1\)\.map\(\(\{ from \}\) => \(/, "every break must be marked");
   assert.match(chart, /className="chart-gap"/);
-  assert.match(read("styles/additions.css"), /\.chart-gap \{/, "and the marker must be styled");
+  assert.match(chart, /className="chart-gap-band"/,
+    "a dashed line alone is 1.3 viewBox units wide and too easy to miss");
+  const css = read("styles/additions.css");
+  assert.match(css, /\.chart-gap \{/, "the marker must be styled");
+  assert.match(css, /\.chart-gap-band \{/, "and so must the band");
+  // Fixed width, not scaled by the gap's length: widening it with duration
+  // would imply the axis is a timeline, and it is ordinal.
+  assert.match(chart, /width=\{2\.2\}/, "the band's width must not depend on the gap's length");
 
   // And the caption must say it in words, not only in pixels.
   assert.match(chart, /no data, not zero sales/,

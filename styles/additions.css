@@ -829,3 +829,11 @@
   stroke-dasharray: 2 2;
   opacity: 0.55;
 }
+
+/* The band behind a break. Fixed width, because no width is proportionate on
+   an ordinal axis — its job is to be impossible to overlook, while the caption
+   and the hover readout carry how long the gap actually is. */
+.chart-gap-band {
+  fill: var(--amber);
+  opacity: 0.1;
+}
