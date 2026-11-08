@@ -14,7 +14,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   APPROVED_CHANNELS,
+  CANONICAL_CHANNELS,
+  EXCLUDED_CHANNELS,
   allowedChannelNames,
+  canonicalChannel,
   channelPolicy,
   classifyOrderChannel,
   includedChannels,
@@ -109,7 +112,7 @@ test(`[${ZONE}] the counted channels are reportable, not hidden`, () => {
   // All three approved channels. Draft Orders used to be absent here and from
   // the constants, counting only because a row existed in sales_channels — so
   // a lookup failure dropped it with no symptom.
-  assert.deepEqual(includedChannels(), ["Online Store", "fastrr checkout", "Draft Orders"]);
+  assert.deepEqual(includedChannels(), ["Online Store", "Fastrr Checkout", "Draft Orders"]);
 });
 
 test(`[${ZONE}] genuine Draft Orders are counted, and the Admin tool is not`, () => {
@@ -393,5 +396,133 @@ test(`[${ZONE}] no verdict any input can produce normalises to the legacy marker
       normaliseChannel(verdict.label), "",
       `${JSON.stringify(fields)} -> ${JSON.stringify(verdict.label)}`,
     );
+  }
+});
+
+// ---------------------------------------------------------------------------
+// The label is a caption, not an authorisation
+//
+// Seven Shopify channel values stand for three approved business channels.
+// Before this, the only thing tying an enabled row to one of the three was the
+// `label` column — which is editable from the dashboard, so anybody who
+// renamed a row could admit a new channel to official revenue by typing.
+// ---------------------------------------------------------------------------
+
+test(`[${ZONE}] every Shopify identity maps to exactly one approved channel`, () => {
+  const expected: Record<string, string> = {
+    "fastrr checkout": "Fastrr Checkout",
+    "fastrr": "Fastrr Checkout",
+    "fastrr by shiprocket": "Fastrr Checkout",
+    "shiprocket checkout": "Fastrr Checkout",
+    "online store": "Online Store",
+    "shopify online store": "Online Store",
+    "draft orders": "Draft Orders",
+  };
+  for (const [value, canonical] of Object.entries(expected)) {
+    assert.equal(canonicalChannel(value), canonical, value);
+  }
+  assert.equal(CANONICAL_CHANNELS.size, Object.keys(expected).length, "and nothing else is mapped");
+
+  // Every target must be one of the three. A typo here would invent a fourth
+  // approved channel without anybody deciding to.
+  for (const canonical of CANONICAL_CHANNELS.values()) {
+    assert.ok(
+      (APPROVED_CHANNELS as readonly string[]).includes(canonical),
+      `${canonical} is not an approved channel`,
+    );
+  }
+});
+
+test(`[${ZONE}] anything unmapped is excluded, including the ones excluded on purpose`, () => {
+  for (const value of [
+    "web", "airth admin dashboard", "shiprocket smart cart", "shiprocket smart address",
+    "ordersplit pro", "shopify pos", "some new marketplace", "", "---", null, undefined,
+  ]) {
+    assert.equal(canonicalChannel(value), null, JSON.stringify(value));
+  }
+  // The deliberate exclusions carry a reason, so "decided against" survives as
+  // something other than "nobody looked".
+  for (const value of ["web", "airth admin dashboard", "shiprocket smart cart"]) {
+    assert.ok(EXCLUDED_CHANNELS.get(value), `${value} must say why it is excluded`);
+  }
+  // And the two maps must never overlap.
+  for (const value of EXCLUDED_CHANNELS.keys()) {
+    assert.ok(!CANONICAL_CHANNELS.has(value), `${value} is both mapped and excluded`);
+  }
+});
+
+test(`[${ZONE}] a renamed label cannot authorise a channel`, () => {
+  // The attack this closes: a row labelled "Online Store" whose channel value
+  // is something else entirely. The label is ignored; the mapping decides.
+  assert.equal(canonicalChannel("evil marketplace"), null);
+  const policy = channelPolicy(["online store", "evil marketplace"]);
+  assert.deepEqual(policy.canonical, ["Online Store"], "only the mapped value yields a channel");
+  assert.deepEqual(
+    policy.admittedWithoutMapping, ["evil marketplace"],
+    "and the unmapped one is reported, not quietly counted as Online Store",
+  );
+});
+
+test(`[${ZONE}] the real policy admits nothing without a mapping`, () => {
+  // The seven live values, as production holds them.
+  const policy = channelPolicy([
+    "fastrr checkout", "fastrr", "fastrr by shiprocket", "shiprocket checkout",
+    "online store", "shopify online store", "draft orders",
+  ]);
+  assert.deepEqual(policy.admittedWithoutMapping, [], "every admitted value is authorised");
+  assert.deepEqual(
+    [...policy.canonical].sort(), [...APPROVED_CHANNELS].sort(),
+    "and together they are exactly the three approved channels",
+  );
+});
+
+test(`[${ZONE}] the seed's canonical column matches the code's mapping`, async () => {
+  // Two places state the mapping — the table a person edits and the map the
+  // code reads — so they have to be compared, or a database that has taken the
+  // migration and one that has not would authorise different channels.
+  const schema = await readFile(new URL("../lib/db/schema.sql", import.meta.url), "utf8");
+  const rows = [...schema.matchAll(
+    /^\s*\('([^']+)',\s*'[^']*',\s*(true|false),\s*(NULL|'[^']*'),/gm,
+  )];
+  assert.ok(rows.length >= 11, `expected the seeded rows, found ${rows.length}`);
+
+  for (const [, channel, included, canonical] of rows) {
+    const seeded = canonical === "NULL" ? null : canonical.slice(1, -1);
+    assert.equal(
+      seeded, canonicalChannel(channel),
+      `${channel}: the seed says ${seeded}, the code says ${canonicalChannel(channel)}`,
+    );
+    // And an included row must have a canonical, or it would admit orders with
+    // no authorised home once the column becomes authoritative.
+    if (included === "true") {
+      assert.ok(seeded, `${channel} is enabled but has no canonical channel`);
+    }
+  }
+});
+
+test(`[${ZONE}] the database refuses a canonical value nobody approved`, async (t) => {
+  // The constraint, not just the convention.
+  let PGlite: typeof import("@electric-sql/pglite").PGlite;
+  try {
+    ({ PGlite } = await import("@electric-sql/pglite"));
+  } catch {
+    return t.skip("@electric-sql/pglite is not installed");
+  }
+  const schema = (await readFile(new URL("../lib/db/schema.sql", import.meta.url), "utf8"))
+    .split(/;\s*$/m).map((s) => s.trim())
+    .filter((s) => s.length > 0 && !s.split("\n").every((l) => l.trim().startsWith("--")));
+  const db = await new PGlite();
+  for (const statement of schema) await db.exec(statement);
+
+  await assert.rejects(
+    () => db.exec(`INSERT INTO sales_channels (channel, label, included, canonical)
+                   VALUES ('rogue', 'Online Store', true, 'Marketplace')`),
+    /sales_channels_canonical_approved|violates check constraint/i,
+    "a canonical outside the approved three must be refused by the database",
+  );
+  // And the three approved names are accepted.
+  for (const canonical of APPROVED_CHANNELS) {
+    await db.exec(`INSERT INTO sales_channels (channel, label, included, canonical)
+                   VALUES ('probe ${canonical}', 'x', true, '${canonical}')`);
   }
 });

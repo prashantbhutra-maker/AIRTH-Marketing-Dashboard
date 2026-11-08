@@ -259,6 +259,20 @@ CREATE TABLE IF NOT EXISTS sales_channels (
 -- Added after the table, for a database that already has the earlier version.
 ALTER TABLE sales_channels ADD COLUMN IF NOT EXISTS label text NOT NULL DEFAULT '';
 
+-- Which approved business channel a Shopify channel identity means.
+--
+-- `label` is editable from the dashboard and is a caption. Using it as proof
+-- that an alias is legitimate would let anybody admit a new channel to
+-- official revenue by renaming a row, so authorisation lives here instead,
+-- constrained to the three approved names. NULL means excluded, which is also
+-- the default for any channel nobody has decided about.
+ALTER TABLE sales_channels ADD COLUMN IF NOT EXISTS canonical text;
+
+-- Dropped and re-added so the set of approved names can change in one place.
+ALTER TABLE sales_channels DROP CONSTRAINT IF EXISTS sales_channels_canonical_approved;
+ALTER TABLE sales_channels ADD CONSTRAINT sales_channels_canonical_approved
+  CHECK (canonical IS NULL OR canonical IN ('Fastrr Checkout', 'Online Store', 'Draft Orders'));
+
 -- The three approved channels and their spellings. Mirrors DEFAULT_ALLOWED in
 -- lib/metrics/sales-channel.ts; a test fails if the two drift.
 --
@@ -267,27 +281,45 @@ ALTER TABLE sales_channels ADD COLUMN IF NOT EXISTS label text NOT NULL DEFAULT 
 -- `web` row counting as Online Store would admit internal offline sales. It
 -- was previously seeded `true`, which made these views count it; no order in
 -- 36 months of history has ever carried it, so closing it changes no figure.
-INSERT INTO sales_channels (channel, label, included, note) VALUES
-  ('online store',         'Online Store',     true,  'The storefront'),
-  ('shopify online store', 'Online Store',     true,  'Alternate spelling'),
-  ('fastrr checkout',      'fastrr checkout',  true,  'The checkout in front of the storefront'),
-  ('fastrr',               'fastrr checkout',  true,  'Alternate spelling'),
-  ('fastrr by shiprocket', 'fastrr checkout',  true,  'Alternate spelling'),
-  ('shiprocket checkout',  'fastrr checkout',  true,  'Alternate spelling'),
-  ('draft orders',         'Draft Orders',     true,  'Genuine Shopify Draft Orders'),
-  ('web',                  'Online Store',     false, 'Ambiguous: storefront AND Admin API. Not evidence.')
+INSERT INTO sales_channels (channel, label, included, canonical, note) VALUES
+  ('online store',         'Online Store',    true,  'Online Store',    'The storefront'),
+  ('shopify online store', 'Online Store',    true,  'Online Store',    'Alternate spelling'),
+  ('fastrr checkout',      'Fastrr Checkout', true,  'Fastrr Checkout', 'The checkout in front of the storefront'),
+  ('fastrr',               'Fastrr Checkout', true,  'Fastrr Checkout', 'Alternate spelling'),
+  ('fastrr by shiprocket', 'Fastrr Checkout', true,  'Fastrr Checkout', 'Alternate spelling'),
+  ('shiprocket checkout',  'Fastrr Checkout', true,  'Fastrr Checkout', 'Alternate spelling'),
+  ('draft orders',         'Draft Orders',    true,  'Draft Orders',    'Genuine Shopify Draft Orders'),
+  -- Excluded on purpose, and listed so the decision survives rather than
+  -- looking like an omission. canonical NULL is what excludes them.
+  ('web',                     'Online Store', false, NULL, 'Ambiguous: storefront AND Admin API. Not evidence.'),
+  ('airth admin dashboard',   'Admin tool',   false, NULL, 'Internal tool that writes offline sales into Shopify'),
+  ('shiprocket smart cart',   'Shiprocket',   false, NULL, 'A Shiprocket product, not the fastrr checkout'),
+  ('shiprocket smart address','Shiprocket',   false, NULL, 'A Shiprocket product, not a sales channel')
 ON CONFLICT (channel) DO NOTHING;
 
--- NOTE: ON CONFLICT DO NOTHING means the two lines above change nothing on a
+-- NOTE: ON CONFLICT DO NOTHING means the lines above change nothing on a
 -- database that already has these rows. A database seeded before this edit
 -- still has ('web', included = true) and may be missing ('draft orders'). The
 -- correcting statements are deliberately NOT run here, because changing
 -- production channel settings is a separate, approved decision:
 --
---   UPDATE sales_channels SET included = false WHERE channel = 'web';
---   INSERT INTO sales_channels (channel, label, included, note)
---   VALUES ('draft orders', 'Draft Orders', true, 'Genuine Shopify Draft Orders')
---   ON CONFLICT (channel) DO UPDATE SET included = true;
+--   UPDATE sales_channels SET included = false WHERE channel = 'web';   -- DONE 2026-11-08
+--
+-- And `canonical` is NULL on every pre-existing row, because ADD COLUMN cannot
+-- backfill. Until it is filled, eligibility still rests on `included` alone --
+-- which is why the views below are unchanged. Making `canonical` authoritative
+-- is a separate, approved migration, and it is these two statements plus the
+-- view change:
+--
+--   UPDATE sales_channels SET canonical = 'Fastrr Checkout'
+--    WHERE channel IN ('fastrr checkout','fastrr','fastrr by shiprocket','shiprocket checkout');
+--   UPDATE sales_channels SET canonical = 'Online Store'
+--    WHERE channel IN ('online store','shopify online store');
+--   UPDATE sales_channels SET canonical = 'Draft Orders' WHERE channel = 'draft orders';
+--
+-- then replacing `s.included` with `s.included AND s.canonical IS NOT NULL` in
+-- each _counted view. Running the view change BEFORE the backfill would drop
+-- every channelled month to zero, so the order matters.
 
 -- Backfills the label for rows seeded before the column existed.
 UPDATE sales_channels SET label = initcap(channel) WHERE label = '';

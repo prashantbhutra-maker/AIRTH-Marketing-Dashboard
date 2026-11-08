@@ -35,7 +35,63 @@
  * is incomplete whatever else it contains, and incomplete is reported rather
  * than silently served — see `channelPolicy`.
  */
-export const APPROVED_CHANNELS = ["Online Store", "fastrr checkout", "Draft Orders"] as const;
+export const APPROVED_CHANNELS = ["Online Store", "Fastrr Checkout", "Draft Orders"] as const;
+
+export type CanonicalChannel = (typeof APPROVED_CHANNELS)[number];
+
+/**
+ * Which Shopify channel identity means which approved business channel.
+ *
+ * THE central mapping, and deliberately not the `label` column. A label is
+ * editable from the dashboard and is for display, so using it as proof that an
+ * alias is legitimate would mean anybody who renamed a row could admit a new
+ * channel to official revenue by typing. This map is the authorisation; the
+ * label is a caption.
+ *
+ * Keys are normalised channel values exactly as Shopify reports them and as
+ * they are stored on every order row. Seven values stand for three channels,
+ * because Shopify has used several spellings over time and losing one would
+ * silently drop real sales the day it reappears.
+ *
+ * ANYTHING NOT LISTED IS EXCLUDED. That is the whole safety property: a
+ * channel nobody has decided about counts for nothing, and a new one requires
+ * a line here rather than a change on every screen.
+ */
+export const CANONICAL_CHANNELS: ReadonlyMap<string, CanonicalChannel> = new Map([
+  // ---- Fastrr Checkout, the checkout in front of the storefront
+  ["fastrr checkout", "Fastrr Checkout"],
+  ["fastrr", "Fastrr Checkout"],
+  ["fastrr by shiprocket", "Fastrr Checkout"],
+  ["shiprocket checkout", "Fastrr Checkout"],
+  // ---- Online Store, the storefront itself
+  ["online store", "Online Store"],
+  ["shopify online store", "Online Store"],
+  // ---- Draft Orders, created in the Admin and genuinely sold
+  ["draft orders", "Draft Orders"],
+]);
+
+/**
+ * Channels that are excluded on purpose, with the reason.
+ *
+ * Listed rather than merely absent, so the difference between "decided
+ * against" and "nobody has looked at it" survives in the code. Being in this
+ * map changes nothing functionally — exclusion is the default — but it stops
+ * somebody adding one of these to CANONICAL_CHANNELS without reading why it
+ * was kept out.
+ */
+export const EXCLUDED_CHANNELS: ReadonlyMap<string, string> = new Map([
+  ["web", "sourceName reports this for storefront AND Admin API orders, so it cannot identify either"],
+  ["airth admin dashboard", "the internal tool that writes offline sales into Shopify"],
+  ["shiprocket smart cart", "a Shiprocket product, not the fastrr checkout"],
+  ["shiprocket smart address", "a Shiprocket product, not a sales channel"],
+  ["ordersplit pro", "an app that splits orders; not where a sale happened"],
+  ["shopify pos", "in-person sales at the warehouse"],
+]);
+
+/** The approved channel a stored value means, or null if it means none. */
+export function canonicalChannel(channel: string | null | undefined): CanonicalChannel | null {
+  return CANONICAL_CHANNELS.get(normaliseChannel(channel)) ?? null;
+}
 
 /** Fallback when the table is unavailable, and the seed for it. */
 const DEFAULT_ALLOWED: Array<{ label: string; aliases: string[] }> = [
@@ -56,7 +112,7 @@ const DEFAULT_ALLOWED: Array<{ label: string; aliases: string[] }> = [
     aliases: ["online store", "shopify online store"],
   },
   {
-    label: "fastrr checkout",
+    label: "Fastrr Checkout",
     aliases: ["fastrr checkout", "fastrr", "fastrr by shiprocket", "shiprocket checkout"],
   },
   {
@@ -144,6 +200,17 @@ export type ChannelPolicy = {
    * and `empty` describe something actually wrong.
    */
   driftFromFallback: string[];
+  /**
+   * Channel values the policy admits that CANONICAL_CHANNELS does not map.
+   *
+   * Not advisory. A row here is admitting orders to official revenue without
+   * any authorisation for what business channel they belong to — which is the
+   * hole that using the editable `label` as proof would leave open. Expected
+   * to be empty; anything in it should be either mapped or disabled.
+   */
+  admittedWithoutMapping: string[];
+  /** The approved channels the policy actually admits, by canonical name. */
+  canonical: CanonicalChannel[];
 };
 
 /**
@@ -158,18 +225,26 @@ export type ChannelPolicy = {
  * all three, and the caller reports that instead of serving ₹0 as a result.
  */
 export function channelPolicy(fromDatabase?: string[] | null): ChannelPolicy {
-  if (fromDatabase == null) {
-    const allowed = normaliseAll([...fallbackAliases(), ...configured()]);
+  const describe = (allowed: string[], source: "database" | "fallback", unavailable: boolean) => {
+    // Every admitted value must map to an approved channel. A value that does
+    // not is admitting revenue nobody authorised a home for.
+    const admittedWithoutMapping = allowed.filter((value) => !CANONICAL_CHANNELS.has(value));
+    const canonical = [...new Set(
+      allowed.map((value) => CANONICAL_CHANNELS.get(value)).filter((c): c is CanonicalChannel => !!c),
+    )];
     return {
-      allowed, source: "fallback", unavailable: true,
-      empty: allowed.length === 0, driftFromFallback: driftFrom(allowed),
+      allowed, source, unavailable,
+      empty: allowed.length === 0,
+      driftFromFallback: driftFrom(allowed),
+      admittedWithoutMapping,
+      canonical,
     };
-  }
-  const allowed = normaliseAll([...fromDatabase, ...configured()]);
-  return {
-    allowed, source: "database", unavailable: false,
-    empty: allowed.length === 0, driftFromFallback: driftFrom(allowed),
   };
+
+  if (fromDatabase == null) {
+    return describe(normaliseAll([...fallbackAliases(), ...configured()]), "fallback", true);
+  }
+  return describe(normaliseAll([...fromDatabase, ...configured()]), "database", false);
 }
 
 /**
