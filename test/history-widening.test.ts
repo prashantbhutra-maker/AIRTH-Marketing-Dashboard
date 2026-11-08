@@ -203,49 +203,60 @@ test(`[${ZONE}] the stale-response guard still covers the widening`, () => {
 
 /** The route's clamp and its truncation bit, as app/api/metrics/daily computes them. */
 function serve(requestedDays: number, storedExtentDays: number) {
-  const ROUTE_MAX = Number(/const MAX_DAYS = (\d+)/.exec(route)![1]);
+  // The route's rule, as it now stands: the ceiling is what is stored, with
+  // ABSOLUTE_MAX_DAYS only as a bound on a hand-typed `days`.
+  const SANITY = Number(/const ABSOLUTE_MAX_DAYS = (\d+)/.exec(route)![1]);
   const MIN = 7;
-  const days = Math.min(ROUTE_MAX, Math.max(MIN, requestedDays));
+  const ceiling = Math.min(SANITY, Math.max(MIN, storedExtentDays));
+  const days = Math.min(ceiling, Math.max(MIN, requestedDays));
   const servedDays = Math.min(days, storedExtentDays);
   return {
     days,
     servedDays,
-    // storedRange.from < availableRange.from, expressed in day counts
-    historyTruncated: days >= ROUTE_MAX && storedExtentDays > servedDays,
-    routeMax: ROUTE_MAX,
+    ceiling,
+    // storedDays > ceiling, which can only happen past the sanity bound
+    historyTruncated: storedExtentDays > ceiling && storedExtentDays > servedDays,
+    sanity: SANITY,
   };
 }
 
-test(`[${ZONE}] the two day limits are not the same limit`, () => {
+test(`[${ZONE}] neither sanity bound is the thing that binds`, () => {
+  // This used to assert the route served less than the client asked for: the
+  // route capped at three years while the client asked for ten, so the route
+  // was the binding limit. That is no longer the design — the binding limit is
+  // the stored extent, and the two constants exist only to stop an absurd
+  // hand-typed `days`. They must therefore agree, or All Time would be cut by
+  // whichever is smaller.
   const clientMax = Number(/const MAX_DAYS = (\d+)/.exec(hook)![1]);
-  const routeMax = Number(/const MAX_DAYS = (\d+)/.exec(route)![1]);
-  // The client asks for up to ten years and the route serves at most three, so
-  // the route's is the one that actually binds. Worth pinning: a reader of the
-  // client alone would conclude All Time reaches ten years back.
-  assert.ok(routeMax < clientMax, `the route's ceiling (${routeMax}) is the binding one`);
+  const sanity = Number(/const ABSOLUTE_MAX_DAYS = (\d+)/.exec(route)![1]);
+  assert.equal(clientMax, sanity, "the two sanity bounds must match");
+
+  // And neither may bind at a realistic extent.
+  const atRebuiltHistory = serve(10_000, 1_110);
+  assert.equal(atRebuiltHistory.servedDays, 1_110, "the full rebuilt history is served");
+  assert.equal(atRebuiltHistory.historyTruncated, false);
 });
 
-test(`[${ZONE}] today's history is well inside the ceiling`, () => {
-  // 815 days stored against a 1,095-day ceiling: nothing is cut today, which
-  // is why this is a guard rather than a fix for a present fault.
-  const now = serve(815 + MARGIN, 815);
-  assert.equal(now.historyTruncated, false, "no truncation at the current extent");
-  assert.equal(now.servedDays, 815, "and the whole history is served");
+test(`[${ZONE}] the stored extent is served in full, at any size`, () => {
+  // The old ceiling was 1,095 and stored history was 815, so nothing was cut
+  // and the fault was latent. The rebuild takes history back to 2023-11-01,
+  // which is already past 1,100 — the extent the old clamp would have cut.
+  for (const extent of [829, 1_104, 1_500, 3_000]) {
+    const served = serve(extent + MARGIN, extent);
+    assert.equal(served.servedDays, extent, `${extent} days must be served whole`);
+    assert.equal(served.historyTruncated, false, `${extent} days must not report truncation`);
+  }
 });
 
-test(`[${ZONE}] past the ceiling, the truncation is reported rather than implied`, () => {
-  // Roughly 280 days from now at the current rate of accumulation.
-  const later = serve(1_200 + MARGIN, 1_200);
-  assert.equal(later.days, later.routeMax, "the request is clamped");
-  assert.equal(later.servedDays, later.routeMax, "and only three years are served");
-  assert.equal(later.historyTruncated, true, "which must be reported, not inferred");
+test(`[${ZONE}] past the sanity bound, truncation is still reported rather than implied`, () => {
+  // Ten years of history. Decades away, but the flag must still be honest
+  // rather than removed, and the widening must still settle.
+  const absurd = serve(20_000, 4_000);
+  assert.equal(absurd.servedDays, absurd.sanity, "only the sanity bound is served");
+  assert.equal(absurd.historyTruncated, true, "and that is reported, not inferred");
 
-  // Far future: still reported, still no loop — the widening settles because
-  // it is driven by the stored extent, which does not move.
-  const muchLater = serve(4_000, 4_000);
-  assert.equal(muchLater.historyTruncated, true);
   const settles = widenUntilSettled("stored-extent", 4_000);
-  assert.ok(settles.settled, "a clamped extent must still settle");
+  assert.ok(settles.settled, "a bounded extent must still settle");
   assert.ok(settles.requests <= 2, `got ${settles.requests} requests`);
 });
 
@@ -265,8 +276,8 @@ test(`[${ZONE}] a clamped window stops claiming the figures will fill in`, () =>
   assert.match(client, /CSV exports cover the full range/, "and where the full data is still available");
 
   assert.match(route, /historyTruncated: Boolean\(/, "the route decides it, not the client");
-  assert.match(route, /days >= MAX_DAYS/, "from its own ceiling");
-  assert.match(route, /storedRange\.from < daily\.value\[0\]\.date/, "against the stored extent");
+  assert.match(route, /storedDays > ceiling/, "from the extent against the derived ceiling");
+  assert.match(route, /storedRange\.from < daily\.value\[0\]\.date/, "and the rows actually served");
 });
 
 test(`[${ZONE}] the extent query does not take a day count and reads the same view`, () => {
@@ -281,4 +292,87 @@ test(`[${ZONE}] the extent query does not take a day count and reads the same vi
   assert.match(fn, /FROM daily_rollup/, "the extent comes from the same view the series does");
   assert.ok(!/commerce_daily|sessions_daily|platform_daily/.test(fn), "not from its base tables");
   assert.match(route, /timed\("extent"/, "and its cost is measured");
+});
+
+// ---------------------------------------------------------------------------
+// All Time must cover all of time
+//
+// The ceiling was a flat 1,095 days, chosen when stored history was 815. It is
+// 829 now, and the rebuild takes history back to November 2023 — already past
+// 1,100. The clamp would then have bitten silently: the screen asks for the
+// full extent, is handed three years, and shows "loading more history" forever
+// for history that is never coming.
+// ---------------------------------------------------------------------------
+
+test(`[${ZONE}] the route has no fixed day ceiling`, () => {
+  const route = readFileSync(new URL("../app/api/metrics/daily/route.ts", import.meta.url), "utf8");
+  const code = route
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .split("\n").filter((l) => !/^\s*(\/\/|\*)/.test(l)).join("\n");
+
+  assert.ok(!/const MAX_DAYS\s*=\s*1095/.test(code), "the 1,095-day limit must be gone");
+  assert.ok(
+    !/Math\.min\(\s*1095/.test(code) && !/\b1095\b/.test(code),
+    "and no literal 1095 may remain in the clamp",
+  );
+});
+
+test(`[${ZONE}] the ceiling comes from what is stored, not from a constant`, () => {
+  const route = readFileSync(new URL("../app/api/metrics/daily/route.ts", import.meta.url), "utf8");
+  // The extent must be read BEFORE the clamp, or the clamp cannot depend on it.
+  const extentAt = route.indexOf("getDailyExtent()");
+  const ceilingAt = route.indexOf("const ceiling =");
+  const daysAt = route.indexOf("const days =");
+  assert.ok(extentAt > 0 && ceilingAt > 0 && daysAt > 0, "all three must be present");
+  assert.ok(extentAt < ceilingAt, "the stored extent must be read before the ceiling is derived");
+  assert.ok(ceilingAt < daysAt, "and the ceiling must be derived before days is clamped");
+
+  assert.match(route, /Math\.min\(ABSOLUTE_MAX_DAYS, Math\.max\(MIN_DAYS, storedDays/,
+    "the ceiling must be the stored extent, bounded only for sanity");
+});
+
+test(`[${ZONE}] the sanity bound is far beyond any real history`, () => {
+  const route = readFileSync(new URL("../app/api/metrics/daily/route.ts", import.meta.url), "utf8");
+  const bound = Number(/const ABSOLUTE_MAX_DAYS = (\d+)/.exec(route)?.[1]);
+  assert.ok(Number.isFinite(bound), "it must be readable");
+  // Shopify's history begins 2023-11-01. The bound must not bind for years.
+  const sinceHistoryBegan = Math.round(
+    (Date.now() - Date.parse("2023-11-01T00:00:00Z")) / 86_400_000,
+  );
+  assert.ok(
+    bound > sinceHistoryBegan * 3,
+    `${bound} days is only ${(bound / sinceHistoryBegan).toFixed(1)}x the ${sinceHistoryBegan} ` +
+    `days of history that already exist; it will bind too soon`,
+  );
+
+  // And the client must not clamp below the server, or All Time would be cut
+  // on the way out instead of on the way back.
+  const hook = readFileSync(new URL("../lib/dashboard/use-dashboard-data.ts", import.meta.url), "utf8");
+  const clientMax = Number(/const MAX_DAYS = (\d+)/.exec(hook)?.[1]);
+  assert.ok(clientMax >= bound, `client clamps at ${clientMax}, server at ${bound}`);
+});
+
+test(`[${ZONE}] truncation is only possible when the sanity bound binds`, () => {
+  const route = readFileSync(new URL("../app/api/metrics/daily/route.ts", import.meta.url), "utf8");
+  const flag = route.slice(route.indexOf("historyTruncated: Boolean("));
+  // It must compare the stored extent against the derived ceiling, not against
+  // a constant — otherwise it reports a clamp that no longer exists.
+  assert.match(flag, /storedDays\s*&&\s*storedDays > ceiling/,
+    "truncation must mean the stored history exceeds the ceiling");
+  assert.ok(!/days >= MAX_DAYS/.test(flag), "the old condition must be gone");
+});
+
+test(`[${ZONE}] widening still asks once, not once per day of history`, () => {
+  // The performance fix this must not undo. The hook asks for the stored
+  // range's start in one go; it must never derive the next request from the
+  // last response's earliest row, which is what produced 55 requests.
+  const hook = readFileSync(new URL("../lib/dashboard/use-dashboard-data.ts", import.meta.url), "utf8");
+  const widen = hook.slice(hook.indexOf("ensureHistoryFrom"), hook.indexOf("ensureHistoryFrom") + 900);
+  assert.ok(!/Math\.min\(/.test(widen), "nothing in the widening path may narrow the window");
+
+  const client = readFileSync(new URL("../app/dashboard-client.tsx", import.meta.url), "utf8");
+  assert.match(
+    client, /payload\.storedRange\?\.from/,
+    "All Time must ask for the stored range's own start, in one request",
+  );
 });
