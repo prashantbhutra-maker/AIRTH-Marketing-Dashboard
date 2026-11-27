@@ -86,17 +86,28 @@ const check = (ok, what, detail = "") => {
   else { failures += 1; complain(`  FAIL  ${what}${detail ? `\n          ${detail}` : ""}`); }
 };
 
-/** One GET. The only request this file can make. */
-async function get(path) {
+/**
+ * One request. GET everywhere, plus exactly one POST whose action is a read.
+ *
+ * The restore-point listing is `POST {action:"snapshots"}` and runs a SELECT;
+ * nothing else is ever POSTed from here, and a test asserts that.
+ */
+async function call(method, path, body) {
   const response = await fetch(new URL(path, origin), {
-    method: "GET",
-    headers: { Cookie: `airth_dashboard_session=${cookie}`, "Cache-Control": "no-cache" },
+    method,
+    headers: {
+      Cookie: `airth_dashboard_session=${cookie}`,
+      "Cache-Control": "no-cache",
+      ...(body ? { "Content-Type": "application/json" } : {}),
+    },
+    ...(body ? { body: JSON.stringify(body) } : {}),
   });
   const text = await response.text();
-  let body = null;
-  try { body = JSON.parse(text); } catch { /* reported as a non-JSON reply */ }
-  return { status: response.status, ok: response.ok, body, bytes: Buffer.byteLength(text) };
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch { /* reported as a non-JSON reply */ }
+  return { status: response.status, ok: response.ok, body: parsed, bytes: Buffer.byteLength(text) };
 }
+const get = (path) => call("GET", path);
 
 const rupees = (n) => `₹${Number(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const int = (n) => Number(n).toLocaleString("en-IN");
@@ -128,17 +139,70 @@ async function main() {
   // body is therefore proof the tables exist — a missing table would have
   // thrown and produced a 502.
   check(rebuild.ok, "rebuild_jobs and rebuild_months exist (the route queries both)");
-  check(progress.job === null || progress.job === undefined,
-    "no rebuild job exists at all",
-    `found: ${JSON.stringify(progress.job)}`);
+  /*
+   * A finished job is not a conflict.
+   *
+   * This asserted that NO job existed, which was true before the November
+   * pilot and false ever after: the route returns the latest job whatever its
+   * status, and November's sits there as `done`. The server's own test for
+   * "something is in the way" is status in queued / running / paused, and
+   * that is the test here too. The finished job is reported, not failed.
+   */
+  const job = progress.job ?? null;
+  const live = job && ["queued", "running", "paused"].includes(String(job.status));
+  if (job) {
+    say(`  latest job   ${job.id}  ${job.fromMonth}..${job.toMonth}  status=${job.status}  verify=${job.verify}`);
+  } else say("  no rebuild job has ever been created");
+  check(!live, "no rebuild is queued, running or paused",
+    job ? `job ${job.id} is ${job.status}` : "");
   const counts = progress.counts ?? {};
-  const queued = (counts.pending ?? 0) + (counts.running ?? 0);
-  check(queued === 0 && (progress.total ?? 0) === 0,
-    "no month is queued or running",
-    `total ${progress.total}, counts ${JSON.stringify(counts)}`);
+  const active = (counts.pending ?? 0) + (counts.running ?? 0);
+  check(active === 0, "no month is pending or running",
+    `counts ${JSON.stringify(counts)}`);
+  if (job) {
+    say(`  months       ${JSON.stringify(counts)}`);
+  }
 
-  const snapshots = await get("/api/admin/rebuild?_probe=snapshots");
-  check(snapshots.ok, `the Maintenance endpoint answers consistently (${snapshots.status})`);
+  /*
+   * Whether b1bef00 is actually serving.
+   *
+   * A server-side SELECT has no unauthenticated signal, so this is the only
+   * honest way to know: a settled month either carries the two timestamps in
+   * the format the overlap arithmetic needs, or the deploy is not live.
+   */
+  const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+  const settledMonth = (progress.months ?? []).find((m) => m.status !== "pending" && m.status !== "running");
+  if (settledMonth) {
+    const has = "startedAt" in settledMonth;
+    const ok = has && ISO_UTC.test(String(settledMonth.startedAt)) && ISO_UTC.test(String(settledMonth.finishedAt));
+    check(ok, `b1bef00 is serving — ${settledMonth.month} carries ISO-UTC start/finish timestamps`,
+      !has ? "the payload has no startedAt field: production is on a build before b1bef00"
+           : `got startedAt=${settledMonth.startedAt} finishedAt=${settledMonth.finishedAt}`);
+    if (ok) {
+      const ms = Date.parse(settledMonth.finishedAt) - Date.parse(settledMonth.startedAt);
+      say(`  ${settledMonth.month} ran ${settledMonth.startedAt} .. ${settledMonth.finishedAt}  (${ms}ms)`);
+    }
+  } else {
+    say("  no settled month on record, so the b1bef00 timestamps cannot be checked here");
+  }
+
+  /*
+   * Restore points. The listing is a POST, and it is the ONLY POST this script
+   * makes: the route's "snapshots" action runs a SELECT and nothing else. A
+   * test pins that this is the one body ever sent.
+   */
+  const points = await call("POST", "/api/admin/rebuild", { action: "snapshots" });
+  const list = Array.isArray(points.body?.snapshots) ? points.body.snapshots : [];
+  check(points.ok && points.body?.ok === true, `restore points can be listed (${points.status})`);
+  for (const sp of list.slice(0, 6)) {
+    say(`  restore pt   ${sp.id}  ${sp.fromMonth}..${sp.toMonth}  ${sp.totalRows} row(s)` +
+      `  taken ${String(sp.takenAt ?? "").slice(0, 19)}${sp.restoredAt ? "  RESTORED " + String(sp.restoredAt).slice(0, 19) : ""}`);
+  }
+  const november = list.find((sp) => sp.fromMonth === "2023-11" && sp.toMonth === "2023-11");
+  check(Boolean(november), "the November 2023 restore point is still on record",
+    `restore points found: ${list.map((sp) => sp.id).join(", ") || "none"}`);
+  if (november) check(!november.restoredAt, "and it has not been restored (November is still rebuilt)");
+
 
   // ---------------------------------------------------------------- 1
   say("\n1. Connector health and freshness");

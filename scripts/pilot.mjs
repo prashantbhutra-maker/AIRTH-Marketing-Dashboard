@@ -197,7 +197,16 @@ async function main() {
   }
 
   const idle = await get("/api/admin/rebuild");
-  if (idle.body?.job) stop(`a rebuild job already exists: ${JSON.stringify(idle.body.job)}`);
+  /*
+   * A finished job is not a conflict. This stopped on ANY job, which would have
+   * refused the eight-month batch because November's job sits there as `done`.
+   * The server's own test is status in queued / running / paused, so that is
+   * the test here.
+   */
+  const existing = idle.body?.job ?? null;
+  const conflicting = existing && ["queued", "running", "paused"].includes(String(existing.status));
+  if (conflicting) stop(`a rebuild is already ${existing.status}: ${existing.id} (${existing.fromMonth}..${existing.toMonth})`);
+  else if (existing) say(`  latest job ${existing.id} is ${existing.status} (${existing.fromMonth}..${existing.toMonth}) — not a conflict`);
   else say("  no rebuild job exists");
 
   /*

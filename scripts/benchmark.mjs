@@ -478,10 +478,26 @@ async function main() {
     complain("The daily route reported no stored extent, so All Time cannot be measured honestly.");
     process.exit(1);
   }
-  // Days served, not days requested: the route bounds the window by what is
-  // actually stored, and that bound is the All Time a reader gets.
-  const allDays = Number(probe.dayCount) || 0;
-  say(`  Stored history: ${stored.from} to ${stored.to} (${allDays} days served)\n`);
+  /*
+   * All Time is the CALENDAR span of the stored extent, not the row count.
+   *
+   * This was `probe.dayCount` — the number of rows the probe got back — and it
+   * was wrong the moment history had a gap in it. After the November 2023
+   * pilot the store held 830 contiguous days plus 22 November days, 852 rows
+   * across a 1,096-day span. The benchmark asked the server for 852 CALENDAR
+   * days, which starts in July 2024, and so measured "All Time" without
+   * November in it and reported 14,999 orders where the dashboard shows the
+   * 125 it had just recovered. The pilot's after-run All Time comparison is
+   * therefore not an All Time comparison, and is treated as such.
+   *
+   * Rows with data and calendar days are only the same number while history
+   * is contiguous, and a rebuild that lands months out of order is exactly
+   * when they diverge.
+   */
+  const allDays = Math.round((Date.parse(`${stored.to}T00:00:00Z`) - Date.parse(`${stored.from}T00:00:00Z`)) / 86_400_000) + 1;
+  const served = Number(probe.dayCount) || 0;
+  say(`  Stored history: ${stored.from} to ${stored.to} (${allDays} calendar days, ${served} with data` +
+    (served < allDays ? ` — ${allDays - served} day(s) absent, so history has a gap` : "") + `)\n`);
 
   const windows = WINDOWS.map((w) => {
     const days = w.days ?? allDays;

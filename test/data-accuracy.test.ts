@@ -804,12 +804,31 @@ test(`[${ZONE}] the two verification scripts read and never write`, () => {
     .replace(/\/\*[\s\S]*?\*\//g, " ")
     .split("\n").filter((l) => !l.trim().startsWith("*") && !l.trim().startsWith("//")).join("\n");
 
-  // The dashboard verifier: GET only, no other verb anywhere.
+  /*
+   * The dashboard verifier: GET everywhere, plus exactly one POST whose action
+   * is a read.
+   *
+   * The restore-point listing is `POST {action:"snapshots"}`, and the route's
+   * handler for that action runs listSnapshots() — a SELECT — and nothing else.
+   * So the guarantee is kept at its real level: every request body this file
+   * can send is enumerated, and the only one is that listing. A second POST
+   * body, or any PUT/PATCH/DELETE, fails here.
+   */
   const v = bare(verify);
-  assert.deepEqual([...new Set([...v.matchAll(/method:\s*"([A-Z]+)"/g)].map((m) => m[1]))], ["GET"]);
-  for (const verb of ["POST", "PUT", "PATCH", "DELETE"]) {
+  const verbs = [...new Set([...v.matchAll(/call\("([A-Z]+)"/g)].map((m) => m[1]))].sort();
+  assert.deepEqual(verbs, ["GET", "POST"], "only GET and one read-only POST may be issued");
+  const postBodies = [...v.matchAll(/call\("POST",\s*"[^"]+",\s*(\{[^}]*\})\)/g)].map((m) => m[1].replace(/\s/g, ""));
+  assert.deepEqual(postBodies, ['{action:"snapshots"}'],
+    "the only POST body may be the restore-point listing, which runs a SELECT");
+  for (const verb of ["PUT", "PATCH", "DELETE"]) {
     assert.ok(!new RegExp(`"${verb}"`).test(v), `${verb} must not appear`);
   }
+  // And the server side of that one action must still be a read.
+  const route = readFileSync(new URL("../app/api/admin/rebuild/route.ts", import.meta.url), "utf8");
+  const snapshotsHandler = route.slice(route.indexOf('if (action === "snapshots")'), route.indexOf('if (action === "restore")'));
+  assert.match(snapshotsHandler, /listSnapshots\(\)/, "the snapshots action lists");
+  assert.ok(!/takeSnapshot|restoreSnapshot|startRebuild|setJobStatus|retryFailedMonths/.test(snapshotsHandler),
+    "and must call nothing that writes");
   assert.ok(!/writeFileSync|mkdirSync|appendFileSync/.test(v),
     "it must write nothing to disk — the output is for reading, not keeping");
   assert.match(v, /airth_dashboard_session=\\S\+\/gi, "airth_dashboard_session=\[redacted\]"/,
