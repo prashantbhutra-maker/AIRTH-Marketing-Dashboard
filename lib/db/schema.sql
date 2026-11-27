@@ -297,6 +297,28 @@ INSERT INTO sales_channels (channel, label, included, canonical, note) VALUES
   ('shiprocket smart address','Shiprocket',   false, NULL, 'A Shiprocket product, not a sales channel')
 ON CONFLICT (channel) DO NOTHING;
 
+-- The one approved change to a row that may already exist, applied once.
+--
+-- Shopify has reported the Fastrr checkout as 'airth fastrr checkout' since
+-- about 14 Nov 2026, and the business owner confirmed on 27 Nov 2026 that it is
+-- the same approved channel. The row may already be there, disabled: the
+-- dashboard creates one the first time its switch is touched, and a seed that
+-- does nothing on conflict would leave it disabled and every order under it
+-- uncounted. So this enables it — but only while `canonical` is NULL, which is
+-- what "the approved mapping has not been applied to this row" looks like.
+-- Once applied, a later decision made in the dashboard (its switch never
+-- writes `canonical`) is left alone by every deploy after it. The
+-- migration-safety test holds both halves of that.
+INSERT INTO sales_channels (channel, label, included, canonical, note) VALUES
+  ('airth fastrr checkout', 'Fastrr Checkout', true, 'Fastrr Checkout', 'Shopify renamed the Fastrr checkout to this around 14 Nov 2026; approved 27 Nov 2026')
+ON CONFLICT (channel) DO UPDATE
+  SET included   = true,
+      canonical  = EXCLUDED.canonical,
+      label      = EXCLUDED.label,
+      note       = EXCLUDED.note,
+      updated_at = now()
+  WHERE sales_channels.canonical IS NULL;
+
 -- NOTE: ON CONFLICT DO NOTHING means the lines above change nothing on a
 -- database that already has these rows. A database seeded before this edit
 -- still has ('web', included = true) and may be missing ('draft orders'). The
@@ -312,7 +334,7 @@ ON CONFLICT (channel) DO NOTHING;
 -- view change:
 --
 --   UPDATE sales_channels SET canonical = 'Fastrr Checkout'
---    WHERE channel IN ('fastrr checkout','fastrr','fastrr by shiprocket','shiprocket checkout');
+--    WHERE channel IN ('fastrr checkout','fastrr','fastrr by shiprocket','shiprocket checkout','airth fastrr checkout');
 --   UPDATE sales_channels SET canonical = 'Online Store'
 --    WHERE channel IN ('online store','shopify online store');
 --   UPDATE sales_channels SET canonical = 'Draft Orders' WHERE channel = 'draft orders';

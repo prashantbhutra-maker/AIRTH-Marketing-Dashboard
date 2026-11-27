@@ -415,6 +415,7 @@ test(`[${ZONE}] every Shopify identity maps to exactly one approved channel`, ()
     "fastrr": "Fastrr Checkout",
     "fastrr by shiprocket": "Fastrr Checkout",
     "shiprocket checkout": "Fastrr Checkout",
+    "airth fastrr checkout": "Fastrr Checkout",
     "online store": "Online Store",
     "shopify online store": "Online Store",
     "draft orders": "Draft Orders",
@@ -467,7 +468,7 @@ test(`[${ZONE}] a renamed label cannot authorise a channel`, () => {
 test(`[${ZONE}] the real policy admits nothing without a mapping`, () => {
   // The seven live values, as production holds them.
   const policy = channelPolicy([
-    "fastrr checkout", "fastrr", "fastrr by shiprocket", "shiprocket checkout",
+    "fastrr checkout", "fastrr", "fastrr by shiprocket", "shiprocket checkout", "airth fastrr checkout",
     "online store", "shopify online store", "draft orders",
   ]);
   assert.deepEqual(policy.admittedWithoutMapping, [], "every admitted value is authorised");
@@ -562,4 +563,104 @@ test(`[${ZONE}] the policy's signals are reported, not computed and discarded`, 
   const warned = classify.slice(0, classify.indexOf("const offlineOrders"));
   assert.equal((warned.match(/warnings\.push\(/g) ?? []).length, 3,
     "all three signals must be pushed as warnings");
+});
+
+// ---------------------------------------------------------------------------
+// The Fastrr rename of November 2026.
+//
+// Around 14 November 2026 Shopify began returning the Fastrr checkout as
+// "AIRTH Fastrr Checkout" — on new orders and, retroactively, on old ones. The
+// value was not in the map, so every order through the storefront's checkout
+// was stored and not counted: the dashboard showed 2 orders for a week in
+// which Shopify held about 213. The business owner confirmed on 27 November
+// 2026 that it is the same channel. These tests pin the alias and, just as
+// much, pin that nothing else moved with it.
+// ---------------------------------------------------------------------------
+
+test(`[${ZONE}] the renamed Fastrr channel counts as Fastrr Checkout, and nothing else moved`, () => {
+  // As Shopify returns it, and as the sync stores it.
+  assert.equal(normaliseChannel("AIRTH Fastrr Checkout"), "airth fastrr checkout");
+  assert.equal(canonicalChannel("AIRTH Fastrr Checkout"), "Fastrr Checkout");
+
+  const renamed = classifyOrderChannel({
+    channelName: "AIRTH Fastrr Checkout", handle: "airth-fastrr-checkout",
+    appName: "AIRTH Fastrr Checkout", sourceName: "web",
+  });
+  assert.equal(renamed.included, true, "an order through the renamed checkout counts");
+  assert.equal(renamed.label, "AIRTH Fastrr Checkout", "under the name Shopify gave it");
+  assert.equal(renamed.viaSourceName, false, "on the strength of the channel, not sourceName");
+
+  // History stored under the old spelling keeps counting; nothing is re-labelled.
+  assert.equal(classifyOrderChannel({ channelName: "Fastrr Checkout" }).included, true);
+  assert.equal(canonicalChannel("fastrr checkout"), "Fastrr Checkout");
+
+  // The exclusions are exactly as they were.
+  for (const name of ["web", "AIRTH Admin Dashboard", "Shiprocket Smart Cart", "Shiprocket Smart Address", "Shopify POS"]) {
+    assert.equal(classifyOrderChannel({ channelName: name }).included, false, `${name} stays excluded`);
+  }
+  assert.equal(canonicalChannel("airth admin dashboard"), null, "the admin tool maps to no approved channel");
+
+  // Production's rows plus the new one: nothing admitted without a mapping,
+  // and still exactly the three approved channels.
+  const policy = channelPolicy([
+    "fastrr checkout", "fastrr", "fastrr by shiprocket", "shiprocket checkout", "airth fastrr checkout",
+    "online store", "shopify online store", "draft orders",
+  ]);
+  assert.ok(policy.allowed.includes("airth fastrr checkout"));
+  assert.deepEqual(policy.admittedWithoutMapping, []);
+  assert.deepEqual([...policy.canonical].sort(), [...APPROVED_CHANNELS].sort());
+  assert.equal(APPROVED_CHANNELS.length, 3, "the approved set did not grow");
+});
+
+test(`[${ZONE}] rows stored under the renamed channel count once, beside the old spelling`, async (t) => {
+  let PGlite: typeof import("@electric-sql/pglite").PGlite;
+  try {
+    ({ PGlite } = await import("@electric-sql/pglite"));
+  } catch {
+    return t.skip("@electric-sql/pglite is not installed");
+  }
+  const schema = (await readFile(new URL("../lib/db/schema.sql", import.meta.url), "utf8"))
+    .split(/;\s*$/m).map((x) => x.trim())
+    .filter((x) => x.length > 0 && !x.split("\n").every((l) => l.trim().startsWith("--")));
+  const db = await new PGlite();
+  for (const statement of schema) await db.exec(statement);
+
+  // 13 November was written before the rename, 15 November after — the two
+  // days as production holds them, figures included.
+  await db.exec(`
+    INSERT INTO commerce_daily (date, source, channel, orders, revenue, cancelled, cancelled_revenue, returned, returned_revenue) VALUES
+      ('2026-11-13', 'shopify', 'fastrr checkout',        89, 404345.55, 0, 0, 0, 0),
+      ('2026-11-13', 'shopify', 'online store',            5,  14326.10, 0, 0, 0, 0),
+      ('2026-11-13', 'shopify', 'airth admin dashboard',  16, 295853.00, 0, 0, 0, 0),
+      ('2026-11-15', 'shopify', 'airth fastrr checkout',  69, 272944.95, 0, 0, 0, 0),
+      ('2026-11-15', 'shopify', 'online store',            3,   7937.20, 0, 0, 0, 0),
+      ('2026-11-15', 'shopify', 'airth admin dashboard',   2, 358153.29, 0, 0, 0, 0)
+  `);
+  const counted = await db.query<{ date: string; orders: number; revenue: number }>(`
+    SELECT to_char(date, 'YYYY-MM-DD') AS date,
+           COALESCE(SUM(orders)  FILTER (WHERE counted), 0)::int   AS orders,
+           COALESCE(SUM(revenue) FILTER (WHERE counted), 0)::float AS revenue
+    FROM commerce_daily_counted GROUP BY date ORDER BY date
+  `);
+  assert.deepEqual(counted.rows, [
+    { date: "2026-11-13", orders: 94, revenue: 418671.65 },
+    { date: "2026-11-15", orders: 72, revenue: 280882.15 },
+  ], "both spellings count; the admin tool does not");
+
+  // What the dashboard reads: the same figures, each row once.
+  const rollup = await db.query<{ date: string; orders: number; revenue: number; revenue_source: string }>(`
+    SELECT to_char(date, 'YYYY-MM-DD') AS date, orders::int AS orders, revenue::float AS revenue, revenue_source
+    FROM daily_rollup ORDER BY date
+  `);
+  assert.deepEqual(rollup.rows, [
+    { date: "2026-11-13", orders: 94, revenue: 418671.65, revenue_source: "shopify" },
+    { date: "2026-11-15", orders: 72, revenue: 280882.15, revenue_source: "shopify" },
+  ]);
+
+  // Before the alias, 15 November read as 3 orders: the figure the dashboard
+  // showed. Measured by disabling the row, so the test proves the alias is
+  // what changed it.
+  await db.exec(`UPDATE sales_channels SET included = false WHERE channel = 'airth fastrr checkout'`);
+  const before = await db.query<{ orders: number }>(`SELECT orders::int AS orders FROM daily_rollup WHERE date = '2026-11-15'`);
+  assert.equal(before.rows[0].orders, 3, "without the alias the day collapses to the storefront's three orders");
 });

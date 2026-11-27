@@ -194,13 +194,24 @@ test(`[${ZONE}] the migration changes no figure and no eligibility verdict`, asy
       `the migration changed an existing sales_channels row: ${channel}`);
   }
   const added = [...nowChannels.keys()].filter((channel) => !wasChannels.has(channel));
+  /*
+   * One enabled row is added on purpose, and it is named here so that it stays
+   * the only one. `airth fastrr checkout` is the name Shopify has given the
+   * Fastrr checkout since about 14 November 2026; the business owner confirmed
+   * on 27 November 2026 that it is the same approved channel. Any other row
+   * arriving enabled fails below, exactly as before.
+   */
+  const APPROVED_ENABLED_ADDITION = "airth fastrr checkout";
   for (const channel of added) {
+    if (channel === APPROVED_ENABLED_ADDITION) continue;
     assert.equal(nowChannels.get(channel)!.included, false,
       `the migration added ${channel} as ENABLED, which would admit revenue nobody approved`);
   }
-  // Stated as a figure so a future seed that adds an enabled row is loud.
-  assert.deepEqual(added.sort(), ["airth admin dashboard", "shiprocket smart address"],
-    "the set of rows this migration adds must be exactly the two documented exclusions");
+  assert.equal(nowChannels.get(APPROVED_ENABLED_ADDITION)?.included, true,
+    "the approved rename arrives enabled, so the stored orders under it count without a re-sync");
+  // Stated as a figure so a future seed that adds a row is loud.
+  assert.deepEqual(added.sort(), ["airth admin dashboard", APPROVED_ENABLED_ADDITION, "shiprocket smart address"],
+    "the set of rows this migration adds must be exactly the two documented exclusions and the one approved rename");
 });
 
 test(`[${ZONE}] a disabled channel row and no row at all give the same verdict`, async (t) => {
@@ -257,14 +268,23 @@ test(`[${ZONE}] canonical arrives NULL and changes nothing about eligibility`, a
    * that running the view change before the backfill would do exactly that.
    */
   const db = await liveDatabase();
+  const before = new Set((await db.query(`SELECT channel FROM sales_channels`)).rows.map((row) => String(row.channel)));
   for (const statement of after_) await db.exec(statement);
 
   const rows = (await db.query(`SELECT channel, included, canonical FROM sales_channels ORDER BY channel`)).rows;
   assert.ok(rows.length > 0);
+  const preexisting = rows.filter((row) => before.has(String(row.channel)));
+  assert.ok(preexisting.length > 0, "the fixture database has channel rows of its own");
   assert.ok(
-    rows.every((row) => row.canonical === null),
-    `every pre-existing row must still have canonical NULL, got ${JSON.stringify(rows)}`,
+    preexisting.every((row) => row.canonical === null),
+    `every pre-existing row must still have canonical NULL, got ${JSON.stringify(preexisting)}`,
   );
+  // Rows the seed adds arrive with the column filled — including the one
+  // approved enabled addition — and that changes nothing below, because no
+  // view reads the column yet.
+  for (const row of rows.filter((row) => !before.has(String(row.channel)) && row.included === true)) {
+    assert.ok(row.canonical, `${row.channel} arrived enabled without a canonical channel`);
+  }
 
   // And eligibility still rests on `included` alone, which is why that is safe.
   for (const view of ["commerce_daily_counted", "order_geo_daily_counted", "geo_daily_counted", "traffic_daily_counted"]) {
@@ -360,4 +380,49 @@ test(`[${ZONE}] nothing in the migration writes to a reporting table`, async (t)
   }
   assert.deepEqual(offenders, [],
     `a migration must not write figures; these statements do:\n  ${offenders.join("\n  ")}`);
+});
+
+test(`[${ZONE}] the approved alias is enabled even where the dashboard already created the row disabled`, async (t) => {
+  if (skipIfUnavailable(t)) return;
+  /*
+   * The row may already exist with included = false: the dashboard writes one
+   * the first time its switch is touched, exactly like the insert below, and a
+   * seed that does nothing on conflict would leave every order under it
+   * uncounted after the deploy. So the migration enables it — once. The second
+   * half matters as much: after that one application, a decision made in the
+   * dashboard is left alone by every deploy that follows.
+   */
+  const db = await liveDatabase();
+  await db.exec(`
+    INSERT INTO sales_channels (channel, label, included, note, updated_at)
+    VALUES ('airth fastrr checkout', 'airth fastrr checkout', false, 'Set from the dashboard', now())
+  `);
+  await db.exec(`
+    INSERT INTO commerce_daily (date, source, channel, orders, revenue, cancelled, cancelled_revenue) VALUES
+      ('2026-11-15', 'shopify', 'airth fastrr checkout', 69, 272944.95, 0, 0),
+      ('2026-11-15', 'shopify', 'online store',           3,   7937.20, 0, 0)
+  `);
+  const counted = async () => Number((await db.query(
+    `SELECT COALESCE(SUM(orders) FILTER (WHERE counted), 0)::int AS orders
+     FROM commerce_daily_counted WHERE date = '2026-11-15'`,
+  )).rows[0].orders);
+  const row = async () => (await db.query(
+    `SELECT included, canonical, label FROM sales_channels WHERE channel = 'airth fastrr checkout'`,
+  )).rows[0];
+  assert.equal(await counted(), 3, "before the migration the day reads as the storefront's three orders");
+
+  for (const statement of after_) await db.exec(statement);
+  assert.deepEqual(await row(), { included: true, canonical: "Fastrr Checkout", label: "Fastrr Checkout" },
+    "the existing disabled row is enabled and mapped");
+  assert.equal(await counted(), 72, "and the orders stored under it count, with no re-sync");
+
+  // Idempotent: a second deploy changes nothing.
+  for (const statement of after_) await db.exec(statement);
+  assert.deepEqual(await row(), { included: true, canonical: "Fastrr Checkout", label: "Fastrr Checkout" });
+
+  // A later decision from the dashboard is respected by every deploy after it.
+  await db.exec(`UPDATE sales_channels SET included = false, updated_at = now() WHERE channel = 'airth fastrr checkout'`);
+  for (const statement of after_) await db.exec(statement);
+  assert.equal((await row()).included, false, "once mapped, the migration never re-enables what a person switched off");
+  assert.equal(await counted(), 3, "and the figures follow the decision");
 });

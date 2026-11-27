@@ -63,6 +63,10 @@ export const CANONICAL_CHANNELS: ReadonlyMap<string, CanonicalChannel> = new Map
   ["fastrr", "Fastrr Checkout"],
   ["fastrr by shiprocket", "Fastrr Checkout"],
   ["shiprocket checkout", "Fastrr Checkout"],
+  // Shopify began reporting the Fastrr checkout under this name around 14 November
+  // 2026 — retroactively, so a fresh fetch of October orders returns it too. The
+  // business owner confirmed on 27 November 2026 that it is the same channel.
+  ["airth fastrr checkout", "Fastrr Checkout"],
   // ---- Online Store, the storefront itself
   ["online store", "Online Store"],
   ["shopify online store", "Online Store"],
@@ -113,7 +117,7 @@ const DEFAULT_ALLOWED: Array<{ label: string; aliases: string[] }> = [
   },
   {
     label: "Fastrr Checkout",
-    aliases: ["fastrr checkout", "fastrr", "fastrr by shiprocket", "shiprocket checkout"],
+    aliases: ["fastrr checkout", "fastrr", "fastrr by shiprocket", "shiprocket checkout", "airth fastrr checkout"],
   },
   {
     // Genuine Draft Orders, identified by Shopify's own publication channel.
