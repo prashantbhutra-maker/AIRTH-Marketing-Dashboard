@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { money } from "@/lib/dashboard/analytics";
-import type { ZoneSummary } from "@/lib/metrics/air-quality";
+import { coverageNote, emptyRangeMessage, type ZoneSummary } from "@/lib/metrics/air-quality";
+import { todayInReportingZone } from "@/lib/dashboard/range";
 import { Metric, Panel, Unavailable } from "../ui";
 
 type Coverage = { first: string; last: string; days: number } | null;
@@ -60,7 +61,10 @@ export function AirQuality({ start, end }: { start: string; end: string }) {
     if (focus) query.set("zone", focus);
     fetch(`/api/metrics/air-quality?${query}`, { cache: "no-store" })
       .then((response) => response.json())
-      .then((body) => { if (!cancelled) setResult({ key: requestKey, data: body.available ? body : EMPTY }); })
+      // Coverage is kept even when the range has nothing: it is what lets the
+      // empty state say "collection stopped on the 12th" instead of "nothing
+      // is stored", which are different facts with different remedies.
+      .then((body) => { if (!cancelled) setResult({ key: requestKey, data: body.available ? body : { ...EMPTY, coverage: body.coverage ?? null } }); })
       .catch(() => { if (!cancelled) setResult({ key: requestKey, data: EMPTY }); });
     return () => { cancelled = true; };
   }, [start, end, focus, requestKey]);
@@ -77,7 +81,7 @@ export function AirQuality({ start, end }: { start: string; end: string }) {
   if (!data.available && !loading) {
     return <div className="page-stack"><Unavailable
       title="Air quality"
-      text="No PM2.5 readings are stored for this date range. Run the air-quality backfill from Maintenance; the daily sync keeps it current after that."
+      text={emptyRangeMessage(data.coverage ?? null, start, end, todayInReportingZone())}
     /></div>;
   }
 
@@ -91,7 +95,7 @@ export function AirQuality({ start, end }: { start: string; end: string }) {
       <Metric label="Cleanest" value={overall.cleanest?.zone ?? "—"} note={overall.cleanest ? `${pm(overall.cleanest.pm25Mean)} µg/m³ average` : ""} />
     </div>
 
-    <Panel title="Air quality by zone" subtitle={coverageNote(data.coverage, start, end)}>
+    <Panel title="Air quality by zone" subtitle={coverageNote(data.coverage ?? null, start, end, todayInReportingZone())}>
       <div className="source-tag">
         <i />
         Open-Meteo · hourly PM2.5 reduced to a daily mean and peak · CPCB bands
@@ -173,20 +177,4 @@ export function AirQuality({ start, end }: { start: string; end: string }) {
       </p>
     </Panel>
   </div>;
-}
-
-/**
- * Says what the readings actually cover.
- *
- * History begins when the backfill was first run, so a two-year request over
- * eight months of stored readings returns the eight months — correctly, and
- * with every figure identical to the narrower range unless this says why.
- */
-function coverageNote(coverage: Coverage | undefined, start: string, end: string): string {
-  const base = "Daily PM2.5 per zone";
-  if (!coverage) return base;
-  const partial = coverage.first > start || coverage.last < end;
-  return partial
-    ? `${base} · showing ${day(coverage.first)}–${day(coverage.last)}, the only readings stored inside this range`
-    : `${base} · ${coverage.days.toLocaleString("en-IN")} days stored`;
 }

@@ -17,6 +17,8 @@ import {
   type AirQualityRow,
 } from "../lib/metrics/air-quality.ts";
 import { AIR_ZONES, categoryForPm25, zoneForCity } from "../lib/metrics/air-zones.ts";
+import { coverageNote, emptyRangeMessage } from "@/lib/metrics/air-quality";
+import { readFileSync } from "node:fs";
 import {
   zoneEffects,
   type ZoneDayOrders,
@@ -211,4 +213,53 @@ test(`[${ZONE}] a real within-month effect is still found`, () => {
   assert.ok(effect, "the zone has enough days to be measured");
   assert.ok(effect.gapPoints > 50, `expected a large gap, got ${effect.gapPoints.toFixed(1)}`);
   assert.ok(effect.z > 2, `expected it to clear the bar, got z = ${effect.z.toFixed(2)}`);
+});
+
+// ---------------------------------------------------------------------------
+// The blank screen of 27 November 2026.
+//
+// Collection stopped on 12 November when the scheduled sync stopped completing,
+// and the week on screen had no rows. The screen said no readings were stored
+// and recommended a backfill, while 834 days were stored; it had thrown the
+// coverage away the moment the range came back empty.
+// ---------------------------------------------------------------------------
+
+const PRODUCTION_COVERAGE = { first: "2024-08-01", last: "2026-11-12", days: 834 };
+
+test(`[${ZONE}] an empty range says what is stored and why it is empty, and never calls it clean air`, () => {
+  const week = emptyRangeMessage(PRODUCTION_COVERAGE, "2026-11-21", "2026-11-27", "2026-11-27");
+  assert.match(week, /834 days of readings are stored, 1 Aug 2024 to 12 Nov 2026/, "what is stored, by date");
+  assert.match(week, /newest reading is 15 days old/, "how stale it is");
+  assert.match(week, /missing data, not clean air/, "and what the absence means");
+  assert.match(week, /backfill from Maintenance/, "with the remedy for the days the schedule will not reach");
+  assert.ok(!/stored at all/.test(week), "it must not claim nothing is stored");
+
+  assert.match(emptyRangeMessage(null, "2026-11-21", "2026-11-27", "2026-11-27"),
+    /No PM2\.5 readings are stored at all/, "with nothing stored, the old message is the right one");
+  assert.match(emptyRangeMessage(PRODUCTION_COVERAGE, "2024-01-01", "2024-01-31", "2026-11-27"),
+    /ends before the first of them/, "a range before history began is told so");
+  assert.match(emptyRangeMessage(PRODUCTION_COVERAGE, "2026-10-01", "2026-10-20", "2026-11-27"),
+    /gap in collection, not clean air/, "a hole inside the history is a gap, not a quiet fortnight");
+  assert.match(emptyRangeMessage(PRODUCTION_COVERAGE, "2026-11-13", "2026-11-13", "2026-11-13"),
+    /newest reading is 1 day old/, "singular when it is one day");
+});
+
+test(`[${ZONE}] the coverage note says when the newest reading has gone stale`, () => {
+  const note = coverageNote(PRODUCTION_COVERAGE, "2026-10-29", "2026-11-27", "2026-11-27");
+  assert.match(note, /showing 1 Aug 2024–12 Nov 2026, the only readings stored inside this range/);
+  assert.match(note, /newest reading 15 days old/);
+  const current = coverageNote({ first: "2024-08-01", last: "2026-11-27", days: 849 }, "2026-11-21", "2026-11-27", "2026-11-27");
+  assert.equal(current, "Daily PM2.5 per zone · 849 days stored", "a current series carries no staleness note");
+  assert.ok(!/newest reading/.test(coverageNote({ first: "2024-08-01", last: "2026-11-26", days: 848 }, "2026-11-21", "2026-11-27", "2026-11-27")),
+    "yesterday's newest reading is normal before the morning sync");
+  assert.equal(coverageNote(null, "2026-11-21", "2026-11-27", "2026-11-27"), "Daily PM2.5 per zone");
+});
+
+test(`[${ZONE}] the screen keeps the coverage when a range is empty, so the message can say what is stored`, () => {
+  const source = readFileSync(new URL("../app/components/sections/air-quality.tsx", import.meta.url), "utf8");
+  assert.match(source, /coverage: body\.coverage \?\? null/, "coverage survives an unavailable range");
+  assert.match(source, /emptyRangeMessage\(data\.coverage \?\? null, start, end, todayInReportingZone\(\)\)/,
+    "and the empty state is written from it, dated in the reporting zone");
+  assert.ok(!/No PM2\.5 readings are stored for this date range/.test(source), "the blanket message is gone");
+  assert.ok(!/function coverageNote/.test(source), "the note lives where a test can run it");
 });

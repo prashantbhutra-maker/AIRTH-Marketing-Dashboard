@@ -140,3 +140,62 @@ export function zoneSeries(rows: AirQualityRow[], zone: string): Array<{ date: s
     .sort((a, b) => a.date.localeCompare(b.date))
     .map((row) => ({ date: row.date, pm25: num(row.pm25Mean), peak: num(row.pm25Peak) }));
 }
+
+/** What the readings cover, for a screen to state. Null when nothing is stored at all. */
+export type AirCoverage = { first: string; last: string; days: number } | null;
+
+const DAY_MS = 86_400_000;
+const daysFromTo = (from: string, to: string): number =>
+  Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / DAY_MS);
+const longDate = (iso: string): string =>
+  new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" })
+    .format(new Date(`${iso}T00:00:00Z`));
+
+/**
+ * Why a range shows no readings, said precisely.
+ *
+ * On 27 November 2026 the Air Quality screen answered a week with no rows by
+ * saying no readings were stored and recommending a backfill — while 834 days
+ * were stored and the fact was that collection had stopped on the 12th, when
+ * the scheduled sync stopped completing. The same words for "nothing was ever
+ * collected" and "collection stopped a fortnight ago" send a reader to the
+ * wrong remedy. These are different sentences for different facts, and none
+ * of them calls an absent reading clean air.
+ */
+export function emptyRangeMessage(coverage: AirCoverage, start: string, end: string, today: string): string {
+  if (!coverage) {
+    return "No PM2.5 readings are stored at all. Run the air-quality backfill from Maintenance; " +
+      "the daily sync keeps it current after that.";
+  }
+  const stored = `${coverage.days.toLocaleString("en-IN")} days of readings are stored, ` +
+    `${longDate(coverage.first)} to ${longDate(coverage.last)}`;
+  if (start > coverage.last) {
+    const age = daysFromTo(coverage.last, today);
+    return `${stored}, and none fall inside this range. The newest reading is ${age} day${age === 1 ? "" : "s"} old: ` +
+      `nothing has been collected since ${longDate(coverage.last)}, which is missing data, not clean air. ` +
+      "The scheduled sync writes the last three days once it is completing; the days before that need " +
+      "the air-quality backfill from Maintenance.";
+  }
+  if (end < coverage.first) {
+    return `${stored}; this range ends before the first of them. Earlier dates need the air-quality ` +
+      "backfill from Maintenance, if the provider has them.";
+  }
+  return `${stored}, but none inside this range — a gap in collection, not clean air. ` +
+    "The air-quality backfill from Maintenance fills it.";
+}
+
+/**
+ * The panel subtitle when readings exist: what they cover, and whether the
+ * newest one is current. The daily sync writes each day as it happens, so a
+ * newest reading more than two days old means the schedule is not completing.
+ */
+export function coverageNote(coverage: AirCoverage, start: string, end: string, today: string): string {
+  const base = "Daily PM2.5 per zone";
+  if (!coverage) return base;
+  const partial = coverage.first > start || coverage.last < end;
+  const age = daysFromTo(coverage.last, today);
+  const stale = age > 2 ? ` · newest reading ${age} days old` : "";
+  return partial
+    ? `${base} · showing ${longDate(coverage.first)}–${longDate(coverage.last)}, the only readings stored inside this range${stale}`
+    : `${base} · ${coverage.days.toLocaleString("en-IN")} days stored${stale}`;
+}
