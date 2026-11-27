@@ -56,6 +56,30 @@ const COMMERCE_DAYS = 14;
 const CRON_LIMIT_MS = 60_000;
 const CRON_MARGIN_MS = 6_000;
 
+/**
+ * What the run needs after the fetch phase, and the fetch budget that leaves.
+ *
+ * Measured before Diwali: the whole commerce step took 18.5s for 14 days, the
+ * fetches being most of it, and every connector together "about 20s". So the
+ * work after the fetches — Shopify's writes, Shiprocket's row, analytics, ads
+ * and air quality in parallel, the zone response and realtime — measured under
+ * ten seconds; 24s is more than twice that, and the rebuild slice only takes
+ * what is left beyond its own 15s minimum. The budget is what the limit leaves
+ * after the margin and this allowance: 60 − 6 − 24 = 30 seconds.
+ *
+ * Why a budget at all: a 14-day Shopify fetch measured 1.8s on 27 November
+ * 2026, but Shiprocket walks its orders newest-first, a hundred a page, with a
+ * pause between pages and thirty seconds per attempt, and nothing bounded the
+ * walk. When Diwali volume arrived it stopped fitting, and from 13 November
+ * every scheduled run was stopped inside the commerce step — before it could
+ * record anything, so nothing after it ran, and every table's delivery age
+ * stayed fresh on the dashboard's own page-view refresh. Each fetch now runs
+ * under its own deadline: a slow one fails cleanly and alone, its rows are left
+ * as they were, and the rest of the run goes ahead.
+ */
+const AFTER_FETCH_ALLOWANCE_MS = 24_000;
+const COMMERCE_FETCH_BUDGET_MS = CRON_LIMIT_MS - CRON_MARGIN_MS - AFTER_FETCH_ALLOWANCE_MS;
+
 export async function GET(request: NextRequest) {
   const denied = requireCron(request);
   if (denied) return denied;
@@ -114,15 +138,18 @@ export async function GET(request: NextRequest) {
   // every connector it syncs appeared to have last succeeded whenever someone
   // last triggered it by hand. A sync you cannot see is one you cannot trust,
   // and it cost a diagnosis to notice.
-  const step = async (name: string, work: () => Promise<{ rowsWritten?: number } | unknown>) => {
+  type StepResult = {
+    rowsWritten?: number; officialFailed?: boolean; warnings?: string[]; skipped?: boolean;
+    shiprocketError?: string | null; shiprocketOrders?: number;
+  };
+  const step = async (name: string, work: () => Promise<StepResult | unknown>): Promise<StepResult | undefined> => {
     if (!force && (await succeededWithin(name, FRESH_HOURS))) {
       outcome[name] = `fresh — succeeded within ${FRESH_HOURS}h`;
       return;
     }
     try {
-      await recordSync(name, async () => {
-        const result = (await work()) as
-          { rowsWritten?: number; officialFailed?: boolean; warnings?: string[]; skipped?: boolean } | undefined;
+      const settled = await recordSync(name, async () => {
+        const result = (await work()) as StepResult | undefined;
 
         // Another writer held the lease. Nothing ran, so this is neither a
         // success to record nor a failure to back off from — it is reported
@@ -146,6 +173,7 @@ export async function GET(request: NextRequest) {
       });
       if (!skipped.has(name)) ran.add(name);
       outcome[name] = skipped.has(name) ? "skipped — another run holds the lease" : "ok";
+      return settled;
     } catch (error) {
       anyFailed = true;
       outcome[name] = error instanceof Error ? error.message.slice(0, 200) : "failed";
@@ -155,7 +183,23 @@ export async function GET(request: NextRequest) {
 
   // Commerce first — ad attribution reads the orders it writes.
   const commerceStart = shiftDays(endDate, -(Math.max(days, COMMERCE_DAYS) - 1));
-  await step("commerce", () => syncCommerce(commerceStart, endDate));
+  const commerce = await step("commerce", () =>
+    syncCommerce(commerceStart, endDate, { fetchBudgetMs: COMMERCE_FETCH_BUDGET_MS }));
+  // Shiprocket's result under its own name. A commerce run that wrote Shopify's
+  // rows and lost Shiprocket's was recorded as plain 'ok', which is how a
+  // Shiprocket outage stays invisible; the official figures are unaffected, so
+  // the run is still ok, and this row says the rest.
+  if (commerce && !skipped.has("commerce")) {
+    const reason = commerce.shiprocketError;
+    if (reason) {
+      await recordSync("shiprocket", async () => { throw new Error(reason); }).catch(() => undefined);
+      outcome.shiprocket = `failed — ${reason.slice(0, 160)}`;
+    } else {
+      await recordSync("shiprocket", async () => ({ result: undefined, rowsWritten: Number(commerce.shiprocketOrders) || 0 }))
+        .catch((error) => console.error("[cron:all] could not record shiprocket:", error));
+      outcome.shiprocket = "ok";
+    }
+  }
   await Promise.all([
     step("analytics", () => syncAnalytics(startDate, endDate)),
     step("ads", () => syncAds(startDate, endDate)),

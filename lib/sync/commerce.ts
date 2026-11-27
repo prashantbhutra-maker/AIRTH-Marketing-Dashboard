@@ -12,6 +12,7 @@ import type { WriteFence } from "@/lib/db/upsert";
 import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
 import { isPaidFrom } from "@/lib/metrics/attribution";
+import { settleWithDeadlines } from "./deadline";
 import { allowedChannelNames, channelPolicy, normaliseChannel } from "@/lib/metrics/sales-channel";
 import { netOrderValue, cancelledOrderValue, revenueAnomaly } from "@/lib/metrics/revenue";
 import { salesChannels } from "@/lib/sources/postgres";
@@ -33,6 +34,14 @@ export type CommerceSyncResult = {
    * a clean success.
    */
   officialFailed: boolean;
+  /**
+   * Shiprocket did not answer, in its own words.
+   *
+   * Not a failure of the run — Shopify is the official source and its rows are
+   * written — but not nothing either: returns and RTO come only from here, and
+   * a Shiprocket that fails every night used to be invisible inside an 'ok'.
+   */
+  shiprocketError?: string | null;
   /**
    * Another run held the lease, so this one did nothing.
    *
@@ -170,9 +179,17 @@ export async function syncCommerce(
    * expired must not be able to overwrite rows a newer worker already wrote
    * and verified. See monthWriteFence in lib/sync/rebuild.ts.
    */
-  options: { fence?: WriteFence } = {},
+  options: {
+    fence?: WriteFence;
+    /**
+     * How long the two fetches may take, together. Set by the scheduled run,
+     * which has sixty seconds for everything; left unset by callers that do
+     * not (a backfill or rebuild month runs under its own budget).
+     */
+    fetchBudgetMs?: number;
+  } = {},
 ): Promise<CommerceSyncResult> {
-  const { fence } = options;
+  const { fence, fetchBudgetMs } = options;
   // A database problem throws out of here rather than looking like a skip.
   const lease = await acquireLease(COMMERCE_LEASE, LEASE_MINUTES);
   if (!lease) {
@@ -186,7 +203,7 @@ export async function syncCommerce(
     };
   }
   try {
-    return await runCommerceSync(startDate, endDate, fence);
+    return await runCommerceSync(startDate, endDate, fence, fetchBudgetMs);
   } finally {
     // Always, including on a throw: a lease kept after a failure would block
     // every later run until it expired.
@@ -198,6 +215,7 @@ async function runCommerceSync(
   startDate: string,
   endDate: string,
   fence?: WriteFence,
+  fetchBudgetMs?: number,
 ): Promise<CommerceSyncResult> {
   const sql = requireSql();
   const anomalies = { negativeNet: 0, editedAndRefunded: 0, orders: [] as string[] };
@@ -206,10 +224,15 @@ async function runCommerceSync(
 
   // Fetched in parallel: neither depends on the other, and each is the slow part
   // of its own request chain.
-  const [shiprocketResult, shopifyResult] = await Promise.allSettled([
-    shiprocket.configured() ? shiprocket.fetchOrders(startDate, endDate) : Promise.resolve([]),
-    shopify.configured() ? shopify.fetchOrders(startDate, endDate) : Promise.resolve([]),
-  ]);
+  // One deadline each, settled independently. Shiprocket running out of time
+  // cannot touch Shopify's fetch, nor the reverse; each rejection is its own —
+  // Shopify's degrades the run, Shiprocket's is reported — instead of the
+  // function being stopped with nothing recorded.
+  const [shiprocketResult, shopifyResult] = await settleWithDeadlines(
+    fetchBudgetMs,
+    (signal) => (shiprocket.configured() ? shiprocket.fetchOrders(startDate, endDate, undefined, signal) : Promise.resolve([])),
+    (signal) => (shopify.configured() ? shopify.fetchOrders(startDate, endDate, { signal }) : Promise.resolve([])),
+  );
 
   const shiprocketAll =
     shiprocketResult.status === "fulfilled" ? shiprocketResult.value : [];
@@ -826,6 +849,9 @@ async function runCommerceSync(
     shopifyOrders: shopifyOrders.length,
     warnings,
     officialFailed,
+    shiprocketError: shiprocketResult.status === "rejected"
+      ? String(shiprocketResult.reason instanceof Error ? shiprocketResult.reason.message : shiprocketResult.reason).slice(0, 300)
+      : null,
     revenueAnomalies: anomalies,
   };
 }

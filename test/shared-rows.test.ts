@@ -635,11 +635,21 @@ test(`[${ZONE}] the daily sync still runs: every orchestrator releases before th
   // Now that both syncs share one lease, an orchestrator that started them
   // together would deadlock one of them every single night. Both await
   // commerce before analytics begins, and commerce releases in a finally.
-  assert.match(
-    all,
-    /await step\("commerce"[\s\S]{0,80}?\);\s*await Promise\.all\(\[\s*step\("analytics"/,
+  // Stated as the order itself rather than as adjacency: since 27 November
+  // 2026 the commerce step is followed by recording Shiprocket's result under
+  // its own name, which takes no lease and starts no connector.
+  const commerceAt = all.search(/const commerce = await step\("commerce"/);
+  const analyticsAt = all.search(/await Promise\.all\(\[\s*step\("analytics"/);
+  assert.ok(
+    commerceAt > -1 && analyticsAt > commerceAt,
     "cron/all must await commerce before analytics, or analytics skips nightly",
   );
+  const between = all.slice(commerceAt, analyticsAt);
+  assert.ok(
+    !/step\("(analytics|ads|air-quality|realtime|zone-air-response)"/.test(between),
+    "and no other connector may start between the two",
+  );
+  assert.match(between, /recordSync\("shiprocket"/, "only Shiprocket's outcome is recorded there");
   assert.match(
     fresh,
     /const commerce = await syncCommerce[\s\S]{0,400}?Promise\.allSettled\(\[\s*syncAnalytics/,

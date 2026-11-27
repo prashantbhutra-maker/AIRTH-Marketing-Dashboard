@@ -7,7 +7,7 @@
  */
 
 import { getSql } from "@/lib/db/client";
-import { latestSyncRuns } from "@/lib/db/client";
+import { latestSyncRuns, type SyncStatus } from "@/lib/db/client";
 import type {
   CampaignRow,
   Day,
@@ -181,14 +181,33 @@ export async function realtimeWithSyncState(): Promise<{
  * Turns sync history into the connector list the Data health screen renders.
  * "Available" means the last run succeeded — not merely that the table exists.
  */
+/**
+ * What one connector's latest run means for a reader. Pure, so a test can hand
+ * it a row and read the sentence back. A killed run used to read as "not ok"
+ * with nothing else, which is not something anyone can act on.
+ */
+export function describeSyncRun(run: SyncStatus): { available: boolean; sheet?: string } {
+  if (run.terminated) {
+    return {
+      available: false,
+      sheet: `Did not finish: the run started at ${run.startedAt} and never reported a result — ` +
+        `the function was stopped before it could, by a timeout or a crash.`,
+    };
+  }
+  if (run.status === "running") return { available: false, sheet: `Running since ${run.startedAt}.` };
+  if (run.status !== "ok") {
+    return { available: false, sheet: run.error ? `Last error: ${run.error.slice(0, 120)}` : `Last run ${run.status}.` };
+  }
+  return { available: true, sheet: run.error ? `Last error: ${run.error.slice(0, 120)}` : undefined };
+}
+
 export async function sourceStatus(): Promise<SourceStatus[]> {
   const runs = await latestSyncRuns();
   return runs.map((run) => ({
     source: run.connector,
-    available: run.status === "ok",
     rowCount: run.rowsWritten,
     lastRefreshed: run.finishedAt ?? run.startedAt,
-    sheet: run.error ? `Last error: ${run.error.slice(0, 120)}` : undefined,
+    ...describeSyncRun(run),
   }));
 }
 

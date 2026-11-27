@@ -13,6 +13,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   CampaignSummary,
   ConnectorHealthView,
+  ScheduleHealthView,
   ChannelDayView,
   ChannelTrendView,
   GeoSummary,
@@ -43,6 +44,8 @@ export type SectionData = {
   countedChannels: string[];
   /** Where the code and the database run, and what the distance costs per query. */
   placement: Placement | null;
+  /** The scheduled sync's own record; null until /api/health has answered. */
+  schedule: ScheduleHealthView | null;
   searchTerms: SearchTermSummaryView[];
   wastedTerms: SearchTermSummaryView[];
   wastedTermSpend: number;
@@ -77,6 +80,7 @@ const EMPTY: SectionData = {
   connectors: [],
   countedChannels: [],
   placement: null,
+  schedule: null,
   searchTerms: [],
   wastedTerms: [],
   wastedTermSpend: 0,
@@ -174,6 +178,7 @@ export function useSectionData(section: Section, start: string, end: string): Se
                   connectors: body.connectors || [],
                   countedChannels: body.countedChannels || [],
                   placement: body.placement ?? null,
+                  schedule: body.schedule ?? null,
                 };
               case "spikes":
                 return {

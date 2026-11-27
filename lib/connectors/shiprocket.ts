@@ -129,7 +129,7 @@ async function clearAuthFailures(): Promise<void> {
  * after a handful of attempts, so the order of preference is deliberate:
  * in-process cache, then the shared database copy, and only then a fresh login.
  */
-async function login(force = false): Promise<string> {
+async function login(force = false, signal?: AbortSignal): Promise<string> {
   if (!force) {
     const cached = store.__airthShiprocketToken;
     if (cached && cached.expiresAt > Date.now()) return cached.token;
@@ -175,8 +175,12 @@ async function login(force = false): Promise<string> {
     // Never retry a login. A wrong password retried is what gets the account
     // blocked, and the block message reads like a credential problem.
     attempts: 1,
+    signal,
     });
   } catch (error) {
+    // Cut off by the caller's deadline: not a rejected login, so not a strike
+    // against the credential — counting it would pause Shiprocket for nothing.
+    if (signal?.aborted) throw error;
     // A rejected login counts, whether it came back as 400, 401 or 403.
     await recordAuthFailure(error instanceof Error ? error.message : "login request failed");
     throw error;
@@ -241,12 +245,12 @@ function matchesExcluded(orderId: string, excluded: ReadonlySet<string>): boolea
 }
 
 /** Runs a request, re-authenticating once if the cached token has been revoked. */
-async function authorised<T>(work: (token: string) => Promise<T>): Promise<T> {
+async function authorised<T>(work: (token: string) => Promise<T>, signal?: AbortSignal): Promise<T> {
   try {
-    return await work(await login());
+    return await work(await login(false, signal));
   } catch (error) {
     if (error instanceof ConnectorError && error.status === 401) {
-      return work(await login(true));
+      return work(await login(true, signal));
     }
     throw error;
   }
@@ -339,6 +343,17 @@ export async function fetchOrders(
    * depending on the integration's vintage — so every form is compared.
    */
   excludeOrderIds: ReadonlySet<string> = new Set(),
+  /**
+   * A caller's deadline for the whole walk.
+   *
+   * The walk is as long as the range is busy: a hundred orders a page, a pause
+   * between pages, thirty seconds per attempt and three attempts. Nothing
+   * bounded it, so inside a sixty-second function the walk itself became the
+   * thing that killed the run once Diwali volume arrived — before the run
+   * could record anything. With a deadline it fails cleanly instead, and says
+   * how far it got.
+   */
+  signal?: AbortSignal,
 ): Promise<NormalisedShiprocketOrder[]> {
   // Keyed by order id, not appended blindly.
   //
@@ -349,18 +364,28 @@ export async function fetchOrders(
   const collected = new Map<string, NormalisedShiprocketOrder>();
 
   for (let page = 1; page <= MAX_PAGES; page++) {
-    const body = await authorised((token) =>
-      requestJson<OrdersResponse>({
-        platform: "shiprocket",
-        url: `${BASE}/orders?page=${page}&per_page=${PER_PAGE}`,
-        headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-        timeoutMs: 30_000,
-        attempts: 3,
-        // Shiprocket signals throttling with 403 rather than 429, so the
-        // generic retry logic would otherwise give up on the first one.
-        retryOn: [403],
-      }),
-    );
+    if (signal?.aborted) throw outOfTime(page - 1, startDate);
+    let body: OrdersResponse;
+    try {
+      body = await authorised((token) =>
+        requestJson<OrdersResponse>({
+          platform: "shiprocket",
+          url: `${BASE}/orders?page=${page}&per_page=${PER_PAGE}`,
+          headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+          timeoutMs: 30_000,
+          attempts: 3,
+          // Shiprocket signals throttling with 403 rather than 429, so the
+          // generic retry logic would otherwise give up on the first one.
+          retryOn: [403],
+          signal,
+        }),
+        signal,
+      );
+    } catch (error) {
+      // Said in terms of the walk, not of the request the deadline landed on.
+      if (signal?.aborted) throw outOfTime(page - 1, startDate);
+      throw error;
+    }
 
     const batch = body.data ?? [];
     if (batch.length === 0) break;
@@ -411,9 +436,18 @@ export async function fetchOrders(
     // Shiprocket throttles aggressively. A short pause between pages costs a
     // second on a normal sync and avoids losing the whole run to a 403.
     await new Promise((resolve) => setTimeout(resolve, 400));
+    if (signal?.aborted) throw outOfTime(page, startDate);
   }
 
   return [...collected.values()];
+}
+
+/** The deadline passed mid-walk. Nothing was written, and the message says how far it got. */
+function outOfTime(pagesFetched: number, startDate: string): Error {
+  return new Error(
+    `Shiprocket did not finish within the time allowed: ${pagesFetched} page(s) were fetched and ` +
+    `${startDate} was not reached, so none of its rows were changed.`,
+  );
 }
 
 export function configured(): boolean {

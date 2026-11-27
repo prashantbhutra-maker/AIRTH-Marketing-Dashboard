@@ -15,9 +15,10 @@
 import { NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { connectorHealth } from "@/lib/config/credentials";
-import { lastDeliveryByPlatform } from "@/lib/db/client";
+import { lastDeliveryByPlatform, scheduleHealth } from "@/lib/db/client";
 import { salesChannels } from "@/lib/sources/postgres";
 import { placement } from "@/lib/db/placement";
+import { canonicalChannel } from "@/lib/metrics/sales-channel";
 
 export const dynamic = "force-dynamic";
 
@@ -30,7 +31,7 @@ export async function GET() {
     // said Shiprocket was Connected for the three weeks it was rejecting every
     // login, which is worse than saying nothing.
     const STALE_HOURS = 36;
-    const [deliveryRows, channels, where] = await Promise.all([
+    const [deliveryRows, channels, where, schedule] = await Promise.all([
       lastDeliveryByPlatform(),
       // Sent so the screen can state which channels count from the list the
       // queries actually filter on, rather than from a copy in the component.
@@ -40,6 +41,11 @@ export async function GET() {
       // Region names and a round-trip time. Not credentials: the connection
       // string stays on the server and only its region label is read.
       placement().catch(() => null),
+      // The schedule's own record. Delivery ages above are kept fresh by the
+      // dashboard's page-view refresh even when the scheduled run is failing,
+      // which is how a dead schedule read as healthy for fifteen days.
+      // Timestamps and a status word only — no error text.
+      scheduleHealth().catch(() => null),
     ]);
     const delivery = new Map(deliveryRows.map((row) => [row.platform, row]));
 
@@ -63,12 +69,18 @@ export async function GET() {
       {
         ok: true,
         connectors,
-        // Labels, de-duplicated: seven stored spellings are two channels, and
+        // De-duplicated by the approved channel each spelling maps to, not by
+        // the editable label: eight stored spellings are three channels, and
         // the screen is telling a person what counts, not what is indexed.
+        // (Labels differ in case between a seeded database and an older one,
+        // so de-duplicating by label showed the same channel twice.)
         countedChannels: [
-          ...new Set(channels.filter((row) => row.included).map((row) => row.label)),
+          ...new Set(
+            channels.filter((row) => row.included).map((row) => canonicalChannel(row.channel) ?? row.label),
+          ),
         ],
         placement: where,
+        schedule,
       },
       { headers: { "Cache-Control": "private, no-store" } },
     );

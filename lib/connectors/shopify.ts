@@ -151,6 +151,8 @@ async function accessToken(): Promise<string> {
 async function graphql<T extends { errors?: Array<{ message?: string }> } = OrdersResponse>(
   variables: Record<string, unknown>,
   document: string = ORDERS_QUERY,
+  /** A caller's deadline. The scheduled run sets one; nothing else needs to. */
+  signal?: AbortSignal,
 ): Promise<T> {
   const token = await accessToken();
 
@@ -163,6 +165,7 @@ async function graphql<T extends { errors?: Array<{ message?: string }> } = Orde
       body: { query: document, variables },
       timeoutMs: 30_000,
       attempts: 2,
+      signal,
     });
 
     const throttled = body.errors?.some((error) => /throttl/i.test(error.message ?? ""));
@@ -616,7 +619,11 @@ export async function fetchOrderFinancials(
   return { orders: mapped, denied: [...denied] };
 }
 
-export async function fetchOrders(startDate: string, endDate: string): Promise<NormalisedOrder[]> {
+export async function fetchOrders(
+  startDate: string,
+  endDate: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<NormalisedOrder[]> {
   const search = ordersSearch(startDate, endDate);
   // Keyed by id. Cursor pagination is stable under inserts, unlike Shiprocket's
   // offset pages — but a duplicate here would inflate revenue just as silently,
@@ -627,7 +634,7 @@ export async function fetchOrders(startDate: string, endDate: string): Promise<N
 
   do {
     page += 1;
-    const body: OrdersResponse = await graphql({ cursor, search });
+    const body: OrdersResponse = await graphql({ cursor, search }, ORDERS_QUERY, options.signal);
     const connection = body.data?.orders;
     if (!connection) throw new Error(`Shopify page ${page} carried no orders connection.`);
 

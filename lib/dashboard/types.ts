@@ -247,6 +247,18 @@ export type ConnectorHealthView = {
   silent: boolean;
 };
 
+/**
+ * Whether the scheduled sync itself is completing — a separate fact from
+ * whether data is arriving, which a page view can keep fresh on its own.
+ */
+export type ScheduleHealthView = {
+  lastCompletedAt: string | null;
+  hoursSinceCompleted: number | null;
+  lastStartedAt: string | null;
+  lastStatus: "ok" | "failed" | "running" | "terminated" | "none";
+  stale: boolean;
+};
+
 /** The most recent run of one connector, scheduled or on demand. */
 export type SyncRunView = {
   connector: string;
