@@ -22,7 +22,8 @@
     "benchmark": "node --env-file-if-exists=.env.bench.local --env-file-if-exists=.env.local scripts/benchmark.mjs",
     "verify:production": "node scripts/verify-production.mjs",
     "verify:recovery": "node scripts/verify-recovery-branch.mjs",
-    "pilot": "node scripts/pilot.mjs"
+    "pilot": "node scripts/pilot.mjs",
+    "investigate:window": "node scripts/investigate-window.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.1.0",

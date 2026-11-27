@@ -9,6 +9,11 @@
  *   3. Is `web` still excluded from official revenue?
  *   4. Do the Maintenance tables exist, with no queued or running rebuild?
  *   5. Does authenticated Maintenance read access work?
+ *   6. Has the scheduled sync itself completed within the last day? The
+ *      refresh a page view triggers can keep every table looking fresh
+ *      while the scheduled run has not finished in weeks.
+ *   7. Does every channel that has stored orders have an explicit decision?
+ *      An undecided one is excluded by default, silently.
  *
  * ---------------------------------------------------------------------------
  * It cannot change anything
@@ -38,6 +43,8 @@
  * `read -rs` does not echo, so the value never appears on screen or in your
  * shell history, and nothing is written to a file.
  */
+
+import { sliceInclusive, missingDates } from "./lib/windows.mjs";
 
 const scrub = (text) =>
   String(text ?? "")
@@ -235,6 +242,49 @@ async function main() {
       `connected=${c.connected} silent=${c.silent} ageHours=${c.ageHours}`);
   }
 
+  /*
+   * The scheduled sync has to have COMPLETED recently — a separate question
+   * from whether data is arriving. /api/health measures the newest write per
+   * table, and the dashboard's own three-day refresh keeps that fresh on every
+   * page view even when the scheduled run is dead. On 27 November 2026 that is
+   * exactly what happened: every platform read "delivering" while no scheduled
+   * run had completed since 12 November, and seven consecutive days had no
+   * rows. sync_runs is written by the scheduled run (backfills and rebuilds
+   * record under their own names), so its latest 'ok' per connector is the
+   * schedule's own heartbeat. Two firings a day; the first is 22–26 hours
+   * after the previous day's, so 26 is the ceiling a healthy schedule meets.
+   */
+  const SCHEDULED = ["commerce", "analytics", "ads"];
+  const CRON_MAX_AGE_HOURS = 26;
+  const recent = await get("/api/metrics/daily?days=7");
+  const runs = Array.isArray(recent.body?.sourceStatus) ? recent.body.sourceStatus : [];
+  say("\n   " + "scheduled sync".padEnd(16) + "last run (UTC)".padEnd(22) + "status".padEnd(8) + "age");
+  for (const name of [...SCHEDULED, "shiprocket"]) {
+    const run = runs.find((r) => String(r.source) === name);
+    if (!run) {
+      if (SCHEDULED.includes(name)) check(false, `the scheduled ${name} sync has ever recorded a run`, "no run recorded");
+      else say("   " + name.padEnd(16) + "no run recorded under this name yet");
+      continue;
+    }
+    const ageHours = run.lastRefreshed ? (Date.now() - Date.parse(run.lastRefreshed)) / 3_600_000 : Infinity;
+    const age = Number.isFinite(ageHours) ? `${ageHours.toFixed(1)}h` : "?";
+    say("   " + name.padEnd(16) + String(run.lastRefreshed ?? "?").slice(0, 19).padEnd(22) +
+      (run.available ? "ok" : "NOT OK").padEnd(8) + age + (run.sheet ? `  ${run.sheet}` : ""));
+    // Shiprocket is shown, not checked: it carries returns and RTO, not the official figures.
+    if (!SCHEDULED.includes(name)) continue;
+    check(run.available === true && ageHours <= CRON_MAX_AGE_HOURS,
+      `the scheduled ${name} sync completed successfully within ${CRON_MAX_AGE_HOURS}h`,
+      `${run.available ? "last run ok" : "last run did not succeed"}, ${age} ago` +
+      (run.sheet ? `; ${run.sheet}` : ""));
+  }
+  // The same question, as the health screen now answers it.
+  const schedule = health.body?.schedule ?? null;
+  check(Boolean(schedule) && schedule.stale === false && schedule.lastStatus !== "terminated",
+    `the health endpoint reports the scheduled sync as completed within ${CRON_MAX_AGE_HOURS}h and not terminated`,
+    schedule
+      ? `lastStatus=${schedule.lastStatus} lastCompletedAt=${schedule.lastCompletedAt} hoursSince=${schedule.hoursSinceCompleted}`
+      : "no schedule section in /api/health (the deploy that adds it is not live)");
+
   // ---------------------------------------------------------------- 3
   say("\n3. Sales-channel eligibility");
   const channels = await get("/api/admin/sales-channels");
@@ -250,6 +300,19 @@ async function main() {
   say(`\n   enabled channels (${enabled.length}): ${enabled.join(", ")}`);
   const disabled = rows.filter((r) => !r.included).map((r) => String(r.channel)).sort();
   say(`   excluded channels (${disabled.length}): ${disabled.join(", ")}`);
+  /*
+   * A channel nobody has decided about is excluded by default, and that is the
+   * right default — but it must not be a quiet one. Around 14 November 2026
+   * Shopify began reporting the Fastrr checkout as "airth fastrr checkout";
+   * every order through it has been stored and not counted since, and the
+   * dashboard's week fell from about two hundred orders to two without one
+   * check failing. The channel list already names such rows ("Nobody has
+   * decided about this one yet"); this turns that sentence into a failure.
+   */
+  const undecided = rows.filter((r) => r.listed === false && Number(r.orders) > 0);
+  check(undecided.length === 0,
+    "every channel with stored orders has an explicit include/exclude decision",
+    undecided.map((r) => `${r.channel}: ${int(r.orders)} orders, ${rupees(r.revenue)} stored and NOT counted (undecided)`).join("; "));
   const counted = health.body?.countedChannels ?? [];
   say(`   counted as official revenue: ${Array.isArray(counted) ? counted.join(", ") : "?"}`);
   check(Array.isArray(counted) && counted.length === 3,
@@ -273,14 +336,7 @@ async function main() {
    * real; the labels were not. Slicing the same way the dashboard does makes
    * the figures here the figures on screen.
    */
-  const sliceInclusive = (daily, days) => {
-    if (days >= 3650) return daily;
-    const last = daily.length ? daily[daily.length - 1].date : null;
-    if (!last) return daily;
-    const from = new Date(Date.parse(`${last}T00:00:00Z`) - (days - 1) * 86_400_000)
-      .toISOString().slice(0, 10);
-    return daily.filter((d) => d.date >= from);
-  };
+  // sliceInclusive and missingDates live in scripts/lib/windows.mjs, where a test can run them.
   const sum = (daily) => daily.reduce((acc, d) => ({
     orders: acc.orders + (Number(d.orders) || 0),
     revenue: acc.revenue + (Number(d.revenue) || 0),
@@ -291,7 +347,7 @@ async function main() {
   const windows = [
     ["7 days", 7], ["30 days", 30], ["90 days", 90], ["365 days", 365], ["All Time", 3650],
   ];
-  say("\n   " + "window".padEnd(10) + "days".padStart(6) + "orders".padStart(10) +
+  say("\n   " + "window".padEnd(10) + "rows".padStart(6) + "orders".padStart(10) +
     "revenue".padStart(20) + "cancelled".padStart(11) + "sessions".padStart(11));
   let allTime = null;
   let fullHistory = null;
@@ -306,8 +362,30 @@ async function main() {
     say("   " + label.padEnd(10) + String(rows.length).padStart(6) +
       int(t.orders).padStart(10) + rupees(t.revenue).padStart(20) +
       int(t.cancelled).padStart(11) + int(t.sessions).padStart(11));
-    check(days >= 3650 || rows.length === days,
-      `${label} covers exactly ${days} day(s)`, `covered ${rows.length}`);
+    /*
+     * A calendar day with no row fails the run, and is named.
+     *
+     * This used to assert `rows.length === days`, which the rollup never
+     * promised: its date spine is the union of the dates its tables hold, with
+     * no generate_series, so a day nothing wrote has no row. A bare count could
+     * not say which days those were, and it read as "the data covers fewer
+     * days" — a verifier defect — when on 27 November 2026 it was eight days
+     * (14 and 18–24 November) that no sync had written, with Shopify holding
+     * 364 counted orders on them.
+     *
+     * So the days are named, and their absence fails the run. Not because an
+     * absent day is zero sales — it is not, and nothing here says so — but
+     * because this store has had a row for every day since November 2023, and
+     * a recent day no table holds means a sync did not run. What Shopify had
+     * on those days is investigate:window's question.
+     */
+    if (days < 3650 && rows.length) {
+      const missing = missingDates(res.body.daily, days);
+      check(missing.length === 0,
+        `${label}: every calendar day in the window has a row`,
+        `${missing.length} calendar day(s) with no row in any table — no sync wrote them; ` +
+        `missing data, not zero sales: ${missing.join(", ")} (run investigate:window)`);
+    }
     if (days === 3650) {
       allTime = { ...t, days: rows.length, storedRange: res.body.storedRange };
       fullHistory = res.body.daily;

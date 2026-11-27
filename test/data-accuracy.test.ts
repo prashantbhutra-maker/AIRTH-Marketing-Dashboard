@@ -17,6 +17,7 @@ import { test, before } from "node:test";
 import { readFileSync } from "node:fs";
 import { dataAccuracyAudit, HISTORY_START } from "../lib/insights/data-accuracy.ts";
 import type { SqlClient } from "../lib/db/client.ts";
+import { sliceInclusive, missingDates } from "../scripts/lib/windows.mjs";
 
 const ZONE = process.env.TZ ?? "(unset)";
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
@@ -852,4 +853,78 @@ test(`[${ZONE}] the two verification scripts read and never write`, () => {
   assert.match(r, /RECOVERY_DATABASE_URL/, "it reads its own variable");
   assert.ok(!/DATABASE_URL\b(?!.*RECOVERY)/.test(r.replace(/RECOVERY_DATABASE_URL/g, "")),
     "and never the production one");
+});
+
+test(`[${ZONE}] the verifier reports absent days instead of asserting every calendar day has a row`, () => {
+  /*
+   * Regression for the four failed production checks of 27 November 2026.
+   *
+   * The verifier asserted that a window of N days returned exactly N rows. The
+   * daily rollup never promised that: its date spine is the union of dates its
+   * tables actually hold, with no generate_series, so a day with nothing in any
+   * table has no row. The assertion held only while every day had GA4
+   * sessions, and failed the first time it did not — 3 of 7, 22 of 30, 82 of
+   * 90, 357 of 365 — reporting a verifier defect as a data defect.
+   *
+   * The right behaviour is to NAME the absent days so the reconciliation can
+   * ask Shopify about them, which is what tells missing data from an empty
+   * day. A row count cannot.
+   */
+  const verify = readFileSync(new URL("../scripts/verify-production.mjs", import.meta.url), "utf8");
+  const code = verify.replace(/\/\*[\s\S]*?\*\//g, " ").split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
+
+  // The original defect, as it was written, must not come back.
+  assert.ok(!/rows\.length === days/.test(code),
+    "the verifier must not assert that a window has one row per calendar day");
+  assert.ok(!/covers exactly/.test(code), "nor describe a row count as calendar coverage");
+
+  // The replacement names the absent days and FAILS on them.
+  assert.match(code, /calendar day\(s\) with no row/, "absent days must be named");
+  assert.match(code, /missingDates\(res\.body\.daily, days\)/, "by walking the calendar, not by counting rows");
+  assert.match(code, /check\(missing\.length === 0/, "and an absent day fails the run");
+  assert.match(code, /investigate:window/, "pointing at the comparison that settles what the day held");
+
+  // The two checks that would have caught 27 November a fortnight earlier.
+  assert.match(code, /CRON_MAX_AGE_HOURS/, "the scheduled run's own heartbeat is checked");
+  assert.match(code, /\["commerce", "analytics", "ads"\]/, "for the connectors only the scheduled run records");
+  assert.match(code, /r\.listed === false && Number\(r\.orders\) > 0/, "and an undecided channel with stored orders fails");
+  assert.match(code, /schedule\.stale === false/, "and the health endpoint's own verdict on the schedule is checked");
+
+  // The failure itself, reproduced from the real dates: 358 rows over the
+  // year to 27 November 2026, with the eight days no sync wrote left out.
+  const DAY = 86_400_000;
+  const day = (iso: string, n: number) => new Date(Date.parse(`${iso}T00:00:00Z`) + n * DAY).toISOString().slice(0, 10);
+  const ABSENT = ["2026-11-14", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-21", "2026-11-22", "2026-11-23", "2026-11-24"];
+  const rows: Array<{ date: string }> = [];
+  for (let d = "2025-11-27"; d <= "2026-11-27"; d = day(d, 1)) if (!ABSENT.includes(d)) rows.push({ date: d });
+  assert.equal(rows.length, 358, "the production payload had 358 rows");
+  assert.deepEqual([7, 30, 90, 365].map((n) => sliceInclusive(rows, n).length), [3, 22, 82, 357],
+    "the four counts the production verification reported");
+  assert.deepEqual(missingDates(rows, 7), ABSENT.slice(4), "the four days absent from the week, by name");
+  assert.deepEqual(missingDates(rows, 30), ABSENT, "the eight days absent from the month, by name");
+  assert.deepEqual(missingDates(rows, 365), ABSENT, "and nothing older is absent");
+  assert.deepEqual(missingDates(rows, 3650), [], "All Time is not sliced, so it names nothing");
+  const complete = rows.concat(ABSENT.map((date) => ({ date }))).sort((a, b) => a.date.localeCompare(b.date));
+  assert.deepEqual(missingDates(complete, 365), [], "a complete calendar names no absent day");
+  assert.equal(sliceInclusive(complete, 7).length, 7, "and a week of it holds seven rows, not eight");
+
+  // The premise, pinned alongside: the rollup only has dates with data.
+  const schema = readFileSync(new URL("../lib/db/schema.sql", import.meta.url), "utf8");
+  const view = schema.slice(schema.indexOf("CREATE VIEW daily_rollup"));
+  const spine = view.slice(view.indexOf("FROM ("), view.indexOf(") d"));
+  assert.ok(!/generate_series/.test(spine), "the rollup must not invent a row per calendar day");
+});
+
+test(`[${ZONE}] the window investigation is GET-only and names every absent day against Shopify`, () => {
+  const inv = readFileSync(new URL("../scripts/investigate-window.mjs", import.meta.url), "utf8");
+  const code = inv.replace(/\/\*[\s\S]*?\*\//g, " ").split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
+  const methods = [...new Set([...code.matchAll(/method:\s*"([A-Z]+)"/g)].map((m) => m[1]))];
+  assert.deepEqual(methods, ["GET"], "a read-only investigation issues GET and nothing else");
+  for (const verb of ["POST", "PUT", "PATCH", "DELETE"]) assert.ok(!new RegExp(`"${verb}"`).test(code), `${verb} must not appear`);
+  assert.ok(!/writeFileSync|mkdirSync/.test(code), "it writes nothing to disk");
+  assert.match(code, /\/api\/admin\/reconcile\?start=/, "it must compare the store against a fresh Shopify read");
+  assert.match(code, /absent days/, "and name the absent days");
+  assert.match(code, /MISSING DATA — Shopify has orders, store has nothing/, "distinguishing missing data");
+  assert.match(code, /genuinely no Shopify orders that day/, "from a genuinely empty day");
+  assert.ok(!/console\.\w+\([^)]*\$\{cookie\}/.test(code) && !/say\([^)]*\$\{cookie\}/.test(code), "the cookie is never printed");
 });
