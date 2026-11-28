@@ -31,6 +31,13 @@ export type AirQualityDay = {
   pm25Peak: number | null;
   pm10Mean: number | null;
   category: string | null;
+  /**
+   * Hourly PM2.5 values behind the day's figures. The daily run keeps a day
+   * with 18 or more (today's later hours may not be in yet); a repair of
+   * finished days requires all 24, which the provider returns for every past
+   * day — 27 zones × 13 days checked on 28 Nov 2026.
+   */
+  hours: number;
 };
 
 type AirQualityResponse = {
@@ -119,6 +126,7 @@ async function fetchZone(zone: AirZone, startDate: string, endDate: string): Pro
         pm25Peak: round1(values.pm25.length ? Math.max(...values.pm25) : null),
         pm10Mean: round1(mean(values.pm10)),
         category: categoryForPm25(pm25Mean),
+        hours: values.pm25.length,
       };
     })
     .sort((a, b) => a.date.localeCompare(b.date));

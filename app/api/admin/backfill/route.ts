@@ -21,6 +21,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireSession, failure } from "@/lib/api/guard";
 import { recordSync } from "@/lib/db/client";
 import { CONNECTORS, CONNECTOR_NAMES, isConnector } from "@/lib/sync/registry";
+import { syncAirQuality } from "@/lib/sync/air-quality";
 import { daysBetween, isValidDate } from "@/lib/dashboard/range";
 
 export const dynamic = "force-dynamic";
@@ -38,6 +39,8 @@ export async function POST(request: NextRequest) {
       connector?: string;
       start?: string;
       end?: string;
+      /** Air quality only: refuse unless the range holds no rows at all. */
+      expectEmpty?: boolean;
     };
 
     // `isConnector` rather than `connector in CONNECTORS`, which was a bug:
@@ -73,7 +76,13 @@ export async function POST(request: NextRequest) {
 
     const began = Date.now();
     const result = await recordSync(`backfill:${connector}`, async () => {
-      const outcome = (await CONNECTORS[connector](start, end)) as
+      // An air-quality backfill is a repair of finished days, so it is strict:
+      // every zone, every date, all 24 hours, or nothing written. Only here —
+      // the scheduled run and rebuilds keep their own behaviour.
+      const run = connector === "air-quality"
+        ? (s: string, e: string) => syncAirQuality(s, e, { strict: true, expectEmpty: body.expectEmpty === true })
+        : CONNECTORS[connector];
+      const outcome = (await run(start, end)) as
         { rowsWritten?: number; warnings?: string[]; skipped?: boolean };
       return { result: outcome, rowsWritten: Number(outcome?.rowsWritten) || 0 };
     });

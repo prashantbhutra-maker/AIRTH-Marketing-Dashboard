@@ -13,7 +13,7 @@
 import type { SqlClient } from "./client";
 
 /** Postgres caps a statement at 65535 bound parameters; stay well clear. */
-const MAX_PARAMS = 30_000;
+export const MAX_PARAMS = 30_000;
 
 /**
  * A precondition that must still hold INSIDE each write transaction.

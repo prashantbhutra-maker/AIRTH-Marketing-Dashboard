@@ -40,7 +40,9 @@ export const CONNECTORS = {
     syncCommerce(start, end, { fence: options?.fence }),
   analytics: syncAnalytics,
   ads: syncAds,
-  "air-quality": syncAirQuality,
+  // Two arguments, as before: a rebuild's options are ignored and the sync is
+  // the scheduled run's lenient one. Strict repair is the manual backfill's alone.
+  "air-quality": (start: string, end: string) => syncAirQuality(start, end),
   /**
    * The start date is deliberately ignored.
    *
