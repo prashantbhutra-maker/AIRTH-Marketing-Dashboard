@@ -46,6 +46,33 @@ type ReportResponse = {
   rows?: ReportRow[];
   rowCount?: number;
   error?: { message?: string };
+  /** What GA4 says about the response itself. Returned on every report; read, not requested. */
+  metadata?: {
+    timeZone?: string;
+    currencyCode?: string;
+    dataLossFromOtherRow?: boolean;
+    subjectToThresholding?: boolean;
+    samplingMetadatas?: unknown[];
+  };
+};
+
+/**
+ * What GA4 said about one report, for a caller that must refuse incomplete data.
+ *
+ * Collected from the same response the rows come from — no extra request.
+ * `timeZone` is the property's reporting timezone, which is what the `date`
+ * dimension is expressed in; the dashboard's dates are Asia/Kolkata.
+ */
+export type ReportQuality = {
+  report: string;
+  timeZone: string | null;
+  /** Some rows were folded into "(other)" by GA4's cardinality limits. */
+  dataLossFromOtherRow: boolean;
+  /** GA4 withheld or thresholded some values. */
+  subjectToThresholding: boolean;
+  sampled: boolean;
+  rowCount: number;
+  rowsReceived: number;
 };
 
 function propertyId(): string {
@@ -70,11 +97,18 @@ async function runReport(options: {
   metrics: readonly string[];
   startDate: string;
   endDate: string;
+  /** Where to record what GA4 said about the response. Optional; nothing else changes. */
+  quality?: ReportQuality[];
+  report?: string;
 }): Promise<ReportRow[]> {
   const token = await getServiceAccountToken(ANALYTICS_SCOPE);
   const limit = 100_000;
   const rows: ReportRow[] = [];
   let offset = 0;
+  let reported = 0;
+  const seen: Omit<ReportQuality, "report" | "rowCount" | "rowsReceived"> = {
+    timeZone: null, dataLossFromOtherRow: false, subjectToThresholding: false, sampled: false,
+  };
 
   while (true) {
     const body = await requestJson<ReportResponse>({
@@ -100,10 +134,22 @@ async function runReport(options: {
     rows.push(...batch);
 
     const total = body.rowCount ?? rows.length;
+    reported = total;
+    const meta = body.metadata ?? {};
+    seen.timeZone = seen.timeZone ?? (typeof meta.timeZone === "string" ? meta.timeZone : null);
+    seen.dataLossFromOtherRow ||= meta.dataLossFromOtherRow === true;
+    seen.subjectToThresholding ||= meta.subjectToThresholding === true;
+    seen.sampled ||= Array.isArray(meta.samplingMetadatas) && meta.samplingMetadatas.length > 0;
     offset += batch.length;
     if (batch.length === 0 || offset >= total) break;
   }
 
+  options.quality?.push({
+    report: options.report ?? options.dimensions.join(","),
+    ...seen,
+    rowCount: reported,
+    rowsReceived: rows.length,
+  });
   return rows;
 }
 
@@ -116,8 +162,12 @@ export type SessionsDailyRow = {
   engaged: number;
 };
 
-export async function fetchSessionsDaily(startDate: string, endDate: string): Promise<SessionsDailyRow[]> {
-  const rows = await runReport({ dimensions: ["date"], metrics: METRICS_FULL, startDate, endDate });
+export async function fetchSessionsDaily(
+  startDate: string,
+  endDate: string,
+  quality?: ReportQuality[],
+): Promise<SessionsDailyRow[]> {
+  const rows = await runReport({ dimensions: ["date"], metrics: METRICS_FULL, startDate, endDate, quality, report: "daily" });
   return rows.map((row) => ({
     date: isoFromCompact(row.dimensionValues?.[0]?.value ?? ""),
     sessions: num(row.metricValues?.[0]?.value),
@@ -141,12 +191,18 @@ export type GeoSessionRow = {
  * "Mumbai" exists in more than one country, and merging them corrupts the city
  * conversion ranking this feeds.
  */
-export async function fetchGeoSessions(startDate: string, endDate: string): Promise<GeoSessionRow[]> {
+export async function fetchGeoSessions(
+  startDate: string,
+  endDate: string,
+  quality?: ReportQuality[],
+): Promise<GeoSessionRow[]> {
   const rows = await runReport({
     dimensions: ["date", "country", "region", "city"],
     metrics: METRICS_STANDARD,
     startDate,
     endDate,
+    quality,
+    report: "geography",
   });
 
   return rows.map((row) => ({
@@ -167,12 +223,18 @@ export type TrafficSessionRow = {
   sessions: number;
 };
 
-export async function fetchTrafficSessions(startDate: string, endDate: string): Promise<TrafficSessionRow[]> {
+export async function fetchTrafficSessions(
+  startDate: string,
+  endDate: string,
+  quality?: ReportQuality[],
+): Promise<TrafficSessionRow[]> {
   const rows = await runReport({
     dimensions: ["date", "sessionSource", "sessionMedium", "sessionCampaignName", "landingPage"],
     metrics: METRICS_STANDARD,
     startDate,
     endDate,
+    quality,
+    report: "traffic",
   });
 
   return rows.map((row) => ({

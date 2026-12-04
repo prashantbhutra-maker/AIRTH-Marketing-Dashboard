@@ -51,7 +51,34 @@ export type WriteFence = {
   check: { text: string; values: Array<string | number | boolean | null> };
   /** Plain language, for the error a person reads. */
   what: string;
+  /**
+   * Statements run BEFORE the fence in the same transaction — a `SET LOCAL
+   * lock_timeout` and a `LOCK TABLE`, so no other session can write between
+   * the fence's check and the commit. Absent for the rebuild, whose fence is a
+   * row it owns.
+   */
+  before?: Statement[];
+  /**
+   * Statements run LAST in the same transaction, after the write — e.g. a
+   * repair recording what it left, so that record and the rows it describes
+   * commit together or not at all.
+   */
+  after?: Statement[];
 };
+
+/** One parameterised statement. */
+export type Statement = { text: string; values: Array<string | number | boolean | null> };
+
+/** The fence's statements, in transaction order, around a write. */
+function fencedStatements(fence: WriteFence | undefined, write: Statement[]): Statement[] {
+  if (!fence) return write;
+  return [
+    ...(fence.before ?? []),
+    { text: fence.text, values: fence.values },
+    ...write,
+    ...(fence.after ?? []),
+  ];
+}
 
 /** Thrown when a write was refused because its precondition had gone. */
 export class WriteFenceLostError extends Error {
@@ -186,10 +213,8 @@ export async function upsert(sql: SqlClient, options: UpsertOptions): Promise<nu
      * as it was means every scheduled sync behaves identically to before.
      */
     if (fence) {
-      await fenced(sql, fence, () => sql.transaction((txn) => [
-        txn.query(fence.text, fence.values),
-        txn.query(statement, values),
-      ]));
+      await fenced(sql, fence, () => sql.transaction((txn) =>
+        fencedStatements(fence, [{ text: statement, values }]).map((s) => txn.query(s.text, s.values))));
     } else {
       await sql.query(statement, values);
     }
@@ -477,19 +502,15 @@ export async function replaceRange(
     // One request, one transaction: the delete and every insert for these
     // dates commit together or not at all.
     await fenced(sql, fence, () => sql.transaction((txn) => {
-      // First, so the delete cannot commit without it.
-      const queries = fence ? [txn.query(fence.text, fence.values)] : [];
-      queries.push(
-        txn.query(
-          deleteSql,
-          scope ? [partition.from, partition.to, scope.value] : [partition.from, partition.to],
-        ),
-      );
+      // The fence first, so the delete cannot commit without it.
+      const write: Statement[] = [{
+        text: deleteSql,
+        values: scope ? [partition.from, partition.to, scope.value] : [partition.from, partition.to],
+      }];
       for (let at = 0; at < partition.rows.length; at += perChunk) {
-        const { text, values } = insertFor(partition.rows.slice(at, at + perChunk));
-        queries.push(txn.query(text, values));
+        write.push(insertFor(partition.rows.slice(at, at + perChunk)));
       }
-      return queries;
+      return fencedStatements(fence, write).map((s) => txn.query(s.text, s.values));
     }));
     written += partition.rows.length;
   }
@@ -681,20 +702,18 @@ export async function replaceSharedRange(
     const perChunk = Math.max(1, Math.floor(MAX_PARAMS / columns.length));
     const bounds = [partition.from, partition.to];
     await fenced(sql, fence, () => sql.transaction((txn) => {
-      // First, so neither the reset nor the delete can commit without it.
-      const queries = fence ? [txn.query(fence.text, fence.values)] : [];
-      queries.push(
-        txn.query(resetSql, bounds),
-        txn.query(deleteSql, bounds),
-      );
+      // The fence first, so neither the reset nor the delete can commit without it.
+      const write: Statement[] = [
+        { text: resetSql, values: bounds },
+        { text: deleteSql, values: bounds },
+      ];
       for (let at = 0; at < partition.rows.length; at += perChunk) {
-        const { text, values } = insertFor(partition.rows.slice(at, at + perChunk));
-        queries.push(txn.query(text, values));
+        write.push(insertFor(partition.rows.slice(at, at + perChunk)));
       }
       // Last, so it sees the inserts. Inside the transaction, so a row is
       // never observed emptied-but-not-yet-removed.
-      queries.push(txn.query(dropEmptySql, bounds));
-      return queries;
+      write.push({ text: dropEmptySql, values: bounds });
+      return fencedStatements(fence, write).map((s) => txn.query(s.text, s.values));
     }));
     written += partition.rows.length;
   }
@@ -704,4 +723,114 @@ export async function replaceSharedRange(
   }
 
   return written;
+}
+
+// ===========================================================================
+// One transaction for a whole range
+// ===========================================================================
+
+/**
+ * The most one transaction may carry.
+ *
+ * Neon's HTTP endpoint runs every statement of a non-interactive transaction
+ * from one request body, documented at 64 MB. These limits sit well inside it,
+ * so a request is never refused for its size after the work of building it:
+ * 300,000 bound values is several times the largest realistic GA4 repair (ten
+ * days of city and landing-page rows), and 16 MB of JSON is a quarter of the
+ * documented ceiling.
+ *
+ * Beyond either limit the write is refused whole, before anything is sent.
+ * Splitting it silently would be the one outcome this exists to prevent: a
+ * range half-replaced and reported as done.
+ */
+export const MAX_TRANSACTION_VALUES = 300_000;
+export const MAX_TRANSACTION_BYTES = 16 * 1024 * 1024;
+
+/** Refused before sending: the range is too large to replace in one transaction. Nothing was written. */
+export class TransactionTooLargeError extends Error {
+  constructor(what: string, values: number, bytes: number) {
+    super(
+      `${what}: refused before writing anything. One transaction would carry ${values} values ` +
+      `(${(bytes / 1024 / 1024).toFixed(1)} MB), beyond the ${MAX_TRANSACTION_VALUES}-value / ` +
+      `${MAX_TRANSACTION_BYTES / 1024 / 1024} MB limit for an all-or-nothing write. Use a shorter range.`,
+    );
+    this.name = "TransactionTooLargeError";
+  }
+}
+
+/**
+ * Chunked `INSERT ... ON CONFLICT` statements, built but not sent.
+ * The same SQL `upsert()` sends, for inclusion in a larger transaction.
+ */
+export function insertStatements(options: Omit<UpsertOptions, "fence">): Statement[] {
+  const { table, columns, conflict, rows, touchColumn = "synced_at", updateColumns } = options;
+  for (const name of [table, ...columns, ...conflict, ...(updateColumns ?? [])]) {
+    if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`Unsafe identifier: ${name}`);
+  }
+  const updatable = (updateColumns ?? columns).filter(
+    (column) => !conflict.includes(column) && column !== touchColumn,
+  );
+  const setClause = [
+    ...updatable.map((column) => `${column} = EXCLUDED.${column}`),
+    ...(touchColumn && !columns.includes(touchColumn) ? [`${touchColumn} = now()`] : []),
+  ].join(", ");
+  const perChunk = Math.max(1, Math.floor(MAX_PARAMS / columns.length));
+  const out: Statement[] = [];
+  for (let at = 0; at < rows.length; at += perChunk) {
+    const values: Array<string | number | boolean | null> = [];
+    const placeholders = rows.slice(at, at + perChunk)
+      .map((row) => `(${row.map((value) => { values.push(value); return `$${values.length}`; }).join(", ")})`)
+      .join(", ");
+    out.push({
+      text:
+        `INSERT INTO ${table} (${columns.join(", ")}) VALUES ${placeholders} ` +
+        `ON CONFLICT (${conflict.join(", ")}) ` +
+        (setClause ? `DO UPDATE SET ${setClause}` : "DO NOTHING"),
+      values,
+    });
+  }
+  return out;
+}
+
+/**
+ * Commits a list of statements as ONE transaction: every statement or none.
+ *
+ * Checked for size before anything is sent. A fence, when given, wraps the
+ * write exactly as it does everywhere else in this file: its `before`
+ * statements, its check, the write, its `after` statements.
+ *
+ * Errors are rethrown as they came. Whether a failure is definite (Postgres
+ * said so, and rolled the transaction back) or unknown (the reply never
+ * arrived) is the caller's question — see `isDefiniteDatabaseFailure`.
+ */
+export async function commitInOneTransaction(
+  sql: SqlClient,
+  write: Statement[],
+  options: { what: string; fence?: WriteFence },
+): Promise<void> {
+  const statements = fencedStatements(options.fence, write);
+  const values = statements.reduce((sum, s) => sum + s.values.length, 0);
+  const bytes = Buffer.byteLength(JSON.stringify(statements.map((s) => ({ query: s.text, params: s.values }))));
+  if (values > MAX_TRANSACTION_VALUES || bytes > MAX_TRANSACTION_BYTES) {
+    throw new TransactionTooLargeError(options.what, values, bytes);
+  }
+  await fenced(sql, options.fence, () =>
+    sql.transaction((txn) => statements.map((s) => txn.query(s.text, s.values))));
+}
+
+/**
+ * Whether a failed write is KNOWN not to have committed.
+ *
+ * True only when the write was refused before sending, or Postgres itself
+ * reported an error — it then aborted the transaction, so nothing in it was
+ * kept. Anything else (a timeout, a dropped connection, a 5xx from the HTTP
+ * endpoint, a reply that never arrived) may have happened after the commit,
+ * and must be treated as an unknown outcome: re-read, never retry.
+ */
+export function isDefiniteDatabaseFailure(error: unknown): boolean {
+  if (error instanceof TransactionTooLargeError) return true;
+  const inner = error instanceof WriteFenceLostError ? error.cause : error;
+  if (error instanceof WriteFenceLostError && inner === undefined) return true;
+  const code = (inner as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^[0-9A-Z]{5}$/.test(code);
 }

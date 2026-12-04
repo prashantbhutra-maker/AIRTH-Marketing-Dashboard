@@ -187,9 +187,15 @@ export async function syncCommerce(
      * not (a backfill or rebuild month runs under its own budget).
      */
     fetchBudgetMs?: number;
+    /**
+     * A Shopify repair: Shiprocket is not fetched and none of its rows are
+     * touched. Its result is reported as not fetched, never as an empty
+     * success — an empty success would clear the range's Shiprocket rows.
+     */
+    skipShiprocket?: boolean;
   } = {},
 ): Promise<CommerceSyncResult> {
-  const { fence, fetchBudgetMs } = options;
+  const { fence, fetchBudgetMs, skipShiprocket = false } = options;
   // A database problem throws out of here rather than looking like a skip.
   const lease = await acquireLease(COMMERCE_LEASE, LEASE_MINUTES);
   if (!lease) {
@@ -203,7 +209,7 @@ export async function syncCommerce(
     };
   }
   try {
-    return await runCommerceSync(startDate, endDate, fence, fetchBudgetMs);
+    return await runCommerceSync(startDate, endDate, fence, fetchBudgetMs, skipShiprocket);
   } finally {
     // Always, including on a throw: a lease kept after a failure would block
     // every later run until it expired.
@@ -216,6 +222,7 @@ async function runCommerceSync(
   endDate: string,
   fence?: WriteFence,
   fetchBudgetMs?: number,
+  skipShiprocket = false,
 ): Promise<CommerceSyncResult> {
   const sql = requireSql();
   const anomalies = { negativeNet: 0, editedAndRefunded: 0, orders: [] as string[] };
@@ -230,7 +237,9 @@ async function runCommerceSync(
   // function being stopped with nothing recorded.
   const [shiprocketResult, shopifyResult] = await settleWithDeadlines(
     fetchBudgetMs,
-    (signal) => (shiprocket.configured() ? shiprocket.fetchOrders(startDate, endDate, undefined, signal) : Promise.resolve([])),
+    (signal) => skipShiprocket
+      ? Promise.reject(new Error("not fetched — this repair replaces Shopify's rows only, so Shiprocket's are left exactly as they are"))
+      : shiprocket.configured() ? shiprocket.fetchOrders(startDate, endDate, undefined, signal) : Promise.resolve([]),
     (signal) => (shopify.configured() ? shopify.fetchOrders(startDate, endDate, { signal }) : Promise.resolve([])),
   );
 

@@ -38,8 +38,10 @@ export type ConnectorOptions = { fence?: WriteFence };
 export const CONNECTORS = {
   commerce: (start: string, end: string, options?: ConnectorOptions) =>
     syncCommerce(start, end, { fence: options?.fence }),
-  analytics: syncAnalytics,
-  ads: syncAds,
+  // Two arguments only: these now accept repair options (strict, a backup
+  // fence), and the rebuild's own fence must keep being ignored by them.
+  analytics: (start: string, end: string) => syncAnalytics(start, end),
+  ads: (start: string, end: string) => syncAds(start, end),
   // Two arguments, as before: a rebuild's options are ignored and the sync is
   // the scheduled run's lenient one. Strict repair is the manual backfill's alone.
   "air-quality": (start: string, end: string) => syncAirQuality(start, end),

@@ -22,6 +22,8 @@ import { requireSession, failure } from "@/lib/api/guard";
 import { recordSync } from "@/lib/db/client";
 import { CONNECTORS, CONNECTOR_NAMES, isConnector } from "@/lib/sync/registry";
 import { syncAirQuality } from "@/lib/sync/air-quality";
+import { runCommerceBackfill, runGuardedRepair } from "@/lib/sync/backfill-run";
+import type { RepairKind } from "@/lib/sync/repair-guard";
 import { daysBetween, isValidDate } from "@/lib/dashboard/range";
 
 export const dynamic = "force-dynamic";
@@ -41,6 +43,11 @@ export async function POST(request: NextRequest) {
       end?: string;
       /** Air quality only: refuse unless the range holds no rows at all. */
       expectEmpty?: boolean;
+      /**
+       * Commerce, ads or analytics: an approved repair, tied to the exact-row
+       * backup of this id (ops/…/A-backup.sql). Strict, guarded, never retried.
+       */
+      backupId?: string;
     };
 
     // `isConnector` rather than `connector in CONNECTORS`, which was a bug:
@@ -75,7 +82,21 @@ export async function POST(request: NextRequest) {
     }
 
     const began = Date.now();
-    const result = await recordSync(`backfill:${connector}`, async () => {
+
+    // An approved repair: its own path, which reports committed, refused,
+    // partial or unknown — never a bare success over a range it did not finish.
+    if (body.backupId !== undefined) {
+      const report = await runGuardedRepair(connector as RepairKind, start, end, String(body.backupId));
+      return NextResponse.json(report.body, { status: report.status });
+    }
+
+    // Commerce is bounded: Shiprocket's walk gets the same fetch budget the
+    // scheduled run gives it, on its own deadline, and its outcome is recorded
+    // as backfill:shiprocket. Unbounded, a slow Shiprocket held the function
+    // until Vercel stopped it — before any write, with the run left 'running'.
+    const result = connector === "commerce"
+      ? await runCommerceBackfill(start, end)
+      : await recordSync(`backfill:${connector}`, async () => {
       // An air-quality backfill is a repair of finished days, so it is strict:
       // every zone, every date, all 24 hours, or nothing written. Only here —
       // the scheduled run and rebuilds keep their own behaviour.

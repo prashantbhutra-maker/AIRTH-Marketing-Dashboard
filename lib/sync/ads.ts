@@ -10,7 +10,8 @@
  */
 
 import { requireSql } from "@/lib/db/client";
-import { upsert, clearRange } from "@/lib/db/upsert";
+import { upsert, clearRange, insertStatements, commitInOneTransaction, type Statement, type WriteFence } from "@/lib/db/upsert";
+import { RepairRefusedError } from "./repair-guard";
 import * as meta from "@/lib/connectors/meta";
 import * as googleAds from "@/lib/connectors/google-ads";
 import { fetchAttribution, type VerifiedAttribution } from "./commerce";
@@ -64,11 +65,69 @@ function apportion<T extends { date: string; spend: number }>(
   });
 }
 
-export async function syncAds(startDate: string, endDate: string): Promise<AdsSyncResult> {
+export type AdsSyncOptions = {
+  /**
+   * A Meta repair: every date present, campaign spend adding up to account
+   * spend, attribution actually fetched — or nothing is written. Google is not
+   * touched. The scheduled run never sets this.
+   */
+  strict?: boolean;
+  /** Ties the Meta write to an exact-row backup (see repair-guard.ts). */
+  fence?: WriteFence;
+};
+
+/** Everything that stops a Meta repair, as sentences. Exported for testing without a network. */
+export function metaRepairProblems(
+  daily: meta.MetaDailyRow[],
+  campaigns: meta.MetaCampaignRow[],
+  startDate: string,
+  endDate: string,
+): string[] {
+  const problems: string[] = [];
+  const inRange = (date: string) => /^\d{4}-\d{2}-\d{2}$/.test(date) && date >= startDate && date <= endDate;
+  const accountSpend = new Map<string, number>();
+  const perDate = new Map<string, number>();
+  for (const row of daily) {
+    if (!inRange(row.date)) { problems.push(`Meta returned ${row.date || "(no date)"}, outside the range`); continue; }
+    const key = `${row.date}|${row.accountId}`;
+    if (accountSpend.has(key)) problems.push(`Meta returned ${row.date} twice for account ${row.accountId}`);
+    accountSpend.set(key, row.spend);
+    perDate.set(row.date, (perDate.get(row.date) ?? 0) + row.spend);
+  }
+  const campaignSpend = new Map<string, number>();
+  for (const row of campaigns) {
+    if (!inRange(row.date)) { problems.push(`Meta campaigns returned ${row.date || "(no date)"}, outside the range`); continue; }
+    const key = `${row.date}|${row.accountId}`;
+    campaignSpend.set(key, (campaignSpend.get(key) ?? 0) + row.spend);
+  }
+  for (let d = new Date(`${startDate}T00:00:00Z`); d <= new Date(`${endDate}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + 1)) {
+    const date = d.toISOString().slice(0, 10);
+    if (!((perDate.get(date) ?? 0) > 0)) problems.push(`${date}: Meta returned no spend`);
+  }
+  for (const key of new Set([...accountSpend.keys(), ...campaignSpend.keys()])) {
+    const account = accountSpend.get(key) ?? 0;
+    const parts = campaignSpend.get(key) ?? 0;
+    // The ad-level rows are the account's spend broken down; they must add up.
+    if (Math.abs(account - parts) > 1) {
+      const [date, id] = key.split("|");
+      problems.push(`${date}: account ${id} spent ${account.toFixed(2)} but its ads add up to ${parts.toFixed(2)}`);
+    }
+  }
+  return problems;
+}
+
+export async function syncAds(
+  startDate: string,
+  endDate: string,
+  options: AdsSyncOptions = {},
+): Promise<AdsSyncResult> {
   const sql = requireSql();
   const platforms: AdsSyncResult["platforms"] = [];
   const warnings: string[] = [];
   let rowsWritten = 0;
+  const strict = options.strict === true;
+  const what = `Meta ${startDate} to ${endDate}`;
+  if (strict && !meta.configured()) throw new RepairRefusedError(`${what} repair`, ["Meta is not configured"]);
 
   // Fetched once and shared: both platforms attribute against the same orders,
   // and Shopify's order history is the slowest call in this job.
@@ -76,6 +135,13 @@ export async function syncAds(startDate: string, endDate: string): Promise<AdsSy
   try {
     attribution = await fetchAttribution(startDate, endDate);
   } catch (error) {
+    // A repair exists to correct the attributed revenue as much as the spend;
+    // writing zeros for it would be the error it was meant to fix.
+    if (strict) {
+      throw new RepairRefusedError(`${what} repair`, [
+        `Shopify attribution could not be read — ${error instanceof Error ? error.message : String(error)}`,
+      ]);
+    }
     // Without attribution, spend is still worth recording — the screens will
     // simply show zero verified revenue rather than nothing at all.
     console.error("[sync:ads] attribution unavailable:", error);
@@ -83,54 +149,109 @@ export async function syncAds(startDate: string, endDate: string): Promise<AdsSy
 
   // ---------------------------------------------------------------- meta
   if (meta.configured()) {
+    let daily: meta.MetaDailyRow[];
+    let campaigns: meta.MetaCampaignRow[];
     try {
-      const [daily, campaigns] = await Promise.all([
+      [daily, campaigns] = await Promise.all([
         meta.fetchAccountDaily(startDate, endDate),
         meta.fetchCampaignDaily(startDate, endDate),
       ]);
-
-      const dailyVerified = apportion(daily, attribution, "meta");
-      await clearRange(sql, "platform_daily", startDate, endDate, { column: "platform", value: "meta" });
-      rowsWritten += await upsert(sql, {
-        table: "platform_daily",
-        columns: [
-          "date", "platform", "account_id", "spend", "impressions", "clicks",
-          "verified_orders", "verified_revenue",
-        ],
-        conflict: ["date", "platform", "account_id"],
-        rows: dailyVerified.map((row) => [
-          row.date, "meta", row.accountId, row.spend, row.impressions, row.clicks,
-          row.verifiedOrders, row.verifiedRevenue,
-        ]),
-      });
-
-      const campaignVerified = apportion(campaigns, attribution, "meta");
-      await clearRange(sql, "campaign_daily", startDate, endDate, { column: "platform", value: "meta" });
-      rowsWritten += await upsert(sql, {
-        table: "campaign_daily",
-        columns: [
-          "date", "platform", "account_id", "campaign_id", "campaign_name",
-          "adset_id", "adset_name", "ad_id", "ad_name",
-          "spend", "impressions", "clicks", "verified_orders", "verified_revenue",
-        ],
-        conflict: ["date", "platform", "account_id", "campaign_id", "adset_id", "ad_id"],
-        rows: campaignVerified.map((row) => [
-          row.date, "meta", row.accountId, row.campaignId, row.campaignName,
-          row.adsetId, row.adsetName, row.adId, row.adName,
-          row.spend, row.impressions, row.clicks, row.verifiedOrders, row.verifiedRevenue,
-        ]),
-      });
-
-      platforms.push({ platform: "meta", days: daily.length, campaigns: campaigns.length });
     } catch (error) {
-      platforms.push({
-        platform: "meta",
-        days: 0,
-        campaigns: 0,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      if (strict) {
+        throw new RepairRefusedError(`${what} repair`, [`Meta could not be read — ${error instanceof Error ? error.message : String(error)}`]);
+      }
+      daily = [];
+      campaigns = [];
+      platforms.push({ platform: "meta", days: 0, campaigns: 0, error: error instanceof Error ? error.message : String(error) });
+    }
+
+    const fetchedMeta = !platforms.some((entry) => entry.platform === "meta");
+    if (fetchedMeta && strict) {
+      const problems = metaRepairProblems(daily, campaigns, startDate, endDate);
+      if (problems.length) throw new RepairRefusedError(`${what} repair`, problems);
+    }
+
+    // An empty answer over a range that holds Meta rows is a truncated
+    // response, not a sudden end to advertising. Before, it deleted the range;
+    // now it is refused and the stored rows stand.
+    let emptyOverStored = false;
+    if (fetchedMeta && daily.length === 0) {
+      const held = (await sql.query(
+        `SELECT count(*)::int AS n FROM platform_daily WHERE platform = 'meta' AND date BETWEEN $1::date AND $2::date`,
+        [startDate, endDate],
+      )) as Array<{ n?: unknown }>;
+      const n = Number(held?.[0]?.n);
+      if (!Number.isFinite(n) || n > 0) {
+        emptyOverStored = true;
+        platforms.push({
+          platform: "meta", days: 0, campaigns: 0,
+          error: `Meta returned nothing for ${startDate}..${endDate}, which holds spend; the stored rows were left as they are.`,
+        });
+      }
+    }
+
+    if (fetchedMeta && !emptyOverStored) {
+      // Built in full, then sent as ONE transaction: both tables' rows for the
+      // range are replaced together or not at all. Until 28 Nov 2026 this was a
+      // delete and an insert per table, four requests, and a failure after a
+      // delete left the range without spend.
+      const dailyVerified = apportion(daily, attribution, "meta");
+      const campaignVerified = apportion(campaigns, attribution, "meta");
+      const write: Statement[] = [
+        {
+          text: `DELETE FROM platform_daily WHERE date BETWEEN $1::date AND $2::date AND platform = 'meta'`,
+          values: [startDate, endDate],
+        },
+        ...insertStatements({
+          table: "platform_daily",
+          columns: [
+            "date", "platform", "account_id", "spend", "impressions", "clicks",
+            "verified_orders", "verified_revenue",
+          ],
+          conflict: ["date", "platform", "account_id"],
+          rows: dailyVerified.map((row) => [
+            row.date, "meta", row.accountId, row.spend, row.impressions, row.clicks,
+            row.verifiedOrders, row.verifiedRevenue,
+          ]),
+        }),
+        {
+          text: `DELETE FROM campaign_daily WHERE date BETWEEN $1::date AND $2::date AND platform = 'meta'`,
+          values: [startDate, endDate],
+        },
+        ...insertStatements({
+          table: "campaign_daily",
+          columns: [
+            "date", "platform", "account_id", "campaign_id", "campaign_name",
+            "adset_id", "adset_name", "ad_id", "ad_name",
+            "spend", "impressions", "clicks", "verified_orders", "verified_revenue",
+          ],
+          conflict: ["date", "platform", "account_id", "campaign_id", "adset_id", "ad_id"],
+          rows: campaignVerified.map((row) => [
+            row.date, "meta", row.accountId, row.campaignId, row.campaignName,
+            row.adsetId, row.adsetName, row.adId, row.adName,
+            row.spend, row.impressions, row.clicks, row.verifiedOrders, row.verifiedRevenue,
+          ]),
+        }),
+      ];
+      if (strict) {
+        // Any failure here is the caller's to classify: definite or unknown.
+        await commitInOneTransaction(sql, write, { what, fence: options.fence });
+        rowsWritten += dailyVerified.length + campaignVerified.length;
+        platforms.push({ platform: "meta", days: daily.length, campaigns: campaigns.length });
+      } else {
+        try {
+          await commitInOneTransaction(sql, write, { what });
+          rowsWritten += dailyVerified.length + campaignVerified.length;
+          platforms.push({ platform: "meta", days: daily.length, campaigns: campaigns.length });
+        } catch (error) {
+          platforms.push({ platform: "meta", days: 0, campaigns: 0, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
     }
   }
+
+  // A Meta repair touches Meta's rows and nothing else.
+  if (strict) return { rowsWritten, platforms, warnings };
 
   // ---------------------------------------------------------- google ads
   if (googleAds.configured()) {

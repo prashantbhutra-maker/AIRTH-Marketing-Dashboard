@@ -130,9 +130,19 @@ test(`[${ZONE}] every write names the channel in both its columns and its key`, 
   // invariant is about the write, not about which helper performs it. Matching
   // only upsert() meant this assertion stopped seeing a table the moment that
   // table was made atomic.
-  const upserts = [...source.matchAll(
-    /(?:upsert|replaceRange|replaceSharedRange)\(sql, \{\s*table: "(\w+)",\s*columns: \[([\s\S]*?)\],\s*conflict: \[([\s\S]*?)\],/g,
-  )];
+  // And GA4's half of the shared tables, which since 28 Nov 2026 is built as
+  // statements for one transaction (ga4HalfStatements) rather than sent by a helper.
+  const upserts = [
+    ...source.matchAll(
+      /(?:upsert|replaceRange|replaceSharedRange)\(sql, \{\s*table: "(\w+)",\s*columns: \[([\s\S]*?)\],\s*conflict: \[([\s\S]*?)\],/g,
+    ),
+    ...source.matchAll(
+      /ga4HalfStatements\("(\w+)", startDate, endDate, \{\s*columns: \[([\s\S]*?)\],\s*conflict: \[([\s\S]*?)\],/g,
+    ),
+    ...source.matchAll(
+      /insertStatements\(\{\s*table: "(\w+)",\s*columns: \[([\s\S]*?)\],\s*conflict: \[([\s\S]*?)\],/g,
+    ),
+  ];
 
   assert.ok(upserts.length >= 6, `expected to find the upserts, found ${upserts.length}`);
   for (const [, table, columns, conflict] of upserts) {
