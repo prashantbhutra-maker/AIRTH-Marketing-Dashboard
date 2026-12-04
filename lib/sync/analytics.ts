@@ -85,6 +85,9 @@ export function datesBetween(startDate: string, endDate: string): string[] {
   return out;
 }
 
+/** GA4 names India's zone by its older IANA spelling; the clock is the same. */
+const SAME_CLOCK = new Set<string | null>([REPORTING_TIME_ZONE, "Asia/Calcutta"]);
+
 type Fetched = {
   daily: PromiseSettledResult<ga4.SessionsDailyRow[]>;
   geo: PromiseSettledResult<ga4.GeoSessionRow[]>;
@@ -113,7 +116,7 @@ export function ga4RepairProblems(fetched: Fetched, startDate: string, endDate: 
     const ok = (report === "daily" ? fetched.daily : report === "geography" ? fetched.geo : fetched.traffic).status === "fulfilled";
     if (!ok) continue;
     if (!q) { problems.push(`no response metadata for the ${report} report`); continue; }
-    if (q.timeZone !== REPORTING_TIME_ZONE) {
+    if (!SAME_CLOCK.has(q.timeZone)) {
       problems.push(`the ${report} report is in timezone ${q.timeZone ?? "(not stated)"}, not ${REPORTING_TIME_ZONE}, so its dates are not the dashboard's dates`);
     }
     if (q.dataLossFromOtherRow) problems.push(`the ${report} report folded rows into "(other)"`);

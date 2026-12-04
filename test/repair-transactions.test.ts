@@ -301,6 +301,15 @@ test(`[${ZONE}] GA4 repair: three tables in ONE transaction, read back date by d
   for (const table of ["commerce_daily", "order_geo_daily", "platform_daily", "campaign_daily"]) assert.deepEqual(after[table], before[table], table);
 });
 
+test(`[${ZONE}] GA4 repair: "Asia/Calcutta", GA4's own name for India's zone, is accepted`, async (t) => {
+  if (skip(t)) return;
+  await seed();
+  await backup("ga4-13-14", "analytics", "2026-11-13", "2026-11-14");
+  ga4Behaviour = () => ({ timeZone: "Asia/Calcutta" });
+  const report = await repair("analytics", "ga4-13-14");
+  assert.equal(report.status, 200, JSON.stringify(report.body));
+});
+
 for (const [label, arrange, problem] of [
   ["GA4 reports in another timezone", () => { ga4Behaviour = () => ({ timeZone: "America/Los_Angeles" }); }, /timezone America\/Los_Angeles, not Asia\/Kolkata/],
   ["GA4 thresholds the report", () => { ga4Behaviour = () => ({ thresholded: true }); }, /subject to GA4 thresholding/],
