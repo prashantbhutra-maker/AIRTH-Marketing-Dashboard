@@ -107,9 +107,11 @@ test(`[${ZONE}] the volume guard is applied before anything is written`, () => {
   // protection at all, so the ordering is asserted.
   const sync = readFileSync(new URL("../lib/sync/commerce.ts", import.meta.url), "utf8");
   const guardAt = sync.indexOf("suspiciousDrop(comparable");
-  const firstClearAt = sync.indexOf("clearRange(sql,");
-  assert.ok(guardAt > 0 && firstClearAt > 0);
-  assert.ok(guardAt < firstClearAt, "the guard must run before the first clear");
+  // Every clear now happens inside a replace, in the write's own transaction.
+  assert.equal(sync.indexOf("clearRange(sql,"), -1, "no delete is sent apart from its write");
+  const firstWriteAt = sync.indexOf("await replaceRange(sql,");
+  assert.ok(guardAt > 0 && firstWriteAt > 0);
+  assert.ok(guardAt < firstWriteAt, "the guard must run before the first write");
 
   // Both sides must be counted over the same calendar window. The Shopify
   // search deliberately runs a day early and two days late, so counting the

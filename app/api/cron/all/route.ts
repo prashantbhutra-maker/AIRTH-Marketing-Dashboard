@@ -41,7 +41,7 @@ const DEFAULT_DAYS = 3;
  * looked at again, so that day's revenue stayed as first recorded — permanently
  * overstated, and no error anywhere to show for it.
  *
- * Fourteen days measured at 18.5s against a 60s limit, so the room is there.
+ * Shopify alone answers fourteen days in about two seconds.
  */
 const COMMERCE_DAYS = 14;
 
@@ -67,15 +67,10 @@ const CRON_MARGIN_MS = 6_000;
  * what is left beyond its own 15s minimum. The budget is what the limit leaves
  * after the margin and this allowance: 60 − 6 − 24 = 30 seconds.
  *
- * Why a budget at all: a 14-day Shopify fetch measured 1.8s on 27 November
- * 2026, but Shiprocket walks its orders newest-first, a hundred a page, with a
- * pause between pages and thirty seconds per attempt, and nothing bounded the
- * walk. When Diwali volume arrived it stopped fitting, and from 13 November
- * every scheduled run was stopped inside the commerce step — before it could
- * record anything, so nothing after it ran, and every table's delivery age
- * stayed fresh on the dashboard's own page-view refresh. Each fetch now runs
- * under its own deadline: a slow one fails cleanly and alone, its rows are left
- * as they were, and the rest of the run goes ahead.
+ * Why a budget at all: until December 2026 Shiprocket's page walk ran here too,
+ * unbounded, and from 13 November every scheduled run was stopped inside this
+ * step before it could record anything. Shiprocket now has its own job; the
+ * deadline stays, so a slow Shopify fails cleanly and the rest goes ahead.
  */
 const AFTER_FETCH_ALLOWANCE_MS = 24_000;
 const COMMERCE_FETCH_BUDGET_MS = CRON_LIMIT_MS - CRON_MARGIN_MS - AFTER_FETCH_ALLOWANCE_MS;
@@ -140,7 +135,6 @@ export async function GET(request: NextRequest) {
   // and it cost a diagnosis to notice.
   type StepResult = {
     rowsWritten?: number; officialFailed?: boolean; warnings?: string[]; skipped?: boolean;
-    shiprocketError?: string | null; shiprocketOrders?: number;
   };
   const step = async (name: string, work: () => Promise<StepResult | unknown>): Promise<StepResult | undefined> => {
     if (!force && (await succeededWithin(name, FRESH_HOURS))) {
@@ -183,23 +177,10 @@ export async function GET(request: NextRequest) {
 
   // Commerce first — ad attribution reads the orders it writes.
   const commerceStart = shiftDays(endDate, -(Math.max(days, COMMERCE_DAYS) - 1));
-  const commerce = await step("commerce", () =>
+  await step("commerce", () =>
     syncCommerce(commerceStart, endDate, { fetchBudgetMs: COMMERCE_FETCH_BUDGET_MS }));
-  // Shiprocket's result under its own name. A commerce run that wrote Shopify's
-  // rows and lost Shiprocket's was recorded as plain 'ok', which is how a
-  // Shiprocket outage stays invisible; the official figures are unaffected, so
-  // the run is still ok, and this row says the rest.
-  if (commerce && !skipped.has("commerce")) {
-    const reason = commerce.shiprocketError;
-    if (reason) {
-      await recordSync("shiprocket", async () => { throw new Error(reason); }).catch(() => undefined);
-      outcome.shiprocket = `failed — ${reason.slice(0, 160)}`;
-    } else {
-      await recordSync("shiprocket", async () => ({ result: undefined, rowsWritten: Number(commerce.shiprocketOrders) || 0 }))
-        .catch((error) => console.error("[cron:all] could not record shiprocket:", error));
-      outcome.shiprocket = "ok";
-    }
-  }
+  // Shiprocket is not here. Its page walk can take minutes, so it has a job of
+  // its own (app/api/cron/shiprocket) and cannot hold any of this up.
   await Promise.all([
     step("analytics", () => syncAnalytics(startDate, endDate)),
     step("ads", () => syncAds(startDate, endDate)),

@@ -90,10 +90,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(report.body, { status: report.status });
     }
 
-    // Commerce is bounded: Shiprocket's walk gets the same fetch budget the
-    // scheduled run gives it, on its own deadline, and its outcome is recorded
-    // as backfill:shiprocket. Unbounded, a slow Shiprocket held the function
-    // until Vercel stopped it — before any write, with the run left 'running'.
+    // Commerce is bounded: its fetch gets the same budget the scheduled run gives it.
     const result = connector === "commerce"
       ? await runCommerceBackfill(start, end)
       : await recordSync(`backfill:${connector}`, async () => {

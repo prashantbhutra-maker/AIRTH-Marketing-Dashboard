@@ -358,13 +358,11 @@ test(`[${ZONE}] a range too large for one transaction is refused whole, before a
 
 // ================================================================= commerce
 
-test(`[${ZONE}] commerce backfill: Shiprocket at its deadline, Shopify written, Shiprocket's failure recorded on its own`, async (t) => {
+test(`[${ZONE}] commerce backfill: Shopify written, Shiprocket never called and its rows untouched`, async (t) => {
   if (skip(t)) return;
   await seed();
-  const started = Date.now();
   const outcome = await runCommerceBackfill("2026-11-13", "2026-11-14", { fetchBudgetMs: 1_500 });
-  assert.ok(Date.now() - started < 1_500 + 3_000, `bounded: ${Date.now() - started} ms`);
-  assert.equal(p.hangingRequests(), 0, "the hung Shiprocket request was abandoned");
+  assert.ok(!bridge.calls.some((c) => /shiprocket/.test(c)), "a slow Shiprocket cannot hold a backfill: it is not asked");
   assert.equal(outcome.officialFailed, false);
   const ledger = (await db.query(`SELECT to_char(date,'YYYY-MM-DD') d, channel, orders::int o FROM commerce_daily WHERE source='shopify' AND date BETWEEN '2026-11-13' AND '2026-11-14' ORDER BY 1,2`)).rows;
   assert.deepEqual(ledger, [
@@ -373,9 +371,8 @@ test(`[${ZONE}] commerce backfill: Shiprocket at its deadline, Shopify written, 
   ]);
   const shiprocketRows = (await db.query(`SELECT count(*)::int n FROM commerce_daily WHERE source='shiprocket' AND date BETWEEN '2026-11-13' AND '2026-11-14'`)).rows[0].n;
   assert.equal(shiprocketRows, 2, "Shiprocket's stored rows were not cleared");
-  const runs = (await db.query(`SELECT connector, status, error FROM sync_runs ORDER BY id`)).rows;
-  assert.deepEqual(runs.map((r) => [r.connector, r.status]), [["backfill:commerce", "ok"], ["backfill:shiprocket", "failed"]]);
-  assert.match(String(runs[1].error), /did not finish within the time allowed/);
+  const runs = (await db.query(`SELECT connector, status FROM sync_runs ORDER BY id`)).rows;
+  assert.deepEqual(runs.map((r) => [r.connector, r.status]), [["backfill:commerce", "ok"]]);
   assert.equal(BACKFILL_COMMERCE_FETCH_BUDGET_MS, 30_000, "the same 60 − 6 − 24 the scheduled run uses");
 });
 

@@ -134,7 +134,7 @@ test(`[${ZONE}] every write names the channel in both its columns and its key`, 
   // statements for one transaction (ga4HalfStatements) rather than sent by a helper.
   const upserts = [
     ...source.matchAll(
-      /(?:upsert|replaceRange|replaceSharedRange)\(sql, \{\s*table: "(\w+)",\s*columns: \[([\s\S]*?)\],\s*conflict: \[([\s\S]*?)\],/g,
+      /(?:upsert|replaceRange|replaceSharedRange)\(sql, \{\s*table: "(\w+)",[^[\]]*?columns: \[([\s\S]*?)\],\s*conflict: \[([\s\S]*?)\],/g,
     ),
     ...source.matchAll(
       /ga4HalfStatements\("(\w+)", startDate, endDate, \{\s*columns: \[([\s\S]*?)\],\s*conflict: \[([\s\S]*?)\],/g,

@@ -228,7 +228,7 @@ type ShiprocketOrder = {
   billing_pincode?: string | number;
 };
 
-type OrdersResponse = { data?: ShiprocketOrder[]; meta?: { pagination?: { total_pages?: number } } };
+type OrdersResponse = { data?: ShiprocketOrder[]; meta?: { pagination?: { total?: number } } };
 
 /**
  * Whether an order id matches one of the excluded ones.
@@ -329,7 +329,12 @@ export type NormalisedShiprocketOrder = {
  * the entire order history until Shiprocket rate-limits it.
  *
  * What actually works, and what the Apps Script connector did: page from the
- * newest order backwards and stop once a page is entirely older than the range.
+ * newest order backwards and stop once the orders are older than the range.
+ *
+ * Returns the complete range or throws. The one proof of completeness is having
+ * read past the start of the range (or every order the account has). A short or
+ * empty page is not proof: a cut-off answer looks exactly the same, and storing
+ * it would replace good days with partial ones.
  */
 export async function fetchOrders(
   startDate: string,
@@ -362,9 +367,19 @@ export async function fetchOrders(
   // order at the boundary is returned twice. Counting both inflates revenue,
   // which is the worst kind of bug here: the number still looks plausible.
   const collected = new Map<string, NormalisedShiprocketOrder>();
+  const seen = new Set<string>();
+  let reached = "the newest orders";
+  let lastTotal: number | null = null;
+  let furthest = 0;
+  let page = 1;
+  let retriesLeft = WALK.pageRetries;
 
-  for (let page = 1; page <= MAX_PAGES; page++) {
-    if (signal?.aborted) throw outOfTime(page - 1, startDate);
+  // Signed in before the walk, so a refused sign-in is never inside the page
+  // retry below: repeating one is what gets the account blocked.
+  await login(false, signal);
+
+  for (let requests = 0; requests < MAX_PAGES; requests++) {
+    if (signal?.aborted) throw outOfTime(furthest, reached, startDate);
     let body: OrdersResponse;
     try {
       body = await authorised((token) =>
@@ -383,25 +398,35 @@ export async function fetchOrders(
       );
     } catch (error) {
       // Said in terms of the walk, not of the request the deadline landed on.
-      if (signal?.aborted) throw outOfTime(page - 1, startDate);
-      throw error;
+      if (signal?.aborted) throw outOfTime(furthest, reached, startDate);
+      // Throttling and slow spells outlast a request's own quick retries. The
+      // pages already read are worth a wait; starting again is not cheaper.
+      if (error instanceof ConnectorError && error.status !== 401 && retriesLeft > 0) {
+        retriesLeft -= 1;
+        await pause(WALK.retryWaitMs);
+        continue;
+      }
+      throw incomplete(furthest, reached, startDate,
+        `page ${page} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
 
-    const batch = body.data ?? [];
-    if (batch.length === 0) break;
+    const batch = body.data;
+    if (!Array.isArray(batch)) {
+      throw incomplete(furthest, reached, startDate, `page ${page} came back without an order list`);
+    }
 
-    let oldestOnPage: string | null = null;
+    const dates: string[] = [];
+    let unreadable = 0;
+    let fresh = 0;
     for (const order of batch) {
       const date = reportingDate(order.created_at);
-      if (!date) continue;
-      if (oldestOnPage === null || date < oldestOnPage) oldestOnPage = date;
-      if (date < startDate || date > endDate) continue;
-
-      const status = String(order.status ?? "");
       // Shiprocket's own id is the stable key; channel_order_id can be blank
       // for orders created directly in Shiprocket rather than via the store.
       const key = String(order.id ?? order.channel_order_id ?? "");
-      if (!key) continue;
+      if (!date || !key) { unreadable += 1; continue; }
+      dates.push(date);
+      if (!seen.has(key)) { seen.add(key); fresh += 1; }
+      if (date < startDate || date > endDate) continue;
 
       // Orders from a channel that is not online revenue, as decided by
       // Shopify — the only system that can see the channel at all. Shiprocket
@@ -410,7 +435,7 @@ export async function fetchOrders(
       const channelOrderId = String(order.channel_order_id ?? "").trim();
       if (channelOrderId && matchesExcluded(channelOrderId, excludeOrderIds)) continue;
 
-
+      const status = String(order.status ?? "");
       collected.set(key, {
         date,
         orderId: String(order.channel_order_id || order.id || ""),
@@ -426,28 +451,72 @@ export async function fetchOrders(
       });
     }
 
-    // Orders come back newest first, so once a whole page predates the range
-    // every later page does too.
-    if (oldestOnPage !== null && oldestOnPage < startDate) break;
+    // One odd record is skipped, as it always was. A page of them is a changed
+    // format, and counting what is left would understate every day on it.
+    if (unreadable > MAX_UNREADABLE) {
+      throw incomplete(furthest, reached, startDate, `page ${page} has ${unreadable} orders with no readable id or date`);
+    }
 
-    const totalPages = body.meta?.pagination?.total_pages;
-    if (batch.length < PER_PAGE || (totalPages && page >= totalPages)) break;
+    const counted = Number(body.meta?.pagination?.total);
+    const total = Number.isFinite(counted) && counted > 0 ? counted : null;
+    const shrank = total !== null && lastTotal !== null && total < lastTotal;
+    if (total !== null) lastTotal = total;
+    if (shrank && page > 1) {
+      // An order left the list while it was being read, so everything below it
+      // moved up and the first rows of this page are now the last of the one
+      // before. Read that page again; the ids already held cost nothing.
+      furthest = Math.max(furthest, page);
+      page -= 1;
+      await pause();
+      continue;
+    }
 
+    // Every order the account has: the only end of the list that is an end.
+    if (batch.length < PER_PAGE && total !== null && seen.size >= total) return [...collected.values()];
+    // Orders come back newest first, so once the last few on a page predate the
+    // range every later one does too. A few, not one: a single order out of
+    // place must not end the walk early.
+    const tail = dates.slice(-TAIL);
+    if (tail.length === TAIL && tail.every((date) => date < startDate)) return [...collected.values()];
+
+    if (batch.length < PER_PAGE) {
+      throw incomplete(furthest, reached, startDate, `page ${page} held only ${batch.length} of ${PER_PAGE} orders`);
+    }
+    if (page > furthest && fresh === 0) {
+      throw incomplete(furthest, reached, startDate, `page ${page} repeated orders already read`);
+    }
+
+    furthest = Math.max(furthest, page);
+    reached = dates[dates.length - 1] ?? reached;
+    page += 1;
     // Shiprocket throttles aggressively. A short pause between pages costs a
     // second on a normal sync and avoids losing the whole run to a 403.
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    if (signal?.aborted) throw outOfTime(page, startDate);
+    await pause();
   }
 
-  return [...collected.values()];
+  throw incomplete(furthest, reached, startDate, `the limit of ${MAX_PAGES} requests was reached`);
 }
 
-/** The deadline passed mid-walk. Nothing was written, and the message says how far it got. */
-function outOfTime(pagesFetched: number, startDate: string): Error {
+/** The walk's waits, in one place so a test need not sit through them. */
+export const WALK = { pauseMs: 400, retryWaitMs: 20_000, pageRetries: 2 };
+const pause = (ms = WALK.pauseMs) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** How many orders at the foot of a page must predate the range to end the walk. */
+const TAIL = 3;
+/** How many records on one page may lack an id or a date before the page is not believed. */
+const MAX_UNREADABLE = 5;
+
+/** The walk stopped short. Says how far it got, and that nothing was changed. */
+function incomplete(pages: number, reached: string, startDate: string, why: string): Error {
   return new Error(
-    `Shiprocket did not finish within the time allowed: ${pagesFetched} page(s) were fetched and ` +
-    `${startDate} was not reached, so none of its rows were changed.`,
+    `Shiprocket stopped after ${pages} page(s), back to ${reached}, before reaching ${startDate}: ${why}. ` +
+    `The stored rows are unchanged.`,
   );
+}
+
+/** The deadline passed mid-walk. */
+function outOfTime(pages: number, reached: string, startDate: string): Error {
+  return incomplete(pages, reached, startDate, "it did not finish within the time allowed");
 }
 
 export function configured(): boolean {

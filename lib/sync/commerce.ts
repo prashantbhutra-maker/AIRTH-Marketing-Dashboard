@@ -6,8 +6,8 @@
  * They are written to different tables and never summed together.
  */
 
-import { requireSql } from "@/lib/db/client";
-import { upsert, clearRange, replaceRange, replaceSharedRange } from "@/lib/db/upsert";
+import { requireSql, type SqlClient } from "@/lib/db/client";
+import { clearRange, replaceRange, replaceSharedRange } from "@/lib/db/upsert";
 import type { WriteFence } from "@/lib/db/upsert";
 import * as shiprocket from "@/lib/connectors/shiprocket";
 import * as shopify from "@/lib/connectors/shopify";
@@ -34,14 +34,6 @@ export type CommerceSyncResult = {
    * a clean success.
    */
   officialFailed: boolean;
-  /**
-   * Shiprocket did not answer, in its own words.
-   *
-   * Not a failure of the run — Shopify is the official source and its rows are
-   * written — but not nothing either: returns and RTO come only from here, and
-   * a Shiprocket that fails every night used to be invisible inside an 'ok'.
-   */
-  shiprocketError?: string | null;
   /**
    * Another run held the lease, so this one did nothing.
    *
@@ -182,20 +174,25 @@ export async function syncCommerce(
   options: {
     fence?: WriteFence;
     /**
-     * How long the two fetches may take, together. Set by the scheduled run,
-     * which has sixty seconds for everything; left unset by callers that do
-     * not (a backfill or rebuild month runs under its own budget).
+     * How long the Shopify fetch may take. Set by the scheduled run, which has
+     * sixty seconds for everything; left unset by callers that do not (a
+     * rebuild month runs under its own budget).
      */
     fetchBudgetMs?: number;
     /**
-     * A Shopify repair: Shiprocket is not fetched and none of its rows are
-     * touched. Its result is reported as not fetched, never as an empty
-     * success — an empty success would clear the range's Shiprocket rows.
+     * Publishes Shiprocket's rows, and only Shiprocket's.
+     *
+     * Passed by lib/sync/shiprocket.ts alone, after it has read every page of
+     * the range and proved it complete. Shopify is then read for one purpose —
+     * to say which orders are offline — and none of its rows are written.
+     *
+     * Absent for every other caller: they write Shopify's rows and never call
+     * Shiprocket, so a slow Shiprocket has nothing of theirs to hold up.
      */
-    skipShiprocket?: boolean;
+    shiprocketOrders?: shiprocket.NormalisedShiprocketOrder[];
   } = {},
 ): Promise<CommerceSyncResult> {
-  const { fence, fetchBudgetMs, skipShiprocket = false } = options;
+  const { fence, fetchBudgetMs, shiprocketOrders } = options;
   // A database problem throws out of here rather than looking like a skip.
   const lease = await acquireLease(COMMERCE_LEASE, LEASE_MINUTES);
   if (!lease) {
@@ -209,7 +206,7 @@ export async function syncCommerce(
     };
   }
   try {
-    return await runCommerceSync(startDate, endDate, fence, fetchBudgetMs, skipShiprocket);
+    return await runCommerceSync(startDate, endDate, fence, fetchBudgetMs, shiprocketOrders);
   } finally {
     // Always, including on a throw: a lease kept after a failure would block
     // every later run until it expired.
@@ -222,32 +219,27 @@ async function runCommerceSync(
   endDate: string,
   fence?: WriteFence,
   fetchBudgetMs?: number,
-  skipShiprocket = false,
+  shiprocketRead?: shiprocket.NormalisedShiprocketOrder[],
 ): Promise<CommerceSyncResult> {
   const sql = requireSql();
   const anomalies = { negativeNet: 0, editedAndRefunded: 0, orders: [] as string[] };
   const warnings: string[] = [];
   let rowsWritten = 0;
 
-  // Fetched in parallel: neither depends on the other, and each is the slow part
-  // of its own request chain.
-  // One deadline each, settled independently. Shiprocket running out of time
-  // cannot touch Shopify's fetch, nor the reverse; each rejection is its own —
-  // Shopify's degrades the run, Shiprocket's is reported — instead of the
-  // function being stopped with nothing recorded.
+  // Shiprocket's orders arrive already read and proved complete, or not at all.
+  // Not given is 'rejected', never an empty success: an empty success would
+  // clear the range's Shiprocket rows.
+  const publishShiprocket = shiprocketRead !== undefined;
   const [shiprocketResult, shopifyResult] = await settleWithDeadlines(
     fetchBudgetMs,
-    (signal) => skipShiprocket
-      ? Promise.reject(new Error("not fetched — this repair replaces Shopify's rows only, so Shiprocket's are left exactly as they are"))
-      : shiprocket.configured() ? shiprocket.fetchOrders(startDate, endDate, undefined, signal) : Promise.resolve([]),
+    () => shiprocketRead ? Promise.resolve(shiprocketRead) : Promise.reject(new Error("not part of this sync")),
     (signal) => (shopify.configured() ? shopify.fetchOrders(startDate, endDate, { signal }) : Promise.resolve([])),
   );
+  /** Shopify's rows are written by every sync except the one publishing Shiprocket's. */
+  const writeShopify = shopifyResult.status === "fulfilled" && !publishShiprocket;
 
   const shiprocketAll =
     shiprocketResult.status === "fulfilled" ? shiprocketResult.value : [];
-  if (shiprocketResult.status === "rejected") {
-    warnings.push(`Shiprocket: ${shiprocketResult.reason}`);
-  }
   // Recorded apart from the warning list. Shiprocket is the designated source
   // of truth for orders and revenue, so it failing is not the same kind of
   // event as a secondary source hiccuping — the caller needs to be able to
@@ -271,8 +263,8 @@ async function runCommerceSync(
     // without it the figures fall back to a source that cannot see a channel
     // at all.
     warnings.push(
-      `Shopify is the designated source of orders and revenue and it failed, so no channel ` +
-      `filtering was applied and the figures below come from Shiprocket, which cannot ` +
+      `Shopify is the designated source of orders and revenue and it failed, so its stored rows ` +
+      `are left as they were. Days it has no figures for show Shiprocket's, which cannot ` +
       `distinguish online sales from offline ones — ${shopifyResult.reason}`,
     );
   }
@@ -441,18 +433,14 @@ async function runCommerceSync(
 
   // ---------------------------------------------------- official commerce
   //
-  // Cleared on a successful fetch, before anything is written. The ledger
-  // keys on (date, source), so a day that still produces a row corrects
-  // itself — but a day whose every order turned out to be offline produces no
-  // row at all, and the old inflated one would survive untouched. That day is
-  // precisely the one this is for.
-  if (shiprocketResult.status === "fulfilled") {
-    await clearRange(sql, "commerce_daily", startDate, endDate, { column: "source", value: "shiprocket" });
-  }
-  // Shopify's clear is no longer here: replaceRange does it in the same
-  // transaction as the write, so the range can never be left emptied by a
-  // write that failed after the delete. Shiprocket still uses the old pair
-  // until this one has proven itself on a real sync.
+  // Only over the dates it may speak for. Shopify says which orders are offline,
+  // so when it did not answer, a day that already has Shopify's figures keeps
+  // the filtered Shiprocket row it has: replacing it would put showroom sales
+  // back. A day with none is the stand-in Shiprocket exists for.
+  const shiprocketDates: Array<[string, string]> = !publishShiprocket ? []
+    : shopifyResult.status === "fulfilled" ? [[startDate, endDate]]
+      : await datesWithoutShopify(sql, startDate, endDate, shiprocketOrders);
+  if (publishShiprocket) await refuseShiprocketShortfall(sql, startDate, endDate, shiprocketAll);
 
   if (shiprocketOrders.length > 0) {
     const byDate = new Map<string, {
@@ -481,31 +469,37 @@ async function runCommerceSync(
       byDate.set(order.date, entry);
     }
 
-    rowsWritten += await upsert(sql, {
-      table: "commerce_daily",
-      columns: [
-        "date", "source", "channel", "orders", "revenue",
-        "cancelled", "cancelled_revenue", "returned", "returned_revenue",
-      ],
-      conflict: ["date", "source", "channel"],
-      fence,
-      rows: [...byDate.entries()].map(([date, entry]) => [
-        date,
-        "shiprocket",
-        // Shiprocket cannot see a channel. It receives Shopify's orders through
-        // the integration and records the integration's name, so an empty
-        // channel here is the truth rather than a gap — and it means these rows
-        // are counted as they stand, which is why the offline order ids are
-        // still filtered out above instead of being stored and filtered later.
-        "",
-        entry.orders,
-        entry.revenue,
-        entry.cancelled,
-        entry.cancelledRevenue,
-        entry.returned,
-        entry.returnedRevenue,
-      ]),
-    });
+    const rows = [...byDate.entries()].map(([date, entry]) => [
+      date,
+      "shiprocket",
+      // Shiprocket cannot see a channel. It receives Shopify's orders through
+      // the integration and records the integration's name, so an empty
+      // channel here is the truth rather than a gap — and it means these rows
+      // are counted as they stand, which is why the offline order ids are
+      // still filtered out above instead of being stored and filtered later.
+      "",
+      entry.orders,
+      entry.revenue,
+      entry.cancelled,
+      entry.cancelledRevenue,
+      entry.returned,
+      entry.returnedRevenue,
+    ]);
+    for (const [from, to] of shiprocketDates) {
+      rowsWritten += await replaceRange(sql, {
+        table: "commerce_daily",
+        startDate: from,
+        endDate: to,
+        scope: { column: "source", value: "shiprocket" },
+        columns: [
+          "date", "source", "channel", "orders", "revenue",
+          "cancelled", "cancelled_revenue", "returned", "returned_revenue",
+        ],
+        conflict: ["date", "source", "channel"],
+        fence,
+        rows: rows.filter((row) => String(row[0]) >= from && String(row[0]) <= to),
+      });
+    }
   }
 
   // ------------------------------------------------------- shopify commerce
@@ -523,7 +517,7 @@ async function runCommerceSync(
   // Written whenever Shopify answered, not only when it returned rows: a range
   // whose every order stopped qualifying must still have its old rows cleared,
   // and replaceRange's delete covers the whole range for exactly that reason.
-  if (shopifyResult.status === "fulfilled") {
+  if (writeShopify) {
     const byDateChannel = new Map<string, {
       date: string; channel: string;
       orders: number; revenue: number; cancelled: number; cancelledRevenue: number;
@@ -601,19 +595,13 @@ async function runCommerceSync(
   // Shopify first, matching revenue's provenance. It also reaches much further
   // back: Shiprocket's orders endpoint serves only the most recent few hundred.
   //
-  // Shopify when it answered, and all of it: the channel goes on the row and
-  // the read decides. Shiprocket only stands in when Shopify did not answer,
-  // and its rows carry no channel because it cannot see one.
+  // All of them: the channel goes on the row and the read decides. When
+  // Shopify does not answer, the cities stay as they were.
   const geoSource: Array<{
     date: string; state: string; city: string; channel?: string;
     grossTotal: number; refunded?: number; cancelled: boolean;
-  }> = shopifyResult.status === "fulfilled" && shopifyAll.length > 0
-    ? shopifyAll
-    // Shiprocket's figure is already the order value and it reports no
-    // refunds, so it enters the one definition as a gross total with nothing
-    // left to deduct.
-    : shiprocketOrders.map((order) => ({ ...order, grossTotal: order.revenue }));
-  if (shopifyResult.status === "fulfilled" || shiprocketResult.status === "fulfilled") {
+  }> = shopifyAll;
+  if (writeShopify) {
     const byPlace = new Map<string, {
       date: string; state: string; city: string; channel: string; orders: number; revenue: number;
     }>();
@@ -675,6 +663,8 @@ async function runCommerceSync(
       date: string; state: string; city: string; pincode?: string; channel?: string;
       grossTotal: number; refunded?: number; cancelled: boolean; returned?: boolean;
     }>,
+    from = startDate,
+    to = endDate,
   ) => {
     const byOrderPlace = new Map<string, {
       date: string; state: string; city: string; pincode: string; channel: string;
@@ -735,8 +725,8 @@ async function runCommerceSync(
      */
     return replaceRange(sql, {
       table: "order_geo_daily",
-      startDate,
-      endDate,
+      startDate: from,
+      endDate: to,
       scope: { column: "source", value: source },
       columns: [
         "date", "source", "state", "city", "pincode", "channel", "orders", "revenue",
@@ -772,24 +762,27 @@ async function runCommerceSync(
   // A failed fetch still skips the clear, which is the protection that guard
   // was reaching for: deleting a day and then failing to refill it would turn
   // an outage into data loss.
-  if (shiprocketResult.status === "fulfilled") {
-    // The clear now happens inside replaceRange, in the same transaction as
-    // the write, so there is no window where this range is empty.
+  for (const [from, to] of shiprocketDates) {
+    // The clear happens inside replaceRange, in the same transaction as the
+    // write, so there is no window where this range is empty.
     rowsWritten += await writeOrderGeography(
       "shiprocket",
-      // Same adaptation as the city table above: Shiprocket's figure is
-      // already the order value, with no refunds of its own to deduct.
-      shiprocketOrders.map((order) => ({ ...order, grossTotal: order.revenue })),
+      // Shiprocket's figure is already the order value, with no refunds of its
+      // own to deduct, so it enters the one definition as a gross total.
+      shiprocketOrders
+        .filter((order) => order.date >= from && order.date <= to)
+        .map((order) => ({ ...order, grossTotal: order.revenue })),
+      from, to,
     );
   }
-  if (shopifyResult.status === "fulfilled") {
+  if (writeShopify) {
     // All of them, tagged. The exclusion is now the reader's to apply.
     rowsWritten += await writeOrderGeography("shopify", shopifyAll);
   }
 
   // ------------------------------------------------------- traffic orders
   // Same pattern: orders and revenue by source/medium here, sessions from GA4.
-  if (shopifyResult.status === "fulfilled") {
+  if (writeShopify) {
     const byUtm = new Map<
       string,
       {
@@ -858,9 +851,6 @@ async function runCommerceSync(
     shopifyOrders: shopifyOrders.length,
     warnings,
     officialFailed,
-    shiprocketError: shiprocketResult.status === "rejected"
-      ? String(shiprocketResult.reason instanceof Error ? shiprocketResult.reason.message : shiprocketResult.reason).slice(0, 300)
-      : null,
     revenueAnomalies: anomalies,
   };
 }
@@ -900,6 +890,47 @@ export function suspiciousDrop(
   if (stored < ENOUGH_TO_COMPARE) return null;
   if (fetched >= stored * (1 - SUSPICIOUS_DROP)) return null;
   return { stored, fraction: 1 - fetched / stored };
+}
+
+/** The fetched dates Shopify holds nothing for: the only ones Shiprocket may write alone. */
+async function datesWithoutShopify(
+  sql: SqlClient, startDate: string, endDate: string, orders: Array<{ date: string }>,
+): Promise<Array<[string, string]>> {
+  const held = await sql`
+    SELECT DISTINCT to_char(date, 'YYYY-MM-DD') AS d FROM commerce_daily
+    WHERE source = 'shopify' AND date BETWEEN ${startDate}::date AND ${endDate}::date`;
+  const shopifyHas = new Set(held.map((row) => String(row.d)));
+  return [...new Set(orders.map((order) => order.date))]
+    .filter((date) => !shopifyHas.has(date)).sort()
+    .map((date) => [date, date]);
+}
+
+/**
+ * The last check before Shiprocket's stored rows are replaced.
+ *
+ * The walk has already proved it reached the start of the range, so this is for
+ * a list that was well formed and still short. Every order read is compared
+ * with what is stored, before the offline ones are removed: removing a channel
+ * from the online list is a decision, and must not look like lost orders.
+ */
+async function refuseShiprocketShortfall(
+  sql: SqlClient, startDate: string, endDate: string, orders: Array<{ date: string }>,
+): Promise<void> {
+  const rows = await sql`
+    SELECT to_char(date, 'YYYY-MM-DD') AS d, SUM(orders + cancelled)::int AS n FROM commerce_daily
+    WHERE source = 'shiprocket' AND date BETWEEN ${startDate}::date AND ${endDate}::date
+    GROUP BY date ORDER BY date`;
+  const read = new Set(orders.map((order) => order.date));
+  const stored = rows.reduce((sum, row) => sum + Number(row.n), 0);
+  // A handful can be deleted in Shiprocket; a day of them does not vanish.
+  const vanished = rows.filter((row) => Number(row.n) >= 5 && !read.has(String(row.d))).map((row) => String(row.d));
+  if (suspiciousDrop(orders.length, stored) || vanished.length) {
+    throw new Error(
+      `Shiprocket returned ${orders.length} orders for ${startDate}..${endDate}, against ${stored} already stored` +
+      `${vanished.length ? `, and none at all for ${vanished.join(", ")}` : ""}. That is more likely a short ` +
+      `answer than a real change, so nothing was replaced.`,
+    );
+  }
 }
 
 /** Re-exported so the ads sync can attribute spend without re-fetching Shopify. */

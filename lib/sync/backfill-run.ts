@@ -2,10 +2,8 @@
  * The on-demand backfill's two careful paths, kept out of the route so they
  * can be driven by tests against a real Postgres.
  *
- *   runCommerceBackfill — a Maintenance backfill of commerce. Shiprocket's walk
- *     is bounded so it can never hold the function past Vercel's 60 seconds,
- *     and its outcome is recorded under its own name instead of vanishing into
- *     a plain "ok".
+ *   runCommerceBackfill — a Maintenance backfill of commerce: Shopify's rows,
+ *     with the fetch bounded. Shiprocket has its own job (lib/sync/shiprocket).
  *
  *   runGuardedRepair — an approved historical repair, tied to an exact-row
  *     backup taken beforehand (ops/…/A-backup.sql). Strict validation before
@@ -52,10 +50,7 @@ export type BackfillReport = {
 /**
  * A Maintenance commerce backfill, bounded.
  *
- * Shopify and Shiprocket each get the fetch budget on their own deadline, so a
- * Shiprocket walk that cannot finish is abandoned without touching Shopify's
- * result. Shiprocket's outcome is then recorded as `backfill:shiprocket` — a
- * failed row naming the reason, or an ok row with its order count.
+ * Shiprocket is not part of it: its rows are kept by its own scheduled job.
  */
 export async function runCommerceBackfill(
   start: string,
@@ -67,15 +62,6 @@ export async function runCommerceBackfill(
     const result = await syncCommerce(start, end, { fetchBudgetMs });
     return { result, rowsWritten: result.rowsWritten, skipped: result.skipped };
   });
-  if (!outcome.skipped) {
-    const reason = outcome.shiprocketError;
-    if (reason) {
-      await recordSync("backfill:shiprocket", async () => { throw new Error(reason); }).catch(() => undefined);
-    } else {
-      await recordSync("backfill:shiprocket", async () => ({ result: undefined, rowsWritten: outcome.shiprocketOrders }))
-        .catch((error) => console.error("[backfill] could not record shiprocket:", error));
-    }
-  }
   return outcome;
 }
 
@@ -149,7 +135,7 @@ export async function runGuardedRepair(
       let warnings: string[] = [];
       if (kind === "commerce") {
         const outcome = await syncCommerce(start, end, {
-          fence, fetchBudgetMs: options.fetchBudgetMs ?? BACKFILL_COMMERCE_FETCH_BUDGET_MS, skipShiprocket: true,
+          fence, fetchBudgetMs: options.fetchBudgetMs ?? BACKFILL_COMMERCE_FETCH_BUDGET_MS,
         });
         if (outcome.skipped) throw new RepairRefusedError(`${what} repair`, ["another sync holds the shared rows; nothing was fetched"]);
         if (outcome.officialFailed) {

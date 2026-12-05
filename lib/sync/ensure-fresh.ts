@@ -63,7 +63,7 @@ const store = globalThis as typeof globalThis & { __airthFreshInflight?: Promise
  * Throws if commerce fails, so the caller records a failure and backs off —
  * silently swallowing everything would let a broken connector look healthy.
  */
-async function runRefresh(): Promise<boolean> {
+export async function runRefresh(): Promise<boolean> {
   const endDate = today();
   const startDate = shiftDays(endDate, -(REFRESH_DAYS - 1));
 
@@ -80,6 +80,12 @@ async function runRefresh(): Promise<boolean> {
   ]);
   for (const result of results) {
     if (result.status === "rejected") console.error("[freshness]", result.reason);
+  }
+  // Shopify did not answer, so its orders, revenue and cities were left as they
+  // were. Recorded as a failure, after GA4 and Meta have had their turn, so the
+  // dashboard says how old the figures are instead of presenting them as fresh.
+  if (commerce.officialFailed) {
+    throw new Error("Shopify could not be read, so orders, revenue and cities were not refreshed.");
   }
   return true;
 }

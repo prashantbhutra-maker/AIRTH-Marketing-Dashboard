@@ -199,21 +199,16 @@ test(`[${ZONE}] the scheduled run gives the commerce fetch a deadline that fits 
 
   const commerce = read("lib/sync/commerce.ts");
   assert.match(commerce, /await settleWithDeadlines\(\s*fetchBudgetMs,/, "each fetch runs under its own deadline");
-  assert.match(commerce, /shiprocket\.fetchOrders\(startDate, endDate, undefined, signal\)/, "Shiprocket's walk is bounded");
+  assert.doesNotMatch(commerce, /shiprocket\.fetchOrders/, "and Shiprocket's walk is not part of it at all");
   assert.match(commerce, /shopify\.fetchOrders\(startDate, endDate, \{ signal \}\)/, "and so is Shopify's fetch");
-  // Shiprocket failing is a value, never a throw, and only its own work is skipped.
   assert.match(commerce, /const officialFailed = shopifyResult\.status === "rejected";/, "only Shopify's failure degrades the run");
-  assert.match(commerce, /shiprocketError:/, "Shiprocket's failure is reported in the result");
-  assert.ok((commerce.match(/if \(shiprocketResult\.status === "fulfilled"\)/g) ?? []).length >= 2,
-    "Shiprocket's clear and its geography write are both guarded by its own success, so a timeout leaves its rows as they were");
 
   const shiprocket = read("lib/connectors/shiprocket.ts");
   const walk = shiprocket.slice(shiprocket.indexOf("export async function fetchOrders"), shiprocket.indexOf("function outOfTime"));
   assert.match(walk, /retryOn: \[403\],\s*signal,/, "every page request carries the deadline");
   assert.match(walk, /\}\),\s*signal,\s*\);/, "and so does the sign-in it may need first");
-  assert.equal((walk.match(/if \(signal\?\.aborted\) throw outOfTime\(page - 1, startDate\);/g) ?? []).length, 2,
+  assert.equal((walk.match(/if \(signal\?\.aborted\) throw outOfTime\(/g) ?? []).length, 2,
     "the deadline is checked before each page and when a request is cut off");
-  assert.match(walk, /if \(signal\?\.aborted\) throw outOfTime\(page, startDate\);/, "and after the pause between pages");
   assert.match(shiprocket, /did not finish within the time allowed/, "the failure says what it is");
   // A sign-in cut off by the deadline must not count as a rejected password:
   // three of those would pause Shiprocket for half an hour.
@@ -255,11 +250,8 @@ test(`[${ZONE}] each fetch gets a signal of its own, and none at all without a b
   assert.deepEqual(none, [undefined, undefined], "a backfill or rebuild month runs unbounded, as before");
 });
 
-test(`[${ZONE}] a Shiprocket failure inside a successful commerce run is recorded under its own name`, () => {
-  const cron = read("app/api/cron/all/route.ts");
-  assert.match(cron, /recordSync\("shiprocket", async \(\) => \{ throw new Error\(reason\); \}\)/,
-    "a failed Shiprocket fetch leaves a 'failed' shiprocket row");
-  assert.match(cron, /recordSync\("shiprocket", async \(\) => \(\{ result: undefined, rowsWritten/,
-    "and a successful one leaves an 'ok' row");
-  assert.match(cron, /if \(commerce && !skipped\.has\("commerce"\)\)/, "only when the commerce step actually ran");
+test(`[${ZONE}] the scheduled run neither calls Shiprocket nor reports for it`, () => {
+  // Its own job does both: app/api/cron/shiprocket, driven in shiprocket-sync.test.ts.
+  assert.doesNotMatch(read("app/api/cron/all/route.ts"), /syncShiprocket|recordSync\("shiprocket"/);
+  assert.match(read("app/api/cron/shiprocket/route.ts"), /recordSync\("shiprocket", /);
 });

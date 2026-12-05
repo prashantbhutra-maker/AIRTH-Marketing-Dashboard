@@ -1,4 +1,4 @@
-/** Scheduled sync: Shiprocket and Shopify orders. */
+/** Scheduled sync: Shopify orders. Shiprocket has its own route. */
 
 import { NextRequest, NextResponse } from "next/server";
 import { requireCron, failure } from "@/lib/api/guard";
