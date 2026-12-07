@@ -147,6 +147,27 @@ export async function runGuardedRepair(
         const outcome = await syncAds(start, end, { strict: true, fence });
         rowsWritten = outcome.rowsWritten;
         warnings = outcome.warnings;
+        // Read back what the transaction left and compare it, row by row, with
+        // what was sent. Days Meta reported no delivery for hold no row, by design.
+        const sent = outcome.written;
+        if (!sent) throw new UnexpectedRepairStateError(what, "the Meta write did not report what it sent");
+        const stored = (await sql.query(
+          `SELECT to_char(date, 'YYYY-MM-DD') AS date, account_id, spend::float8 AS spend, impressions::float8 AS impressions, clicks::float8 AS clicks
+             FROM platform_daily WHERE platform = 'meta' AND date BETWEEN $1::date AND $2::date`,
+          [start, end],
+        )) as Array<{ date: string; account_id: string; spend: number; impressions: number; clicks: number }>;
+        const ads = (await sql.query(
+          `SELECT count(*)::int AS n FROM campaign_daily WHERE platform = 'meta' AND date BETWEEN $1::date AND $2::date`,
+          [start, end],
+        )) as Array<{ n: number }>;
+        const mismatch = sent.daily.filter((row) => !stored.some((got) =>
+          got.date === row.date && got.account_id === row.accountId && Math.abs(Number(got.spend) - row.spend) < 0.005 &&
+          Number(got.impressions) === row.impressions && Number(got.clicks) === row.clicks));
+        if (stored.length !== sent.daily.length || mismatch.length || Number(ads[0]?.n) !== sent.adRows) {
+          throw new UnexpectedRepairStateError(what,
+            `sent ${sent.daily.length} account-days and ${sent.adRows} ad rows; platform_daily holds ${stored.length} ` +
+            `(${mismatch.length} not as sent) and campaign_daily ${ads[0]?.n}`);
+        }
       } else {
         const outcome = await syncAnalytics(start, end, { strict: true, fence });
         if (outcome.skipped) throw new RepairRefusedError(`${what} repair`, ["another sync holds the shared rows; nothing was fetched"]);
@@ -167,11 +188,13 @@ export async function runGuardedRepair(
       if (state.some((s) => s.state === "unexpected")) {
         throw new UnexpectedRepairStateError(what, describe(state));
       }
-      if (kind !== "commerce") {
-        // A Meta or GA4 range is one transaction: all of it, or the guard
-        // would have refused. Every date must now hold data.
-        const table = kind === "ads" ? "platform_daily" : "sessions_daily";
-        const where = kind === "ads" ? "platform = 'meta' AND spend > 0" : "sessions > 0";
+      if (kind === "analytics") {
+        // A GA4 range is one transaction: all of it, or the guard would have
+        // refused. Every date must now hold data. (A Meta range is read back
+        // row by row above: Meta has days without delivery, GA4 has no days
+        // without sessions.)
+        const table = "sessions_daily";
+        const where = "sessions > 0";
         const held = (await sql.query(
           `SELECT count(DISTINCT date)::int AS n FROM ${table} WHERE ${where} AND date BETWEEN $1::date AND $2::date`,
           [start, end],

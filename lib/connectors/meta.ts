@@ -25,6 +25,7 @@ const CONCURRENCY = 4;
 
 type InsightRow = {
   date_start?: string;
+  date_stop?: string;
   spend?: string;
   impressions?: string;
   clicks?: string;
@@ -63,12 +64,22 @@ function windows(startDate: string, endDate: string): Array<{ since: string; unt
   return result;
 }
 
+/**
+ * For a repair: an answer is used only if it is provably whole. Without it, a
+ * reply missing its data list reads as "no delivery" and a 101st page is
+ * silently dropped, which is acceptable for the scheduled refresh (the next run
+ * rewrites the range) and not for a repair that may accept a day as zero.
+ */
+export type MetaReadOptions = { complete?: boolean };
+
 /** Fetches one insights page set, following cursors. */
 async function fetchInsights(options: {
   accountId: string;
   level: "account" | "campaign" | "ad";
   since: string;
   until: string;
+  timeIncrement?: "1" | "all_days";
+  complete?: boolean;
 }): Promise<InsightRow[]> {
   const token = requireCredential("META_ACCESS_TOKEN");
   const fields =
@@ -82,7 +93,7 @@ async function fetchInsights(options: {
     access_token: token,
     level: options.level,
     fields: fields.join(","),
-    time_increment: "1",
+    time_increment: options.timeIncrement ?? "1",
     time_range: JSON.stringify({ since: options.since, until: options.until }),
     limit: "500",
   });
@@ -92,6 +103,7 @@ async function fetchInsights(options: {
 
   // Bounded rather than while(true): a malformed paging cursor that points at
   // itself would otherwise loop until the function is killed.
+  let unread = false;
   for (let page = 0; page < 100; page++) {
     const body = await requestJson<InsightsResponse>({
       platform: "meta",
@@ -106,9 +118,16 @@ async function fetchInsights(options: {
       throw new Error(`Meta API error: ${body.error.error_user_msg || body.error.message}`);
     }
 
+    if (options.complete && !Array.isArray(body.data)) {
+      throw new Error(`Meta answered act_${options.accountId} ${options.since}..${options.until} without a data list`);
+    }
     rows.push(...(body.data ?? []));
-    if (!body.paging?.next) break;
-    url = body.paging.next;
+    unread = Boolean(body.paging?.next);
+    if (!unread) break;
+    url = body.paging!.next!;
+  }
+  if (options.complete && unread) {
+    throw new Error(`Meta had more than 100 pages for act_${options.accountId} ${options.since}..${options.until}; the answer is incomplete`);
   }
 
   return rows;
@@ -122,14 +141,14 @@ export type MetaDailyRow = {
   clicks: number;
 };
 
-export async function fetchAccountDaily(startDate: string, endDate: string): Promise<MetaDailyRow[]> {
+export async function fetchAccountDaily(startDate: string, endDate: string, read: MetaReadOptions = {}): Promise<MetaDailyRow[]> {
   const accounts = accountIds();
   const tasks = accounts.flatMap((accountId) =>
     windows(startDate, endDate).map((window) => ({ accountId, ...window })),
   );
 
   const batches = await mapWithConcurrency(tasks, CONCURRENCY, (task) =>
-    fetchInsights({ accountId: task.accountId, level: "account", since: task.since, until: task.until }).then(
+    fetchInsights({ accountId: task.accountId, level: "account", since: task.since, until: task.until, complete: read.complete }).then(
       (rows) => rows.map((row) => ({ row, accountId: task.accountId })),
     ),
   );
@@ -164,7 +183,7 @@ export type MetaCampaignRow = {
  * creative and quickly exceed what the API will return inside a serverless
  * function's time budget.
  */
-export async function fetchCampaignDaily(startDate: string, endDate: string): Promise<MetaCampaignRow[]> {
+export async function fetchCampaignDaily(startDate: string, endDate: string, read: MetaReadOptions = {}): Promise<MetaCampaignRow[]> {
   const level = daysBetween(startDate, endDate) > 31 ? "campaign" : "ad";
   const accounts = accountIds();
   const tasks = accounts.flatMap((accountId) =>
@@ -172,7 +191,7 @@ export async function fetchCampaignDaily(startDate: string, endDate: string): Pr
   );
 
   const batches = await mapWithConcurrency(tasks, CONCURRENCY, (task) =>
-    fetchInsights({ accountId: task.accountId, level, since: task.since, until: task.until }).then((rows) =>
+    fetchInsights({ accountId: task.accountId, level, since: task.since, until: task.until, complete: read.complete }).then((rows) =>
       rows.map((row) => ({ row, accountId: task.accountId })),
     ),
   );
@@ -186,6 +205,38 @@ export async function fetchCampaignDaily(startDate: string, endDate: string): Pr
     adsetName: row.adset_name ?? "",
     adId: row.ad_id ?? "",
     adName: row.ad_name ?? "",
+    spend: num(row.spend),
+    impressions: num(row.impressions),
+    clicks: num(row.clicks),
+  }));
+}
+
+export type MetaAccountTotal = {
+  accountId: string;
+  since: string;
+  until: string;
+  spend: number;
+  impressions: number;
+  clicks: number;
+};
+
+/**
+ * Each account's delivery over the whole range, as one figure per account.
+ *
+ * A separate request from the daily rows, used by a repair to check them: Meta
+ * omits days without delivery, so only an independent total can tell a day
+ * with no delivery from a day that was lost. No row means no delivery.
+ */
+export async function fetchAccountTotals(startDate: string, endDate: string): Promise<MetaAccountTotal[]> {
+  const results = await mapWithConcurrency(accountIds(), CONCURRENCY, (accountId) =>
+    fetchInsights({ accountId, level: "account", since: startDate, until: endDate, timeIncrement: "all_days", complete: true }).then(
+      (rows) => rows.map((row) => ({ row, accountId })),
+    ),
+  );
+  return results.flat().map(({ row, accountId }) => ({
+    accountId,
+    since: row.date_start ?? "",
+    until: row.date_stop ?? "",
     spend: num(row.spend),
     impressions: num(row.impressions),
     clicks: num(row.clicks),

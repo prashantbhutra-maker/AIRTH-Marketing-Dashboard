@@ -109,6 +109,7 @@ const GA4: p.Ga4Day[] = [
 ];
 
 let metaDays: () => p.MetaDay[] | Error;
+let metaBehaviour: () => p.MetaBehaviour;
 let orders: () => p.TestOrder[] | "hang";
 let ga4Days: () => p.Ga4Day[];
 let ga4Behaviour: () => p.Ga4Behaviour;
@@ -116,8 +117,8 @@ let shiprocketMode: () => "hang" | "ok";
 beforeEach(() => {
   bridge.clearHooks();
   bridge.resetProviders();
-  metaDays = () => META; orders = () => ORDERS; ga4Days = () => GA4; ga4Behaviour = () => ({}); shiprocketMode = () => "hang";
-  p.shopify(() => orders()); p.meta(() => metaDays()); p.ga4(() => ga4Days(), () => ga4Behaviour()); p.shiprocket(() => shiprocketMode());
+  metaDays = () => META; metaBehaviour = () => ({}); orders = () => ORDERS; ga4Days = () => GA4; ga4Behaviour = () => ({}); shiprocketMode = () => "hang";
+  p.shopify(() => orders()); p.meta(() => metaDays(), () => metaBehaviour()); p.ga4(() => ga4Days(), () => ga4Behaviour()); p.shiprocket(() => shiprocketMode());
 });
 const repair = (kind: RepairKind, id: string, start = "2026-11-13", end = "2026-11-14", token?: string) =>
   runGuardedRepair(kind, start, end, id, { today: TODAY, token, fetchBudgetMs: 1_500 });
@@ -162,9 +163,16 @@ test(`[${ZONE}] Meta repair: 13–14 Nov replaced in ONE transaction, attributio
 });
 
 for (const [label, arrange, problem] of [
-  ["a date has no spend", () => { metaDays = () => META.filter((d) => d.date !== "2026-11-14"); }, /2026-11-14: Meta returned no spend/],
+  // A day missing from the daily answer that Meta's own range total still counts is lost, not quiet.
+  ["a date is missing from the daily answer but in Meta's total", () => { metaBehaviour = () => ({ dailyOmits: ["2026-11-14"] }); },
+    /account 111: the daily rows add up to 42683\.46 \/ 461718 impressions \/ 4266 clicks, but Meta's total for 2026-11-13\.\.2026-11-14 is 83986\.80 \/ 910296 \/ 8163/],
   ["the ads do not add up to the account", () => { metaDays = () => META.map((d) => d.account === "222" && d.date === "2026-11-13" ? { ...d, ads: [{ id: "x", spend: 9000 }] } : d); }, /account 222 spent 9880\.32 but its ads add up to 9000\.00/],
+  ["the ads' impressions do not add up to the account's", () => { metaDays = () => META.map((d) => d.account === "222" && d.date === "2026-11-14" ? { ...d, ads: [{ id: "x", spend: d.spend, impressions: 33883, clicks: 1111 }] } : d); },
+    /2026-11-14: account 222 had 33884 impressions \/ 1111 clicks but its ads add up to 33883 \/ 1111/],
   ["Meta answers with an error", () => { metaDays = () => new Error("(#17) User request limit reached"); }, /Meta could not be read/],
+  ["Meta answers without a data list", () => { metaBehaviour = () => ({ noDataList: true }); }, /Meta could not be read — Meta answered act_\d+ .* without a data list/],
+  ["Meta's pages never end", () => { metaBehaviour = () => ({ endlessPages: true }); }, /Meta could not be read — Meta had more than 100 pages .* the answer is incomplete/],
+  ["Meta reports no delivery at all for the range", () => { metaDays = () => []; }, /Meta reported no delivery at all for 2026-11-13\.\.2026-11-14; an entirely empty answer is not accepted as zero/],
   ["Shopify attribution cannot be read", () => { p.shopify(() => { throw new Error("upstream down"); }); }, /Shopify attribution could not be read/],
 ] as const) {
   test(`[${ZONE}] Meta repair refused when ${label}: nothing written, backup unsealed`, async (t) => {
@@ -181,6 +189,56 @@ for (const [label, arrange, problem] of [
     assert.ok((await sealed("meta-13-14")).every((r) => r.sealed === false));
   });
 }
+
+test(`[${ZONE}] Meta repair: a day without delivery, confirmed by Meta's own total, is accepted; a zero-spend day's impression is kept`, async (t) => {
+  if (skip(t)) return;
+  await seed();
+  // 13 Nov: account 222 spent nothing but showed one impression (as on 3 Jul 2024).
+  // 14 Nov: neither account delivered, so Meta returns no row for it at all.
+  metaDays = () => [
+    META[0],
+    { date: "2026-11-13", account: "222", spend: 0, impressions: 1, clicks: 0 },
+  ];
+  const before = await everything();
+  await backup("meta-13-14", "ads", "2026-11-13", "2026-11-14");
+  const report = await repair("ads", "meta-13-14");
+  assert.equal(report.status, 200, JSON.stringify(report.body));
+  assert.equal(report.body.outcome, "committed");
+
+  const rows = (await db.query(`SELECT to_char(date,'YYYY-MM-DD') d, account_id, spend::float s, impressions::int i, clicks::int c, verified_orders::int o, round(verified_revenue::numeric, 2)::float r
+                                  FROM platform_daily WHERE platform='meta' AND date BETWEEN '2026-11-13' AND '2026-11-14' ORDER BY 1,2`)).rows;
+  assert.deepEqual(rows.map((r) => [r.d, r.account_id, r.s, r.i, r.c, r.o, r.r]), [
+    // Attribution logic unchanged: the day's verified revenue follows spend, so the zero-spend account gets none.
+    ["2026-11-13", "111", 42683.46, 461718, 4266, 1, 4000], ["2026-11-13", "222", 0, 1, 0, 0, 0],
+  ]);
+  const ads = (await db.query(`SELECT to_char(date,'YYYY-MM-DD') d, account_id, ad_id, spend::float s, impressions::int i FROM campaign_daily
+                                 WHERE platform='meta' AND date BETWEEN '2026-11-13' AND '2026-11-14' ORDER BY 1,2,3`)).rows;
+  assert.deepEqual(ads.map((r) => [r.d, r.account_id, r.ad_id, r.s, r.i]), [
+    ["2026-11-13", "111", "a1", 30000, 230859], ["2026-11-13", "111", "a2", 12683.46, 230859], ["2026-11-13", "222", "a1", 0, 1],
+  ]);
+  // Meta's total was asked for separately, once per account, over the whole range.
+  assert.deepEqual(p.metaRequests.filter((r) => r.timeIncrement === "all_days").map((r) => [r.account, r.level]).sort(), [["111", "account"], ["222", "account"]]);
+
+  const after = await everything();
+  const outside = (rows: string[]) => rows.filter((r) => !(/"platform": "meta"/.test(r) && /"date": "2026-11-1[34]"/.test(r)));
+  assert.deepEqual(outside(after.platform_daily), outside(before.platform_daily), "Google and 12/15 Nov unchanged");
+  assert.deepEqual(outside(after.campaign_daily), outside(before.campaign_daily));
+  for (const table of ["commerce_daily", "order_geo_daily", "geo_daily", "traffic_daily", "sessions_daily"]) assert.deepEqual(after[table], before[table], table);
+  assert.deepEqual(await sealed("meta-13-14"), [
+    { table_name: "campaign_daily", sealed: true, changed: true }, { table_name: "platform_daily", sealed: true, changed: true },
+  ]);
+});
+
+test(`[${ZONE}] the scheduled Meta sync is unchanged: no range total is asked for, and an answer without a data list still reads as empty`, async (t) => {
+  if (skip(t)) return;
+  await seed();
+  await syncAds("2026-11-13", "2026-11-14");
+  assert.ok(p.metaRequests.length > 0);
+  assert.ok(p.metaRequests.every((r) => r.timeIncrement === "1"), "only daily rows are read");
+  metaBehaviour = () => ({ noDataList: true });
+  const result = await syncAds("2026-11-13", "2026-11-14");
+  assert.ok(!result.platforms.some((x) => x.platform === "meta" && /data list/.test(x.error ?? "")), JSON.stringify(result));
+});
 
 test(`[${ZONE}] Meta repair: Postgres failing at the LAST insert leaves both tables exactly as they were`, async (t) => {
   if (skip(t)) return;

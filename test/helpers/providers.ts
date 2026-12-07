@@ -77,23 +77,52 @@ export function shiprocket(mode: () => "hang" | "ok") {
 }
 
 // ----------------------------------------------------------------------- Meta
-export type MetaDay = { date: string; account: string; spend: number; impressions: number; clicks: number; ads?: Array<{ id: string; spend: number }> };
-export function meta(days: () => MetaDay[] | Error) {
+export type MetaAd = { id: string; spend: number; impressions?: number; clicks?: number };
+export type MetaDay = { date: string; account: string; spend: number; impressions: number; clicks: number; ads?: MetaAd[] };
+/**
+ * Faults a real Meta answer can have. `dailyOmits` drops dates from the daily
+ * (account and ad) answers while Meta's range total still counts them: a lost day.
+ */
+export type MetaBehaviour = { noDataList?: boolean; endlessPages?: boolean; dailyOmits?: string[] };
+/** What the stub was asked, query included (bridge.calls keeps only the path). */
+export const metaRequests: Array<{ account: string; level: string; timeIncrement: string }> = [];
+export function meta(days: () => MetaDay[] | Error, behaviour: () => MetaBehaviour = () => ({})) {
+  metaRequests.length = 0;
   provide("graph.facebook.com", (url, init) => {
     assert.equal(init?.method ?? "GET", "GET", "Meta insights are only read");
     assert.match(url.pathname, /^\/v[\d.]+\/act_\d+\/insights$/);
     const list = days();
     if (list instanceof Error) return Response.json({ error: { message: list.message } }, { status: 200 });
+    const b = behaviour();
     const account = url.pathname.match(/act_(\d+)/)![1];
-    const level = url.searchParams.get("level");
+    const level = url.searchParams.get("level")!;
+    const timeIncrement = url.searchParams.get("time_increment")!;
+    metaRequests.push({ account, level, timeIncrement });
+    if (b.noDataList) return Response.json({ paging: {} });
+    if (b.endlessPages) return Response.json({ data: [], paging: { next: url.toString() } });
     const range = JSON.parse(url.searchParams.get("time_range")!) as { since: string; until: string };
     const mine = list.filter((d) => d.account === account && d.date >= range.since && d.date <= range.until);
+    if (timeIncrement === "all_days") {
+      // Meta's own total for the range: one row, or none when nothing was delivered.
+      if (mine.length === 0) return Response.json({ data: [] });
+      const sum = (f: (d: MetaDay) => number) => mine.reduce((s, d) => s + f(d), 0);
+      return Response.json({ data: [{
+        date_start: range.since, date_stop: range.until,
+        spend: sum((d) => d.spend).toFixed(2), impressions: String(sum((d) => d.impressions)), clicks: String(sum((d) => d.clicks)),
+      }] });
+    }
+    const daily = mine.filter((d) => !(b.dailyOmits ?? []).includes(d.date));
+    // Without explicit figures, the day's impressions and clicks are split across
+    // its ads exactly, the remainder on the last one, as Meta's own rows add up.
+    const share = (total: number, i: number, n: number) => i < n - 1 ? Math.floor(total / n) : total - Math.floor(total / n) * (n - 1);
     const data = level === "account"
-      ? mine.map((d) => ({ date_start: d.date, date_stop: d.date, spend: String(d.spend), impressions: String(d.impressions), clicks: String(d.clicks) }))
-      : mine.flatMap((d) => (d.ads ?? [{ id: "a1", spend: d.spend }]).map((ad, i, all) => ({
+      ? daily.map((d) => ({ date_start: d.date, date_stop: d.date, spend: String(d.spend), impressions: String(d.impressions), clicks: String(d.clicks) }))
+      : daily.flatMap((d) => (d.ads ?? [{ id: "a1", spend: d.spend }]).map((ad, i, all) => ({
           date_start: d.date, date_stop: d.date, campaign_id: `c-${ad.id}`, campaign_name: `Campaign ${ad.id}`,
           adset_id: `s-${ad.id}`, adset_name: "Set", ad_id: ad.id, ad_name: `Ad ${ad.id}`,
-          spend: String(ad.spend), impressions: String(Math.round(d.impressions / all.length)), clicks: String(Math.round(d.clicks / all.length)),
+          spend: String(ad.spend),
+          impressions: String(ad.impressions ?? share(d.impressions, i, all.length)),
+          clicks: String(ad.clicks ?? share(d.clicks, i, all.length)),
         })));
     return Response.json({ data });
   });

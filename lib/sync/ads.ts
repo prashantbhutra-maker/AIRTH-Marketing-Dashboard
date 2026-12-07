@@ -27,6 +27,8 @@ export type AdsSyncResult = {
     error?: string;
   }>;
   warnings: string[];
+  /** What a Meta repair wrote, for the caller to read back. Strict runs only. */
+  written?: { daily: meta.MetaDailyRow[]; adRows: number };
 };
 
 /**
@@ -67,52 +69,91 @@ function apportion<T extends { date: string; spend: number }>(
 
 export type AdsSyncOptions = {
   /**
-   * A Meta repair: every date present, campaign spend adding up to account
-   * spend, attribution actually fetched — or nothing is written. Google is not
-   * touched. The scheduled run never sets this.
+   * A Meta repair: complete answers only, ad delivery adding up to account
+   * delivery, the daily rows adding up to Meta's own total for the range (so a
+   * day Meta omits is a day without delivery, not a lost one), attribution
+   * actually fetched — or nothing is written. Google is not touched. The
+   * scheduled run never sets this.
    */
   strict?: boolean;
   /** Ties the Meta write to an exact-row backup (see repair-guard.ts). */
   fence?: WriteFence;
 };
 
-/** Everything that stops a Meta repair, as sentences. Exported for testing without a network. */
+type Delivery = { spend: number; impressions: number; clicks: number };
+const addTo = (map: Map<string, Delivery>, key: string, row: Delivery) => {
+  const sum = map.get(key) ?? { spend: 0, impressions: 0, clicks: 0 };
+  map.set(key, { spend: sum.spend + row.spend, impressions: sum.impressions + row.impressions, clicks: sum.clicks + row.clicks });
+};
+const NONE: Delivery = { spend: 0, impressions: 0, clicks: 0 };
+
+/**
+ * Everything that stops a Meta repair, as sentences. Exported for testing without a network.
+ *
+ * Meta leaves out days on which nothing was delivered, so a missing date is
+ * accepted as zero only when Meta's own total for the range (`totals`, a
+ * separate request) equals the days it did return: then nothing can be missing.
+ * Until 5 Dec 2026 every date had to show spend, which refused real months with
+ * quiet days.
+ */
 export function metaRepairProblems(
   daily: meta.MetaDailyRow[],
   campaigns: meta.MetaCampaignRow[],
   startDate: string,
   endDate: string,
+  totals: meta.MetaAccountTotal[],
 ): string[] {
   const problems: string[] = [];
   const inRange = (date: string) => /^\d{4}-\d{2}-\d{2}$/.test(date) && date >= startDate && date <= endDate;
-  const accountSpend = new Map<string, number>();
-  const perDate = new Map<string, number>();
+  const accountDay = new Map<string, Delivery>();
+  const accountSum = new Map<string, Delivery>();
   for (const row of daily) {
     if (!inRange(row.date)) { problems.push(`Meta returned ${row.date || "(no date)"}, outside the range`); continue; }
     const key = `${row.date}|${row.accountId}`;
-    if (accountSpend.has(key)) problems.push(`Meta returned ${row.date} twice for account ${row.accountId}`);
-    accountSpend.set(key, row.spend);
-    perDate.set(row.date, (perDate.get(row.date) ?? 0) + row.spend);
+    if (accountDay.has(key)) problems.push(`Meta returned ${row.date} twice for account ${row.accountId}`);
+    accountDay.set(key, row);
+    addTo(accountSum, row.accountId, row);
   }
-  const campaignSpend = new Map<string, number>();
+  const adDay = new Map<string, Delivery>();
   for (const row of campaigns) {
     if (!inRange(row.date)) { problems.push(`Meta campaigns returned ${row.date || "(no date)"}, outside the range`); continue; }
-    const key = `${row.date}|${row.accountId}`;
-    campaignSpend.set(key, (campaignSpend.get(key) ?? 0) + row.spend);
+    addTo(adDay, `${row.date}|${row.accountId}`, row);
   }
-  for (let d = new Date(`${startDate}T00:00:00Z`); d <= new Date(`${endDate}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + 1)) {
-    const date = d.toISOString().slice(0, 10);
-    if (!((perDate.get(date) ?? 0) > 0)) problems.push(`${date}: Meta returned no spend`);
-  }
-  for (const key of new Set([...accountSpend.keys(), ...campaignSpend.keys()])) {
-    const account = accountSpend.get(key) ?? 0;
-    const parts = campaignSpend.get(key) ?? 0;
-    // The ad-level rows are the account's spend broken down; they must add up.
-    if (Math.abs(account - parts) > 1) {
-      const [date, id] = key.split("|");
-      problems.push(`${date}: account ${id} spent ${account.toFixed(2)} but its ads add up to ${parts.toFixed(2)}`);
+  for (const key of new Set([...accountDay.keys(), ...adDay.keys()])) {
+    const account = accountDay.get(key) ?? NONE;
+    const parts = adDay.get(key) ?? NONE;
+    const [date, id] = key.split("|");
+    // The ad-level rows are the account's delivery broken down; they must add up.
+    if (Math.abs(account.spend - parts.spend) > 1) {
+      problems.push(`${date}: account ${id} spent ${account.spend.toFixed(2)} but its ads add up to ${parts.spend.toFixed(2)}`);
+    }
+    if (account.impressions !== parts.impressions || account.clicks !== parts.clicks) {
+      problems.push(`${date}: account ${id} had ${account.impressions} impressions / ${account.clicks} clicks but its ads add up to ${parts.impressions} / ${parts.clicks}`);
     }
   }
+  const total = new Map<string, Delivery>();
+  for (const row of totals) {
+    if (row.since !== startDate || row.until !== endDate) {
+      problems.push(`Meta's total for account ${row.accountId} covers ${row.since || "?"}..${row.until || "?"}, not ${startDate}..${endDate}`);
+      continue;
+    }
+    if (total.has(row.accountId)) problems.push(`Meta returned two totals for account ${row.accountId}`);
+    total.set(row.accountId, row);
+  }
+  for (const id of new Set([...accountSum.keys(), ...total.keys()])) {
+    const days = accountSum.get(id) ?? NONE;
+    const whole = total.get(id) ?? NONE;
+    // A day lost from the daily answer shows here as a shortfall.
+    if (Math.abs(days.spend - whole.spend) > 1 || days.impressions !== whole.impressions || days.clicks !== whole.clicks) {
+      problems.push(
+        `account ${id}: the daily rows add up to ${days.spend.toFixed(2)} / ${days.impressions} impressions / ${days.clicks} clicks, ` +
+        `but Meta's total for ${startDate}..${endDate} is ${whole.spend.toFixed(2)} / ${whole.impressions} / ${whole.clicks}`,
+      );
+    }
+  }
+  // Nothing at all, from every account, cannot be told apart from an answer
+  // that went missing whole; a repair never writes it as zero.
+  if (daily.length === 0) problems.push(`Meta reported no delivery at all for ${startDate}..${endDate}; an entirely empty answer is not accepted as zero`);
   return problems;
 }
 
@@ -151,10 +192,12 @@ export async function syncAds(
   if (meta.configured()) {
     let daily: meta.MetaDailyRow[];
     let campaigns: meta.MetaCampaignRow[];
+    let totals: meta.MetaAccountTotal[] = [];
     try {
-      [daily, campaigns] = await Promise.all([
-        meta.fetchAccountDaily(startDate, endDate),
-        meta.fetchCampaignDaily(startDate, endDate),
+      [daily, campaigns, totals] = await Promise.all([
+        meta.fetchAccountDaily(startDate, endDate, { complete: strict }),
+        meta.fetchCampaignDaily(startDate, endDate, { complete: strict }),
+        strict ? meta.fetchAccountTotals(startDate, endDate) : Promise.resolve([]),
       ]);
     } catch (error) {
       if (strict) {
@@ -167,7 +210,7 @@ export async function syncAds(
 
     const fetchedMeta = !platforms.some((entry) => entry.platform === "meta");
     if (fetchedMeta && strict) {
-      const problems = metaRepairProblems(daily, campaigns, startDate, endDate);
+      const problems = metaRepairProblems(daily, campaigns, startDate, endDate, totals);
       if (problems.length) throw new RepairRefusedError(`${what} repair`, problems);
     }
 
@@ -238,6 +281,8 @@ export async function syncAds(
         await commitInOneTransaction(sql, write, { what, fence: options.fence });
         rowsWritten += dailyVerified.length + campaignVerified.length;
         platforms.push({ platform: "meta", days: daily.length, campaigns: campaigns.length });
+        const adKeys = new Set(campaigns.map((row) => [row.date, row.accountId, row.campaignId, row.adsetId, row.adId].join("|")));
+        return { rowsWritten, platforms, warnings, written: { daily, adRows: adKeys.size } };
       } else {
         try {
           await commitInOneTransaction(sql, write, { what });
